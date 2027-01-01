@@ -1,12 +1,12 @@
 use super::dialect::{
-    ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, DESC_COL_MARKER,
-    DML_IGNORE_HINT, LOCK_OF_MARKER, LOCK_OF_SEP, RENAME_INDEX_MARKER, RENAME_INDEX_SEP,
-    SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA,
-    SHOW_ERRORS_SCHEMA, SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA,
-    SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
-    SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA,
-    SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect,
-    parse_sql_statements, starts_statement,
+    ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, CLUSTERED_MARKER,
+    DESC_COL_MARKER, DML_IGNORE_HINT, LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER,
+    RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA,
+    SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA, SHOW_INDEX_SCHEMA,
+    SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA,
+    SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA,
+    SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, cast_charset_type,
+    dialect, parse_sql_statements, starts_statement,
 };
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
@@ -680,7 +680,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // Expand TiDB `/*T![auto_rand] AUTO_RANDOM … */` comments into bare column
     // options; `TiDBDialect::parse_column_option` parses them structurally.
     let rewritten = expand_tidb_auto_random_comments(&rewritten);
-    let rewritten = rewrite_primary_key_nonclustered(&rewritten);
     // TiDB `CREATE TABLE (... PRIMARY KEY (c) CLUSTERED) pre_split_regions=2`:
     // drop index-option/table-option clauses sqlparser rejects.
     let rewritten = strip_tidb_create_table_options(&rewritten, ctx)?;
@@ -3343,8 +3342,6 @@ fn scan_alter_table_column_names(
     Some(i)
 }
 
-const NONCLUSTERED_MARKER: &str = "__sealdb_nonclustered__";
-const CLUSTERED_MARKER: &str = "__sealdb_clustered__";
 /// TiDB default shard bits for a bare `AUTO_RANDOM`.
 const DEFAULT_AUTO_RANDOM_SHARD_BITS: u32 = 5;
 
@@ -3468,87 +3465,6 @@ fn lower_column_option_auto_random(options: &[sqlparser::ast::ColumnOption]) -> 
         }
         _ => None,
     })
-}
-
-/// sqlparser drops TiDB `PRIMARY KEY (...) NONCLUSTERED` / `CLUSTERED`. Mark
-/// the first PK column so `lower_primary_key` can record the option; the
-/// keyword itself is consumed here.
-fn rewrite_primary_key_nonclustered(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            let q = bytes[i];
-            out.push(q as char);
-            i += 1;
-            while i < bytes.len() {
-                if sql.as_bytes()[i] == q {
-                    out.push(q as char);
-                    i += 1;
-                    break;
-                }
-                i = push_sql_char(&mut out, sql, i);
-            }
-            continue;
-        }
-        if keyword_at(bytes, i, "PRIMARY") {
-            let after_pk = skip_ws(bytes, i + "PRIMARY".len());
-            if keyword_at(bytes, after_pk, "KEY") {
-                let after_key = skip_ws(bytes, after_pk + "KEY".len());
-                // Column-level `a int PRIMARY KEY CLUSTERED`: no column list, so
-                // the marker rides on a column COMMENT option recovered in
-                // `lower_create_table`.
-                if let Some(marker) = if keyword_at(bytes, after_key, "NONCLUSTERED") {
-                    Some((NONCLUSTERED_MARKER, "NONCLUSTERED".len()))
-                } else if keyword_at(bytes, after_key, "CLUSTERED") {
-                    Some((CLUSTERED_MARKER, "CLUSTERED".len()))
-                } else {
-                    None
-                } {
-                    out.push_str(&sql[i..after_key]);
-                    out.push_str("COMMENT '");
-                    out.push_str(marker.0);
-                    out.push('\'');
-                    i = skip_ws(bytes, after_key + marker.1);
-                    continue;
-                }
-                // TiDB allows an index name between `KEY` and the column list
-                // (`PRIMARY KEY idx_0 (a, b) NONCLUSTERED`).
-                let after_key = if after_key < bytes.len() && bytes[after_key] != b'(' {
-                    skip_index_name(bytes, after_key)
-                } else {
-                    after_key
-                };
-                if after_key < bytes.len()
-                    && bytes[after_key] == b'('
-                    && let Some(close) = matching_paren(bytes, after_key)
-                {
-                    let after_close = skip_ws(bytes, close + 1);
-                    let marker = if keyword_at(bytes, after_close, "NONCLUSTERED") {
-                        Some(NONCLUSTERED_MARKER)
-                    } else if keyword_at(bytes, after_close, "CLUSTERED") {
-                        Some(CLUSTERED_MARKER)
-                    } else {
-                        None
-                    };
-                    if let Some(marker) = marker {
-                        out.push_str(&sql[i..after_key + 1]);
-                        let mut j = skip_ws(bytes, after_key + 1);
-                        if j < bytes.len() && bytes[j] == b'`' {
-                            out.push('`');
-                            j += 1;
-                        }
-                        out.push_str(marker);
-                        i = j;
-                        continue;
-                    }
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
 }
 
 /// `ALTER INDEX` takes an identifier; `PRIMARY` is reserved, so TiDB reports
@@ -5268,7 +5184,7 @@ fn apply_with_materialize(
 /// for sqlparser; SealDB always enables them (TiDB/MySQL ≥ 5.1 behavior).
 /// TiDB stores clustered-index choices for a primary key as a "T" comment
 /// (`/*T![clustered_index] clustered */`) rather than a keyword. Expand it into
-/// the keyword that [`rewrite_primary_key_nonclustered`] recognizes.
+/// the keyword that `dialect::normalize_primary_key_clustered_tokens` reads.
 fn rewrite_tidb_clustered_comment(sql: &str) -> String {
     const PREFIX: &str = "/*T![clustered_index]";
     let lower = sql.to_ascii_lowercase();
@@ -5841,6 +5757,18 @@ fn validate_clustered_in_table_body(
 /// Drops TiDB `CREATE TABLE` extension clauses sqlparser rejects:
 /// `PRIMARY KEY (c) CLUSTERED|NONCLUSTERED`, `INDEX (c) GLOBAL` index
 /// options, and `pre_split_regions=N` / `shard_row_id_bits=N` table options.
+/// True when a CREATE/ALTER TABLE item defines or extends a PRIMARY KEY.
+fn item_mentions_primary_key(item: &str) -> bool {
+    let words: Vec<String> = item
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    words
+        .windows(2)
+        .any(|pair| pair[0] == "primary" && pair[1] == "key")
+}
+
 /// True when the emitted SQL so far ends with `ALTER INDEX <name>`, i.e. the
 /// next word is the visibility option of an `ALTER INDEX` operation rather
 /// than an index definition option.
@@ -6060,7 +5988,24 @@ fn strip_tidb_create_table_options(sql: &str, ctx: &ParseContext) -> Result<Stri
                     continue;
                 }
                 if GLOBAL.contains(&word.as_str()) {
-                    out.push(' ');
+                    // Keep `CLUSTERED`/`NONCLUSTERED` on a PRIMARY KEY so the
+                    // token pass can record the flag; other placements are
+                    // dropped as before.
+                    let keep = if partial_ok && depth == 1 {
+                        item_start.is_some_and(|start| {
+                            item_mentions_primary_key(&lower[start..word_start])
+                        })
+                    } else if alter_ok && depth == 0 {
+                        alter_item_start
+                            .is_some_and(|start| item_mentions_primary_key(&out[start..]))
+                    } else {
+                        false
+                    };
+                    if keep {
+                        out.push_str(&sql[word_start..i]);
+                    } else {
+                        out.push(' ');
+                    }
                     continue;
                 }
                 // `ALTER TABLE … ALTER INDEX idx [IN]VISIBLE` is normalized at
@@ -6092,7 +6037,9 @@ fn strip_tidb_create_table_options(sql: &str, ctx: &ParseContext) -> Result<Stri
                 // column's implicit PRIMARY KEY constraint.
                 if word == "global"
                     && (out.trim_end().ends_with(')')
-                        || out.trim_end().to_ascii_lowercase().ends_with("key"))
+                        || out.trim_end().to_ascii_lowercase().ends_with("key")
+                        // A kept `CLUSTERED`/`NONCLUSTERED` suffix follows `)`.
+                        || out.trim_end().to_ascii_lowercase().ends_with("clustered"))
                 {
                     out.push_str(" COMMENT '");
                     out.push_str(GLOBAL_INDEX_MARKER);
@@ -7847,20 +7794,6 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 /// Skip an optional index name after `PRIMARY KEY` / `KEY` / `INDEX`.
-fn skip_index_name(bytes: &[u8], mut i: usize) -> usize {
-    if i < bytes.len() && bytes[i] == b'`' {
-        i += 1;
-        while i < bytes.len() && bytes[i] != b'`' {
-            i += 1;
-        }
-        return skip_ws(bytes, (i + 1).min(bytes.len()));
-    }
-    while i < bytes.len() && (is_ident_byte(bytes[i]) || bytes[i] == b'$') {
-        i += 1;
-    }
-    skip_ws(bytes, i)
-}
-
 /// Copy one UTF-8 character from `sql` at byte offset `i` into `out`.
 /// Rewrites must not use `bytes[i] as char` — that Latin-1-recodes multi-byte UTF-8.
 fn push_sql_char(out: &mut String, sql: &str, i: usize) -> usize {
@@ -23527,6 +23460,98 @@ mod token_normalization_tests {
         assert_eq!(
             value.datum,
             Datum::Bytes(b"EXPLAIN FORMAT='brief' SELECT 1".to_vec())
+        );
+    }
+
+    #[test]
+    fn primary_key_clustered_normalizes_at_token_level() {
+        let stmts = parse_sql("CREATE TABLE t (a INT, PRIMARY KEY (a) NONCLUSTERED)").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let pk = create
+            .indices
+            .iter()
+            .find(|i| i.primary)
+            .expect("primary index");
+        assert!(pk.nonclustered);
+        assert!(!pk.clustered);
+        assert_eq!(pk.columns[0].column_name(), Some("a"));
+
+        let stmts = parse_sql("CREATE TABLE t (a INT, PRIMARY KEY (a) CLUSTERED)").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let pk = create
+            .indices
+            .iter()
+            .find(|i| i.primary)
+            .expect("primary index");
+        assert!(pk.clustered);
+        assert!(!pk.nonclustered);
+
+        // No space before the column list and an AUTO_RANDOM column.
+        let stmts =
+            parse_sql("CREATE TABLE t (a BIGINT AUTO_RANDOM, b INT, PRIMARY KEY(a, b) CLUSTERED)")
+                .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let pk = create
+            .indices
+            .iter()
+            .find(|i| i.primary)
+            .expect("primary index");
+        assert!(pk.clustered);
+
+        // Quoted first key part and an optional index name keep the marker.
+        let stmts =
+            parse_sql("CREATE TABLE t (a INT, PRIMARY KEY pk_idx (`a`) NONCLUSTERED)").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let pk = create
+            .indices
+            .iter()
+            .find(|i| i.primary)
+            .expect("primary index");
+        assert!(pk.nonclustered);
+        assert_eq!(pk.columns[0].column_name(), Some("a"));
+
+        // Column-level suffix becomes a column comment marker.
+        let stmts = parse_sql("CREATE TABLE t (a INT PRIMARY KEY CLUSTERED)").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let pk = create
+            .indices
+            .iter()
+            .find(|i| i.primary)
+            .expect("primary index");
+        assert!(pk.clustered);
+
+        // A plain PRIMARY KEY is untouched.
+        let stmts = parse_sql("CREATE TABLE t (a INT, PRIMARY KEY (a))").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let pk = create
+            .indices
+            .iter()
+            .find(|i| i.primary)
+            .expect("primary index");
+        assert!(!pk.clustered);
+        assert!(!pk.nonclustered);
+
+        // String literal is untouched.
+        let stmts = parse_sql("SELECT 'PRIMARY KEY (a) NONCLUSTERED'").unwrap();
+        let select = stmts[0].as_select().unwrap();
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"PRIMARY KEY (a) NONCLUSTERED".to_vec())
         );
     }
 

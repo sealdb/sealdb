@@ -1827,6 +1827,130 @@ fn normalize_explain_format_tokens(
     (out, formats)
 }
 
+/// TiDB `PRIMARY KEY [CLUSTERED|NONCLUSTERED]` marker: column-level markers
+/// ride on a `COMMENT` column option, table-level markers are spliced in front
+/// of the first key part so lowering recovers the flag from the parsed index.
+pub(crate) const NONCLUSTERED_MARKER: &str = "__sealdb_nonclustered__";
+pub(crate) const CLUSTERED_MARKER: &str = "__sealdb_clustered__";
+
+/// `ALTER INDEX` takes an identifier; `PRIMARY` is reserved, so TiDB reports
+/// a syntax error at that token. Validation stays on the original text; valid
+/// `[CLUSTERED|NONCLUSTERED]` suffixes are normalized on the token stream.
+fn normalize_primary_key_clustered_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if token_is_unquoted_word(&tokens[i].token, "PRIMARY") {
+            let key_idx = next_non_trivia_token(&tokens, i + 1);
+            if tokens
+                .get(key_idx)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "KEY"))
+            {
+                let after_key = next_non_trivia_token(&tokens, key_idx + 1);
+                let inline_marker = tokens.get(after_key).and_then(|t| {
+                    if token_is_unquoted_word(&t.token, "NONCLUSTERED") {
+                        Some(NONCLUSTERED_MARKER)
+                    } else if token_is_unquoted_word(&t.token, "CLUSTERED") {
+                        Some(CLUSTERED_MARKER)
+                    } else {
+                        None
+                    }
+                });
+                // Column-level `a int PRIMARY KEY CLUSTERED`: no column list,
+                // so the marker rides on a column COMMENT option recovered in
+                // `lower_create_table`.
+                if let Some(marker) = inline_marker {
+                    let source = &tokens[after_key];
+                    out.extend_from_slice(&tokens[i..=key_idx]);
+                    out.push(space_token(source.span));
+                    out.push(replacement_word("COMMENT", source));
+                    out.push(space_token(source.span));
+                    out.push(TokenWithSpan {
+                        token: Token::SingleQuotedString(marker.to_string()),
+                        span: source.span,
+                    });
+                    i = after_key + 1;
+                    while matches!(tokens.get(i).map(|t| &t.token), Some(Token::Whitespace(_))) {
+                        i += 1;
+                    }
+                    continue;
+                }
+                // TiDB allows an index name between `KEY` and the column list
+                // (`PRIMARY KEY idx_0 (a, b) NONCLUSTERED`).
+                let mut open = after_key;
+                if tokens
+                    .get(open)
+                    .is_some_and(|t| matches!(t.token, Token::Word(_)))
+                {
+                    open = next_non_trivia_token(&tokens, open + 1);
+                }
+                if matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen))
+                    && let Some(close) = matching_token_paren(&tokens, open)
+                {
+                    let after_close = next_non_trivia_token(&tokens, close + 1);
+                    let marker = tokens.get(after_close).and_then(|t| {
+                        if token_is_unquoted_word(&t.token, "NONCLUSTERED") {
+                            Some(NONCLUSTERED_MARKER)
+                        } else if token_is_unquoted_word(&t.token, "CLUSTERED") {
+                            Some(CLUSTERED_MARKER)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(marker) = marker {
+                        let first = next_non_trivia_token(&tokens, open + 1);
+                        let mut end = after_close + 1;
+                        while matches!(
+                            tokens.get(end).map(|t| &t.token),
+                            Some(Token::Whitespace(_))
+                        ) {
+                            end += 1;
+                        }
+                        if first < close
+                            && let Token::Word(word) = &tokens[first].token
+                        {
+                            let prefixed = format!("{marker}{}", word.value);
+                            out.extend_from_slice(&tokens[i..first]);
+                            out.push(TokenWithSpan {
+                                token: Token::make_word(&prefixed, word.quote_style),
+                                span: tokens[first].span,
+                            });
+                            out.extend_from_slice(&tokens[first + 1..=close]);
+                        } else {
+                            // Expression key part: still consume the keyword so
+                            // `lower_primary_key` reports the expression error.
+                            out.extend_from_slice(&tokens[i..=close]);
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Matching `)` token index for a `(` at `open` in the token stream.
+fn matching_token_paren(tokens: &[TokenWithSpan], open: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (j, token) in tokens.iter().enumerate().skip(open) {
+        match token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// MySQL `WEIGHT_STRING(expr AS CHAR(n)|BINARY(n))`: sqlparser has no
 /// top-level `AS` clause inside a call, so normalize the padding to extra
 /// arguments (`WEIGHT_STRING(expr, 'CHAR', n)`) that lowering keeps as a
@@ -2319,6 +2443,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let (tokens, cte_materialize_hints) = normalize_cte_materialized_tokens(tokens);
     let (tokens, explain_formats) = normalize_explain_format_tokens(tokens);
     let (tokens, drop_global_temporary) = normalize_drop_global_temporary_tokens(tokens);
+    let tokens = normalize_primary_key_clustered_tokens(tokens);
     let tokens = normalize_weight_string_padding_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)

@@ -436,3 +436,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `weight_string_padding_normalizes_at_token_level` 覆盖 `AS CHAR(3)`、`AS binary(5)`、嵌套 `CAST(a AS DATE)` 不加参数、字符串字面量内关键字不被改写。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（148 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options`、`rewrite_show_grants` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 45. 修复记录（2027-01-01，AU-025 部分：`PRIMARY KEY [CLUSTERED|NONCLUSTERED]` token 级规范化）
+
+- **问题**：`rewrite_primary_key_nonclustered` 用字节扫描器（含引号状态机）在全文查找 `PRIMARY KEY [name] (...) CLUSTERED|NONCLUSTERED` 与列级 `PRIMARY KEY CLUSTERED|NONCLUSTERED`，把标记拼进首个索引列（或列级 `COMMENT` 选项）文本；`strip_tidb_create_table_options` 的 `GLOBAL` 分支还会在 token 化前静默删除同一批关键字，两处文本谓词耦合且依赖改写顺序。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_primary_key_clustered_tokens` 与 `matching_token_paren`，在 token 流识别 `PRIMARY KEY` + 可选索引名 + 括号列清单 + 尾部 `CLUSTERED|NONCLUSTERED`（列级为 `PRIMARY KEY` 后直接跟关键字 → 改写为 `COMMENT '<marker>'`），表级把标记拼进首个键列标识符（保留反引号/引号风格与 Span），表达式键列仍消费关键字交由 `lower_primary_key` 报 3756；`NONCLUSTERED_MARKER`/`CLUSTERED_MARKER` 迁入 `dialect.rs` 共享。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_primary_key_nonclustered`、废弃的 `skip_index_name` 与流水线调用；`strip_tidb_create_table_options` 的 `GLOBAL` 分支新增 `item_mentions_primary_key` 判定，仅保留 PRIMARY KEY 上的 `CLUSTERED|NONCLUSTERED` 供 token 规范化，其余位置维持原删除行为。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `primary_key_clustered_normalizes_at_token_level` 覆盖表级 `NONCLUSTERED`/`CLUSTERED`、带索引名与反引号首列、列级后缀与普通 `PRIMARY KEY`、字符串字面量不受影响。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（149 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options`、`rewrite_show_grants` 等）、会话态线程局部广播与 34k 行单体仍 open。
