@@ -1,10 +1,10 @@
 use super::dialect::{
-    ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, DML_IGNORE_HINT, LOCK_OF_MARKER, LOCK_OF_SEP,
-    RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BUILTINS_SCHEMA, SHOW_ENGINES_SCHEMA,
-    SHOW_ERRORS_SCHEMA, SHOW_MASTER_STATUS_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
-    SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA,
-    SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect,
-    parse_sql_statements,
+    ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, DESC_COL_MARKER, DML_IGNORE_HINT, LOCK_OF_MARKER,
+    LOCK_OF_SEP, RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA,
+    SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA, SHOW_INDEX_SCHEMA,
+    SHOW_MASTER_STATUS_SCHEMA, SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA,
+    SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA,
+    SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect, parse_sql_statements, starts_statement,
 };
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
@@ -713,15 +713,10 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_show_grants(&rewritten)?;
     let (rewritten, into_outfile) = rewrite_into_outfile(&rewritten);
-    let rewritten = rewrite_show_create_database(&rewritten);
-    let rewritten = rewrite_show_index(&rewritten);
     // MySQL `TABLE t` is a synonym for `SELECT * FROM t`; `EXPLAIN|DESC TABLE t`
     // explain that select.
     let rewritten = rewrite_table_statements(&rewritten);
-    // TiDB `DESC|DESCRIBE|EXPLAIN tbl col` → `SHOW COLUMNS` with a column filter.
-    let rewritten = rewrite_describe_column(&rewritten);
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
-    let rewritten = rewrite_show_bindings(&rewritten);
     let rewritten = rewrite_show_open_tables(&rewritten, ctx);
     let rewritten = rewrite_show_next_row_id(&rewritten, ctx);
     let rewritten = rewrite_alter_add_columns_paren(&rewritten);
@@ -2345,10 +2340,7 @@ const SHOW_GRANT_CURRENT_MARKER: &str = "__sealdb_grant_current__";
 const SHOW_GRANT_PREFIX: &str = "__sealdb_grant_";
 /// Separates the grant marker from the encoded `USING` role list.
 const SHOW_GRANT_USING_MARKER: &str = "__using__";
-const SHOW_CREATE_DB_SCHEMA: &str = "__sealdb_db__";
-const SHOW_INDEX_SCHEMA: &str = "__sealdb_index__";
 const SHOW_DDL_JOBS_SCHEMA: &str = "__sealdb_ddl_jobs__";
-const SHOW_BINDINGS_SCHEMA: &str = "__sealdb_bindings__";
 const SHOW_OPEN_TABLES_SCHEMA: &str = "__sealdb_open_tables__";
 /// Marker schema for `SHOW TABLE <tbl> NEXT_ROW_ID` (rewritten to SHOW TABLES).
 const SHOW_NEXT_ROW_ID_SCHEMA: &str = "__sealdb_next_row_id__";
@@ -3628,10 +3620,6 @@ fn rewrite_primary_key_nonclustered(sql: &str) -> String {
     out
 }
 
-fn escape_backticks(name: &str) -> String {
-    name.replace('`', "``")
-}
-
 /// `ALTER INDEX` takes an identifier; `PRIMARY` is reserved, so TiDB reports
 /// a syntax error at that token. Validate on the original text so the reported
 /// column matches. (Valid `ALTER INDEX … [IN]VISIBLE` clauses are normalized
@@ -4117,27 +4105,6 @@ fn rewrite_table_statements(sql: &str) -> String {
         let ch = sql[i..].chars().next().expect("sql index in bounds");
         out.push(ch);
         i += ch.len_utf8();
-    }
-    out
-}
-
-/// sqlparser has no `SHOW BINDINGS`; rewrite to SHOW TABLES FROM a marker schema.
-fn rewrite_show_bindings(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 24);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "BINDINGS") {
-                out.push_str("SHOW TABLES FROM `");
-                out.push_str(SHOW_BINDINGS_SCHEMA);
-                out.push('`');
-                i = after_show + "BINDINGS".len();
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
     }
     out
 }
@@ -5164,42 +5131,6 @@ fn skip_quoted(bytes: &[u8], i: usize) -> usize {
     bytes.len()
 }
 
-fn rewrite_show_create_database(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "CREATE") {
-                let after_create = skip_ws(bytes, after_show + "CREATE".len());
-                if keyword_at(bytes, after_create, "DATABASE")
-                    || keyword_at(bytes, after_create, "SCHEMA")
-                {
-                    let kw_len = if keyword_at(bytes, after_create, "DATABASE") {
-                        "DATABASE".len()
-                    } else {
-                        "SCHEMA".len()
-                    };
-                    let after_kw = skip_ws(bytes, after_create + kw_len);
-                    let (name, end) = read_ident(bytes, after_kw);
-                    if !name.is_empty() {
-                        out.push_str("SHOW CREATE TABLE `");
-                        out.push_str(SHOW_CREATE_DB_SCHEMA);
-                        out.push_str("`.`");
-                        out.push_str(&name);
-                        out.push('`');
-                        i = end;
-                        continue;
-                    }
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
 fn read_ident(bytes: &[u8], mut i: usize) -> (String, usize) {
     if i < bytes.len() && (bytes[i] == b'`' || bytes[i] == b'\'' || bytes[i] == b'"') {
         let q = bytes[i];
@@ -5243,131 +5174,6 @@ fn parse_resource_group_name(
     read_ident(bytes, pos)
 }
 
-const DESC_COL_MARKER: &str = "__sealdb_desc_col__";
-
-/// Keywords that begin a statement, so `EXPLAIN <kw>` is never a table name.
-fn starts_statement(word: &str) -> bool {
-    const KEYWORDS: &[&str] = &[
-        "SELECT",
-        "INSERT",
-        "REPLACE",
-        "UPDATE",
-        "DELETE",
-        "WITH",
-        "ANALYZE",
-        "TABLE",
-        "VALUES",
-        "SET",
-        "CREATE",
-        "DROP",
-        "ALTER",
-        "TRUNCATE",
-        "SHOW",
-        "EXPLAIN",
-        "DESC",
-        "DESCRIBE",
-        "USE",
-        "BEGIN",
-        "COMMIT",
-        "ROLLBACK",
-        "LOAD",
-        "DO",
-        "EXECUTE",
-        "PREPARE",
-        "GRANT",
-        "REVOKE",
-        "FLUSH",
-        "SHUTDOWN",
-        "KILL",
-        "CALL",
-        "CHECK",
-        "RENAME",
-        "ADMIN",
-        "SPLIT",
-        "TRACE",
-        "BACKUP",
-        "RESTORE",
-        "LOCK",
-        "UNLOCK",
-        "START",
-        "SAVEPOINT",
-        "RELEASE",
-        "PURGE",
-        "CHANGE",
-        "IMPORT",
-    ];
-    KEYWORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word))
-}
-
-/// TiDB parses `EXPLAIN|DESC|DESCRIBE tbl col` as `ShowStmt{ShowColumns, Table,
-/// Column}`; sqlparser stops after the table name. Move the column into the
-/// schema slot and re-attach it in [`decode_describe_column`].
-fn rewrite_describe_column(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        let at_start = {
-            let trimmed = out.trim_end();
-            trimmed.is_empty() || trimmed.ends_with(';')
-        };
-        if at_start {
-            let kw_len = if keyword_at(bytes, i, "DESCRIBE") {
-                Some("DESCRIBE".len())
-            } else if keyword_at(bytes, i, "DESC") {
-                Some("DESC".len())
-            } else if keyword_at(bytes, i, "EXPLAIN") {
-                Some("EXPLAIN".len())
-            } else {
-                None
-            };
-            if let Some(kw_len) = kw_len
-                && let Some((table, column, end)) = describe_column_tokens(bytes, i + kw_len)
-            {
-                out.push_str("SHOW COLUMNS FROM `");
-                out.push_str(DESC_COL_MARKER);
-                out.push_str(&escape_backticks(&column));
-                out.push_str("`.`");
-                out.push_str(&escape_backticks(&table));
-                out.push('`');
-                i = end;
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
-/// Match `<table>[.<db>] <column>` up to end of statement.
-fn describe_column_tokens(bytes: &[u8], mut i: usize) -> Option<(String, String, usize)> {
-    i = skip_ws(bytes, i);
-    let (first, end) = read_ident(bytes, i);
-    if first.is_empty() || first.as_bytes()[0].is_ascii_digit() || starts_statement(&first) {
-        return None;
-    }
-    let mut table = first;
-    let mut end = end;
-    let after_first = skip_ws(bytes, end);
-    if after_first < bytes.len() && bytes[after_first] == b'.' {
-        let (second, second_end) = read_ident(bytes, skip_ws(bytes, after_first + 1));
-        if second.is_empty() {
-            return None;
-        }
-        table = format!("{table}.{second}");
-        end = second_end;
-    }
-    let (column, end) = read_ident(bytes, skip_ws(bytes, end));
-    if column.is_empty() || column.as_bytes()[0].is_ascii_digit() {
-        return None;
-    }
-    let after = skip_ws(bytes, end);
-    if after < bytes.len() && bytes[after] != b';' {
-        return None;
-    }
-    Some((table, column, end))
-}
-
 fn decode_describe_column(show: &mut ShowStmt) {
     let Some(table) = show.table.as_mut() else {
         return;
@@ -5386,58 +5192,6 @@ fn decode_describe_column(show: &mut ShowStmt) {
     } else {
         table.schema = None;
     }
-}
-
-fn rewrite_show_index(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 24);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            let (kw, kw_len) = if keyword_at(bytes, after_show, "INDEXES") {
-                ("INDEXES", "INDEXES".len())
-            } else if keyword_at(bytes, after_show, "INDEX") {
-                ("INDEX", "INDEX".len())
-            } else if keyword_at(bytes, after_show, "KEYS") {
-                ("KEYS", "KEYS".len())
-            } else {
-                ("", 0)
-            };
-            if !kw.is_empty() {
-                let after_kw = skip_ws(bytes, after_show + kw_len);
-                let after_from = if keyword_at(bytes, after_kw, "FROM") {
-                    skip_ws(bytes, after_kw + "FROM".len())
-                } else if keyword_at(bytes, after_kw, "IN") {
-                    skip_ws(bytes, after_kw + "IN".len())
-                } else {
-                    after_kw
-                };
-                let (first, mut end) = read_ident(bytes, after_from);
-                if !first.is_empty() {
-                    let mut name = first;
-                    let after_first = skip_ws(bytes, end);
-                    if after_first < bytes.len() && bytes[after_first] == b'.' {
-                        let (second, second_end) =
-                            read_ident(bytes, skip_ws(bytes, after_first + 1));
-                        if !second.is_empty() {
-                            name = format!("{name}.{second}");
-                            end = second_end;
-                        }
-                    }
-                    out.push_str("SHOW COLUMNS FROM `");
-                    out.push_str(SHOW_INDEX_SCHEMA);
-                    out.push_str("`.`");
-                    out.push_str(&name);
-                    out.push('`');
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
 }
 
 fn decode_show_index(show: &mut ShowStmt) {
@@ -24441,6 +24195,7 @@ mod token_normalization_tests {
             ("SHOW STATS_TOPN", ShowStmtKind::StatsTopN),
             ("SHOW STATS_BUCKETS", ShowStmtKind::StatsBuckets),
             ("SHOW STATS_HISTOGRAMS", ShowStmtKind::StatsHistograms),
+            ("SHOW BINDINGS", ShowStmtKind::Bindings),
         ] {
             let stmts = parse_sql(sql).unwrap();
             let Statement::Show(show) = &stmts[0] else {
@@ -24458,6 +24213,12 @@ mod token_normalization_tests {
         assert_eq!(show.kind, ShowStmtKind::StatsTopN);
         assert!(show.filter.is_some());
 
+        let stmts = parse_sql("SHOW BINDINGS WHERE default_db = 'x'").unwrap();
+        let Statement::Show(show) = &stmts[0] else {
+            panic!("expected SHOW");
+        };
+        assert_eq!(show.kind, ShowStmtKind::Bindings);
+
         // SHOW inside a string literal is untouched.
         let stmts = parse_sql("SELECT 'SHOW ENGINES'").unwrap();
         let Statement::Select(select) = &stmts[0] else {
@@ -24467,5 +24228,84 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"SHOW ENGINES".to_vec()));
+    }
+
+    #[test]
+    fn show_extended_and_describe_normalize_at_token_level() {
+        // SHOW CREATE DATABASE|SCHEMA <name> → CreateDatabase.
+        for sql in ["SHOW CREATE DATABASE mydb", "SHOW CREATE SCHEMA `mydb`"] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::Show(show) = &stmts[0] else {
+                panic!("expected SHOW for {sql}");
+            };
+            assert_eq!(show.kind, ShowStmtKind::CreateDatabase);
+            assert_eq!(show.db_name.as_deref(), Some("mydb"));
+            assert!(show.table.is_none());
+        }
+
+        // SHOW INDEX|INDEXES|KEYS [FROM|IN] [db.]<table> → Index.
+        for sql in [
+            "SHOW INDEX FROM t",
+            "SHOW INDEXES IN t",
+            "SHOW KEYS FROM db.t",
+            "SHOW INDEX `db`.`t`",
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::Show(show) = &stmts[0] else {
+                panic!("expected SHOW for {sql}");
+            };
+            assert_eq!(show.kind, ShowStmtKind::Index);
+            let table = show.table.as_ref().expect("table");
+            if sql.contains("db") {
+                assert_eq!(table.schema.as_deref(), Some("db"));
+            } else {
+                assert_eq!(table.schema, None);
+            }
+            assert_eq!(table.name, "t");
+        }
+
+        // DESC|DESCRIBE|EXPLAIN <table[.db]> <column> → Columns with column.
+        for (sql, schema, table, column) in [
+            ("DESC t c", None, "t", "c"),
+            ("DESCRIBE `db`.`t` `col`", Some("db"), "t", "col"),
+            ("EXPLAIN db.t c", Some("db"), "t", "c"),
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::Show(show) = &stmts[0] else {
+                panic!("expected SHOW for {sql}");
+            };
+            assert_eq!(show.kind, ShowStmtKind::Columns);
+            assert_eq!(show.column.as_deref(), Some(column));
+            let table_name = show.table.as_ref().expect("table");
+            assert_eq!(table_name.schema.as_deref(), schema);
+            assert_eq!(table_name.name, table);
+        }
+
+        // `DESC TABLE t` still lower to an EXPLAIN, not a column description.
+        let stmts = parse_sql("DESC TABLE t").unwrap();
+        assert!(matches!(stmts[0], Statement::Explain(_)));
+
+        // String literals are untouched.
+        let stmts =
+            parse_sql("SELECT 'SHOW INDEX FROM t', 'DESC t c', 'SHOW CREATE DATABASE mydb'")
+                .unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"SHOW INDEX FROM t".to_vec()));
+        let ExprNode::Value(value) = &select.fields[1].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"DESC t c".to_vec()));
+        let ExprNode::Value(value) = &select.fields[2].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"SHOW CREATE DATABASE mydb".to_vec())
+        );
     }
 }

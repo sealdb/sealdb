@@ -619,6 +619,10 @@ pub(crate) const RENAME_INDEX_MARKER: &str = "__sealdb_rename_index__";
 pub(crate) const RENAME_INDEX_SEP: char = '\u{1f}';
 pub(crate) const ALTER_INDEX_MARKER: &str = "__sealdb_alter_index__";
 pub(crate) const ALTER_CHECK_MARKER: &str = "__sealdb_alter_check__";
+pub(crate) const SHOW_CREATE_DB_SCHEMA: &str = "__sealdb_db__";
+pub(crate) const SHOW_INDEX_SCHEMA: &str = "__sealdb_index__";
+pub(crate) const SHOW_BINDINGS_SCHEMA: &str = "__sealdb_bindings__";
+pub(crate) const DESC_COL_MARKER: &str = "__sealdb_desc_col__";
 
 pub(crate) const SHOW_WARNINGS_SCHEMA: &str = "__sealdb_warnings__";
 pub(crate) const SHOW_ERRORS_SCHEMA: &str = "__sealdb_errors__";
@@ -635,6 +639,7 @@ const SHOW_MARKER_FORMS: &[(&str, Option<&str>, &str)] = &[
     ("ENGINES", None, SHOW_ENGINES_SCHEMA),
     ("MASTER", Some("STATUS"), SHOW_MASTER_STATUS_SCHEMA),
     ("PRIVILEGES", None, SHOW_PRIVILEGES_SCHEMA),
+    ("BINDINGS", None, SHOW_BINDINGS_SCHEMA),
     ("WARNINGS", None, SHOW_WARNINGS_SCHEMA),
     ("ERRORS", None, SHOW_ERRORS_SCHEMA),
     ("BUILTINS", None, SHOW_BUILTINS_SCHEMA),
@@ -750,6 +755,280 @@ fn normalize_show_catalog_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
                 });
                 i = last + 1;
                 continue;
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
+/// Keywords that begin a statement, so `EXPLAIN <kw>` is never a table name.
+pub(crate) fn starts_statement(word: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "SELECT",
+        "INSERT",
+        "REPLACE",
+        "UPDATE",
+        "DELETE",
+        "WITH",
+        "ANALYZE",
+        "TABLE",
+        "VALUES",
+        "SET",
+        "CREATE",
+        "DROP",
+        "ALTER",
+        "TRUNCATE",
+        "SHOW",
+        "EXPLAIN",
+        "DESC",
+        "DESCRIBE",
+        "USE",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "LOAD",
+        "DO",
+        "EXECUTE",
+        "PREPARE",
+        "GRANT",
+        "REVOKE",
+        "FLUSH",
+        "SHUTDOWN",
+        "KILL",
+        "CALL",
+        "CHECK",
+        "RENAME",
+        "ADMIN",
+        "SPLIT",
+        "TRACE",
+        "BACKUP",
+        "RESTORE",
+        "LOCK",
+        "UNLOCK",
+        "START",
+        "SAVEPOINT",
+        "RELEASE",
+        "PURGE",
+        "CHANGE",
+        "IMPORT",
+    ];
+    KEYWORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word))
+}
+
+/// `SHOW CREATE DATABASE|SCHEMA <name>` and `SHOW INDEX|INDEXES|KEYS
+/// [FROM|IN] [db.]<table>` — sqlparser has no matching SHOW statements, so
+/// normalize them to `SHOW CREATE TABLE` / `SHOW COLUMNS FROM` with a marker
+/// schema that lowering decodes back.
+fn normalize_show_extended_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len() + 8);
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        let is_start = at_statement_start;
+        at_statement_start = false;
+        if is_start && token_is_unquoted_word(&token.token, "SHOW") {
+            let op = next_non_trivia_token(&tokens, i + 1);
+            let create_pos = next_non_trivia_token(&tokens, op + 1);
+            if tokens
+                .get(op)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "CREATE"))
+                && tokens.get(create_pos).is_some_and(|t| {
+                    token_is_unquoted_word(&t.token, "DATABASE")
+                        || token_is_unquoted_word(&t.token, "SCHEMA")
+                })
+            {
+                let name_pos = next_non_trivia_token(&tokens, create_pos + 1);
+                if let Some(name) = tokens
+                    .get(name_pos)
+                    .and_then(|t| token_ident_value(&t.token))
+                    && !name.is_empty()
+                {
+                    out.push(replacement_word("SHOW", token));
+                    out.push(space_token(token.span));
+                    out.push(replacement_word("CREATE", &tokens[op]));
+                    out.push(space_token(token.span));
+                    out.push(replacement_word("TABLE", &tokens[create_pos]));
+                    out.push(space_token(token.span));
+                    out.push(TokenWithSpan {
+                        token: Token::make_word(SHOW_CREATE_DB_SCHEMA, Some('`')),
+                        span: token.span,
+                    });
+                    out.push(TokenWithSpan {
+                        token: Token::Period,
+                        span: token.span,
+                    });
+                    out.push(TokenWithSpan {
+                        token: Token::make_word(&name, Some('`')),
+                        span: tokens[name_pos].span,
+                    });
+                    i = name_pos + 1;
+                    continue;
+                }
+            }
+            let is_index = tokens.get(op).is_some_and(|t| {
+                token_is_unquoted_word(&t.token, "INDEX")
+                    || token_is_unquoted_word(&t.token, "INDEXES")
+                    || token_is_unquoted_word(&t.token, "KEYS")
+            });
+            if is_index {
+                let after_op = next_non_trivia_token(&tokens, op + 1);
+                let target_pos = if tokens.get(after_op).is_some_and(|t| {
+                    token_is_unquoted_word(&t.token, "FROM")
+                        || token_is_unquoted_word(&t.token, "IN")
+                }) {
+                    next_non_trivia_token(&tokens, after_op + 1)
+                } else {
+                    after_op
+                };
+                if let Some(first) = tokens
+                    .get(target_pos)
+                    .and_then(|t| token_ident_value(&t.token))
+                    && !first.is_empty()
+                {
+                    let mut name = first;
+                    let mut last = target_pos;
+                    let dot = next_non_trivia_token(&tokens, target_pos + 1);
+                    if matches!(tokens.get(dot).map(|t| &t.token), Some(Token::Period)) {
+                        let second_pos = next_non_trivia_token(&tokens, dot + 1);
+                        match tokens
+                            .get(second_pos)
+                            .and_then(|t| token_ident_value(&t.token))
+                        {
+                            Some(second) if !second.is_empty() => {
+                                name = format!("{name}.{second}");
+                                last = second_pos;
+                            }
+                            _ => {
+                                out.push(token.clone());
+                                i += 1;
+                                continue;
+                            }
+                        }
+                    }
+                    out.push(replacement_word("SHOW", token));
+                    out.push(space_token(token.span));
+                    out.push(replacement_word("COLUMNS", &tokens[op]));
+                    out.push(space_token(token.span));
+                    out.push(replacement_word("FROM", &tokens[op]));
+                    out.push(space_token(token.span));
+                    out.push(TokenWithSpan {
+                        token: Token::make_word(SHOW_INDEX_SCHEMA, Some('`')),
+                        span: token.span,
+                    });
+                    out.push(TokenWithSpan {
+                        token: Token::Period,
+                        span: token.span,
+                    });
+                    out.push(TokenWithSpan {
+                        token: Token::make_word(&name, Some('`')),
+                        span: tokens[last].span,
+                    });
+                    i = last + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
+/// `EXPLAIN|DESC|DESCRIBE <table[.db]> <column>` at statement end: TiDB treats
+/// it as `SHOW COLUMNS` filtered to one column. Normalize to a marked
+/// `SHOW COLUMNS FROM` whose schema slot carries the column name.
+fn normalize_describe_column_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let ident_at = |pos: usize| -> Option<String> {
+        let token = tokens.get(pos)?;
+        let value = token_ident_value(&token.token)?;
+        if value.is_empty() { None } else { Some(value) }
+    };
+    let mut out = Vec::with_capacity(tokens.len() + 8);
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        let is_start = at_statement_start;
+        at_statement_start = false;
+        let is_describe_kw = is_start
+            && (token_is_unquoted_word(&token.token, "EXPLAIN")
+                || token_is_unquoted_word(&token.token, "DESCRIBE")
+                || token_is_unquoted_word(&token.token, "DESC"));
+        if is_describe_kw {
+            let first_pos = next_non_trivia_token(&tokens, i + 1);
+            let table = ident_at(first_pos)
+                .filter(|first| !first.as_bytes()[0].is_ascii_digit() && !starts_statement(first));
+            if let Some(first) = table {
+                let mut table = first;
+                let mut after = first_pos;
+                let dot_pos = next_non_trivia_token(&tokens, first_pos + 1);
+                if matches!(tokens.get(dot_pos).map(|t| &t.token), Some(Token::Period)) {
+                    let second_pos = next_non_trivia_token(&tokens, dot_pos + 1);
+                    if let Some(second) = ident_at(second_pos) {
+                        table = format!("{table}.{second}");
+                        after = second_pos;
+                    } else {
+                        out.push(token.clone());
+                        i += 1;
+                        continue;
+                    }
+                }
+                let column_pos = next_non_trivia_token(&tokens, after + 1);
+                let column =
+                    ident_at(column_pos).filter(|column| !column.as_bytes()[0].is_ascii_digit());
+                let tail = next_non_trivia_token(&tokens, column_pos + 1);
+                let tail_ok =
+                    tail >= tokens.len() || matches!(tokens[tail].token, Token::SemiColon);
+                if let Some(column) = column
+                    && tail_ok
+                {
+                    let schema = format!("{DESC_COL_MARKER}{column}");
+                    out.push(replacement_word("SHOW", token));
+                    out.push(space_token(token.span));
+                    out.push(replacement_word("COLUMNS", token));
+                    out.push(space_token(token.span));
+                    out.push(replacement_word("FROM", token));
+                    out.push(space_token(token.span));
+                    out.push(TokenWithSpan {
+                        token: Token::make_word(&schema, Some('`')),
+                        span: tokens[column_pos].span,
+                    });
+                    out.push(TokenWithSpan {
+                        token: Token::Period,
+                        span: token.span,
+                    });
+                    out.push(TokenWithSpan {
+                        token: Token::make_word(&table, Some('`')),
+                        span: tokens[after].span,
+                    });
+                    i = column_pos + 1;
+                    continue;
+                }
             }
         }
         out.push(token.clone());
@@ -1030,6 +1309,8 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), 
     let tokens = normalize_backslash_null_tokens(tokens);
     let tokens = normalize_alter_drop_key_tokens(tokens);
     let tokens = normalize_show_catalog_tokens(tokens);
+    let tokens = normalize_show_extended_tokens(tokens);
+    let tokens = normalize_describe_column_tokens(tokens);
     let tokens = normalize_lock_of_list_tokens(tokens);
     let tokens = normalize_alter_spec_tokens(tokens);
     let statements = Parser::new(&dialect)
