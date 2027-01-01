@@ -2289,6 +2289,90 @@ fn rewrite_insert_partition_statement_tokens(
     Some(out)
 }
 
+/// TiDB `CREATE DATABASE db PLACEMENT POLICY p`: sqlparser has no grammar for
+/// the option, so drop the `PLACEMENT POLICY …` suffix token run (the policy
+/// itself has no observable effect here). Only statement-start unquoted
+/// `CREATE DATABASE` is considered, so strings and comments are untouched.
+fn normalize_create_database_placement_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut at_statement_start = true;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            let end = tokens[i..]
+                .iter()
+                .position(|t| matches!(t.token, Token::SemiColon))
+                .map_or(tokens.len(), |rel| i + rel);
+            out.extend(rewrite_create_database_placement_tokens(&tokens[i..end]));
+            i = end;
+            continue;
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
+/// Truncate one `CREATE DATABASE …` token slice at a top-level `PLACEMENT
+/// POLICY` clause, trimming the whitespace before it (matches the previous
+/// text `trim_end` behavior).
+fn rewrite_create_database_placement_tokens(tokens: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let Some(first) = tokens.first() else {
+        return Vec::new();
+    };
+    if !token_is_unquoted_word(&first.token, "CREATE") {
+        return tokens.to_vec();
+    }
+    let database = next_non_trivia_token(tokens, 1);
+    if !tokens
+        .get(database)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "DATABASE"))
+    {
+        return tokens.to_vec();
+    }
+    let mut depth = 0i32;
+    let mut i = database + 1;
+    while i < tokens.len() {
+        match &tokens[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Word(word)
+                if word.quote_style.is_none()
+                    && depth == 0
+                    && word.value.eq_ignore_ascii_case("PLACEMENT") =>
+            {
+                let policy = next_non_trivia_token(tokens, i + 1);
+                if tokens
+                    .get(policy)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "POLICY"))
+                {
+                    let mut cut = i;
+                    while cut > 0 && matches!(tokens[cut - 1].token, Token::Whitespace(_)) {
+                        cut -= 1;
+                    }
+                    return tokens[..cut].to_vec();
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    tokens.to_vec()
+}
+
 /// Marker comment for TiDB hypothetical indexes (`CREATE INDEX … TYPE HYPO`).
 pub(crate) const HYPO_INDEX_MARKER: &str = "sealdb_hypo_index";
 
@@ -3142,6 +3226,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_comment_double_quotes_tokens(tokens);
     let tokens = normalize_enum_set_tokens(tokens);
     let tokens = normalize_insert_partition_columns_tokens(tokens);
+    let tokens = normalize_create_database_placement_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;

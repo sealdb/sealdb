@@ -486,3 +486,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `insert_partition_columns_normalize_at_token_level` 覆盖多分区与列清单 `INSERT INTO t PARTITION (p0, p1) (a, b) VALUES`、限定表名 `INSERT INTO db.t … SELECT`、`INSERT IGNORE`、已规范顺序与无列清单、以及字符串字面量内含 `PARTITION (x) (y)` 不被误交换。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（154 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 50. 修复记录（2027-01-02，AU-025 部分：`CREATE DATABASE … PLACEMENT POLICY` token 级规范化）
+
+- **问题**：`rewrite_create_database_placement` 以字节扫描器在全文任意位置匹配 `CREATE DATABASE`（未校验语句起始，可能命中子查询文本或注释/字符串之外的任意片段），再调用 `strip_database_placement` 扫描整条语句并在任意深度匹配 `PLACEMENT POLICY` 后截断；`skip_comment_or_literal`/`stmt_end` 手写边界处理。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_create_database_placement_tokens`，按语句分段（`;` 后重置）仅在语句起始未加引号 `CREATE` 且次关键字为 `DATABASE` 时处理；`rewrite_create_database_placement_tokens` 在括号深度 0 定位未加引号 `PLACEMENT` + `POLICY` token 对，截断至该 token 并回收前置空白 token（等价于原 `trim_end`）；字符串/注释/反引号标识符由 tokenizer 区分（`` `PLACEMENT` `` 表名不受影响）。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_create_database_placement`、`strip_database_placement` 及流水线调用。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `create_database_placement_normalizes_at_token_level` 覆盖 `CREATE DATABASE db2 PLACEMENT POLICY x`、带 `CHARACTER SET` 前缀与 `=` 形式、多语句分隔、字符串字面量内含该子句、反引号 `` `PLACEMENT` `` 表名。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（155 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。

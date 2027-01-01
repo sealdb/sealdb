@@ -691,8 +691,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
     let (rewritten, create_checks) = extract_create_table_checks(&rewritten)?;
     let (rewritten, create_placement) = extract_create_table_placement(&rewritten)?;
-    // TiDB `CREATE DATABASE ... PLACEMENT POLICY <p>` (no sqlparser grammar).
-    let rewritten = rewrite_create_database_placement(&rewritten);
     let (rewritten, partitions) = extract_create_table_partitions(&rewritten)?;
     let (rewritten, alter_parts) = extract_alter_partitions(&rewritten)?;
     // TiDB accepts table options anywhere in an `ALTER TABLE` spec list
@@ -11767,54 +11765,6 @@ fn extract_create_table_placement(sql: &str) -> Result<(String, Vec<Option<Strin
         i += ch.len_utf8();
     }
     Ok((out, policies))
-}
-
-/// TiDB `CREATE DATABASE db PLACEMENT POLICY p`: sqlparser has no grammar for
-/// the option, so drop it (the policy itself has no observable effect here).
-fn rewrite_create_database_placement(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(next) = skip_comment_or_literal(bytes, i) {
-            out.push_str(&sql[i..next]);
-            i = next;
-            continue;
-        }
-        if keyword_at(bytes, i, "CREATE") {
-            let after = skip_ws(bytes, i + "CREATE".len());
-            if keyword_at(bytes, after, "DATABASE") {
-                let end = stmt_end(bytes, i);
-                out.push_str(&strip_database_placement(&sql[i..end]));
-                i = end;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn strip_database_placement(stmt: &str) -> String {
-    let bytes = stmt.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if let Some(next) = skip_comment_or_literal(bytes, i) {
-            i = next;
-            continue;
-        }
-        if keyword_at(bytes, i, "PLACEMENT") {
-            let after = skip_ws(bytes, i + "PLACEMENT".len());
-            if keyword_at(bytes, after, "POLICY") {
-                return stmt[..i].trim_end().to_string();
-            }
-        }
-        let ch = stmt[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-    }
-    stmt.to_string()
 }
 
 fn strip_placement_from_create(stmt: &str) -> (String, Option<String>) {
@@ -22958,6 +22908,48 @@ mod token_normalization_tests {
         };
         assert_eq!(insert.partitions, vec!["p0"]);
         assert_eq!(insert.columns, vec!["a"]);
+    }
+
+    #[test]
+    fn create_database_placement_normalizes_at_token_level() {
+        assert_eq!(
+            restored("CREATE DATABASE db2 PLACEMENT POLICY x"),
+            restored("CREATE DATABASE db2")
+        );
+        assert_eq!(
+            restored("CREATE DATABASE db2 CHARACTER SET utf8mb4 PLACEMENT POLICY = 'x'"),
+            restored("CREATE DATABASE db2 CHARACTER SET utf8mb4")
+        );
+
+        // Statement boundary and multiple statements.
+        let stmts =
+            parse_sql("CREATE DATABASE a PLACEMENT POLICY p; CREATE DATABASE b CHARACTER SET utf8")
+                .unwrap();
+        assert_eq!(stmts.len(), 2);
+        assert_eq!(
+            restored("CREATE DATABASE a PLACEMENT POLICY p; CREATE DATABASE b CHARACTER SET utf8"),
+            restored("CREATE DATABASE a; CREATE DATABASE b CHARACTER SET utf8")
+        );
+
+        // A string literal holding the clause is not truncated.
+        let stmts = parse_sql("SELECT 'CREATE DATABASE db PLACEMENT POLICY x'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"CREATE DATABASE db PLACEMENT POLICY x".to_vec())
+        );
+
+        // A quoted identifier named `placement` is not treated as the clause.
+        let stmts = parse_sql("CREATE DATABASE `PLACEMENT`").unwrap();
+        let Statement::CreateDatabase(create) = &stmts[0] else {
+            panic!("expected CREATE DATABASE");
+        };
+        assert_eq!(create.name, "PLACEMENT");
     }
 
     #[test]
