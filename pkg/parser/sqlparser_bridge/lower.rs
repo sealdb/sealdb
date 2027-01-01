@@ -787,8 +787,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_national_types(&rewritten);
     // TiDB `REAL(M,D)` is `DOUBLE(M,D)`; sqlparser's `REAL` takes no precision.
     let rewritten = rewrite_real_type_precision(&rewritten);
-    // MySQL column `CHARSET gbk`: sqlparser's column option is `CHARACTER SET`.
-    let rewritten = rewrite_mysql_column_charset(&rewritten);
     // Validate temporal function fractional precision arguments on the
     // original text so the TiDB parse-error column matches.
     validate_temporal_precision_calls(&rewritten)?;
@@ -3539,49 +3537,6 @@ fn rewrite_enum_set_double_quotes(sql: &str) -> String {
                     i = j;
                     continue;
                 }
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn rewrite_mysql_column_charset(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && q != b'`' {
-                if let Some(ch) = sql[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, "charset") {
-            let after = skip_ws(bytes, i + "charset".len());
-            // `CHARSET(expr)` is the string function, not the column option.
-            if after < bytes.len() && bytes[after] != b'=' && bytes[after] != b'(' {
-                out.push_str("CHARACTER SET");
-                i += "charset".len();
-                continue;
             }
         }
         let ch = sql[i..].chars().next().unwrap();
@@ -25294,5 +25249,61 @@ mod set_assign_tests {
             panic!("expected select");
         };
         assert_eq!(sel.fields[0].expr.restore_string(), "@v := 1");
+    }
+}
+
+#[cfg(test)]
+mod column_charset_tests {
+    use super::*;
+
+    #[test]
+    fn column_charset_option_parses_structurally() {
+        let stmts = parse_sql(
+            "CREATE TABLE t (a char(20) CHARSET gbk, b varchar(10) CHARACTER SET utf8mb4)",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let chars: Vec<_> = create
+            .cols
+            .iter()
+            .map(|c| (c.name.clone(), c.charset.clone()))
+            .collect();
+        assert_eq!(
+            chars,
+            vec![
+                ("a".to_string(), Some("gbk".to_string())),
+                ("b".to_string(), Some("utf8mb4".to_string())),
+            ]
+        );
+        assert_eq!(create.charset, None);
+    }
+
+    #[test]
+    fn column_charset_in_alter_table_parses_structurally() {
+        let stmts = parse_sql("ALTER TABLE t MODIFY COLUMN a varchar(20) charset utf8mb4").unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(
+            format!("{:?}", alter.specs).contains("utf8mb4"),
+            "{:?}",
+            alter.specs
+        );
+    }
+
+    #[test]
+    fn charset_function_and_table_option_are_not_column_options() {
+        let stmts = parse_sql("CREATE TABLE t (a char(20)) CHARSET utf8mb4").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.charset.as_deref(), Some("utf8mb4"));
+        let stmts = parse_sql("SELECT CHARSET('a')").unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert!(sel.fields[0].expr.restore_string().contains("charset("));
     }
 }

@@ -43,7 +43,10 @@ use crate::ast::internal;
 ///   `START TRANSACTION PESSIMISTIC|OPTIMISTIC` transaction modes parsed
 ///   structurally;
 /// - MySQL `SET @v := expr` assignments parsed with the `:=` operator instead
-///   of text replacing it with `=`.
+///   of text replacing it with `=`;
+/// - MySQL column option `CHARSET <name>` parsed as
+///   `ColumnOption::CharacterSet` (the spelling sqlparser only accepts as
+///   `CHARACTER SET`).
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
@@ -754,6 +757,16 @@ impl Dialect for TiDBDialect {
             return Ok(Some(Ok(Some(ColumnOption::DialectSpecific(vec![
                 Token::make_keyword("BINARY"),
             ])))));
+        }
+        if peek_unquoted_word_is(parser, "CHARSET")
+            && !matches!(
+                parser.peek_nth_token_ref(1).token,
+                Token::Eq | Token::LParen
+            )
+        {
+            parser.next_token();
+            let name = parser.parse_object_name(false)?;
+            return Ok(Some(Ok(Some(ColumnOption::CharacterSet(name)))));
         }
         if peek_unquoted_word_is(parser, "AUTO_RANDOM") {
             let mut tokens = vec![Token::make_keyword("AUTO_RANDOM")];

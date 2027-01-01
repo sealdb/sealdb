@@ -243,3 +243,13 @@
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（118 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -t ddl/default_as_expression|session/common|planner/core/plan_cache -s memory` 与全量 `-s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
 
+## 25. 修复记录（2027-01-01，AU-025 部分：列选项 `CHARSET <name>` 结构化解析）
+
+- **问题**：MySQL 列定义中的 `CHARSET <name>` 简写不在 sqlparser 列选项文法内（仅支持 `CHARACTER SET`），桥接通过 `rewrite_mysql_column_charset` 全文逐字符扫描把任意 `CHARSET`（除后跟 `=`/`(`）替换成 `CHARACTER SET`，每条 SQL 多一次全文扫描与分配，且会改写表达式/其他上下文中的同名文本。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect::parse_column_option` 识别未加引号 `CHARSET` 且下一 token 非 `=`/`(` 时，消费并调用 `parse_object_name` 构造 `ColumnOption::CharacterSet`，与 sqlparser 原生 `CHARACTER SET` 路径一致；表选项 `CHARSET`/`CHARACTER SET` 与 `CHARSET(expr)` 函数仍走各自原生路径。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_mysql_column_charset` 全文扫描改写器及 `parse_sql` 流水线调用。
+  - 新增 parser 单测 `column_charset_tests`，覆盖 `CREATE TABLE` 中 `CHARSET`/`CHARACTER SET` 并列、列 `charset` 字段、`ALTER TABLE MODIFY COLUMN ... charset`、表选项 `CHARSET utf8mb4` 与 `CHARSET('a')` 函数调用。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（121 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
