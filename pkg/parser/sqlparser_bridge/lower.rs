@@ -1,4 +1,4 @@
-use super::dialect::dialect;
+use super::dialect::{cast_charset_type, dialect};
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
     ColumnDefault, ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt,
@@ -910,8 +910,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_alter_table_comment(&rewritten);
     // TiDB hypothetical index / hypothetical TiFlash replica DDL.
     let rewritten = rewrite_hypo_ddl(&rewritten);
-    // MySQL `CAST(x AS CHAR CHARSET cs)`: no such clause in sqlparser's CAST.
-    let rewritten = rewrite_mysql_cast_charset(&rewritten);
     // `ALTER INDEX name [IN]VISIBLE` must precede option stripping below, which
     // would otherwise drop the trailing visibility keyword.
     let rewritten = rewrite_alter_index_visibility(&rewritten)?;
@@ -15636,120 +15634,6 @@ fn matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-/// MySQL/TiDB `CAST(x AS CHAR CHARSET cs)` / `CAST(x AS CHAR CHARACTER SET cs)`:
-/// sqlparser's CAST grammar stops after the type, so encode the clause as the
-/// `internal::CAST_CHARSET` marker (lowered back into a CAST).
-fn rewrite_mysql_cast_charset(sql: &str) -> String {
-    let lower = sql.to_ascii_lowercase();
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut cursor = 0;
-    let mut search = 0;
-    while let Some(pos) = find_word(&lower, "cast", search) {
-        let open = skip_ws(bytes, pos + "cast".len());
-        if open >= bytes.len() || bytes[open] != b'(' {
-            search = pos + "cast".len();
-            continue;
-        }
-        let Some(close) = matching_paren(bytes, open) else {
-            break;
-        };
-        let Some((value, charset)) = split_cast_charset(&sql[open + 1..close]) else {
-            search = close + 1;
-            continue;
-        };
-        out.push_str(&sql[cursor..pos]);
-        out.push_str(internal::CAST_CHARSET);
-        out.push('(');
-        out.push_str(&value);
-        out.push_str(", '");
-        out.push_str(&charset);
-        out.push_str("')");
-        cursor = close + 1;
-        search = close + 1;
-    }
-    out.push_str(&sql[cursor..]);
-    out
-}
-
-/// `expr AS CHAR [CHARSET|CHARACTER SET] cs` → `(expr, cs)`.
-fn split_cast_charset(inner: &str) -> Option<(String, String)> {
-    let lower = inner.to_ascii_lowercase();
-    let bytes = inner.as_bytes();
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-    let mut depth = 0i32;
-    let mut as_positions: Vec<usize> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' | b'`' => {
-                let q = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-            }
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            _ if depth == 0
-                && lower[i..].starts_with("as")
-                && (i == 0 || !ident(bytes[i - 1]))
-                && bytes.get(i + 2).is_none_or(|b| !ident(*b)) =>
-            {
-                as_positions.push(i)
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let (pos, tail) = as_positions.into_iter().rev().find_map(|pos| {
-        let tail = inner[pos + 2..].trim_start();
-        tail.to_ascii_lowercase()
-            .starts_with("char")
-            .then_some((pos, tail))
-    })?;
-    let tail_lower = tail.to_ascii_lowercase();
-    // `CHARACTER SET <cs>`: the offset just past the keyword pair.
-    let character_set_end = || {
-        let k = find_word(&tail_lower, "character", 0)?;
-        let after = &tail_lower[k + "character".len()..];
-        let trimmed = after.trim_start();
-        trimmed.starts_with("set").then_some(())?;
-        Some((
-            k,
-            k + "character".len() + (after.len() - trimmed.len()) + "set".len(),
-        ))
-    };
-    let (type_part, rest) = if let Some(k) = find_word(&tail_lower, "charset", 0) {
-        (&tail[..k], &tail[k + "charset".len()..])
-    } else if let Some((k, consumed)) = character_set_end() {
-        (&tail[..k], &tail[consumed..])
-    } else {
-        return None;
-    };
-    if !type_part.trim().to_ascii_lowercase().starts_with("char") {
-        return None;
-    }
-    let charset = rest.trim().trim_start_matches('`').trim_end_matches('`');
-    // Multi-valued index form `CHAR(..) CHARSET gbk ARRAY` keeps the trailing
-    // ARRAY keyword so DDL can report the dedicated unsupported error.
-    let (charset, array_suffix) = match charset
-        .strip_suffix(" array")
-        .or_else(|| charset.strip_suffix(" ARRAY"))
-    {
-        Some(base) => (base.trim(), " array"),
-        None => (charset, ""),
-    };
-    if charset.is_empty()
-        || !charset
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return None;
-    }
-    Some((inner[..pos].to_string(), format!("{charset}{array_suffix}")))
-}
-
 /// TiDB allows expressions in a `FOREIGN KEY` column list (`FOREIGN KEY fk
 /// ((cast(doc->'$[*]' as signed array)))`). sqlparser's grammar only accepts
 /// identifiers there; replace each non-identifier item with the hidden column
@@ -17207,7 +17091,6 @@ pub fn parse_expr(sql: &str) -> Result<ExprNode> {
     // Stored expression text (generated columns, defaults, partition keys, …)
     // must not reach the internal synthetic function namespace either.
     reject_internal_function_calls(sql)?;
-    let sql = rewrite_mysql_cast_charset(sql);
     let wrapped = format!("SELECT ({sql})");
     let stmts = Parser::parse_sql(&dialect(), &wrapped).map_err(|e| {
         Error::new(
@@ -23140,10 +23023,7 @@ fn lower_function(func: &Function, ctx: &ParseContext) -> Result<ExprNode> {
     let raw_name = func.name.to_string();
     // AU-008: synthetic internal functions are not SQL builtins. Lowering
     // constructs them from dedicated syntax nodes; a user-authored call that
-    // still arrives as `Expr::Function` must report TiDB's 1305. Rewriter
-    // markers are exempt here because the text rewrites inject them after the
-    // pre-parse scan; they are converted to ordinary nodes below, or rejected
-    // at the generic fallthrough if they were not produced by a rewrite.
+    // still arrives as `Expr::Function` must report TiDB's 1305.
     // `CHAR(... USING ...)` is built directly by `TiDBDialect::parse_prefix`
     // and consumed by the dedicated branch below.
     if internal::is_lowering_internal_function(&raw_name)
@@ -23269,29 +23149,6 @@ fn lower_function(func: &Function, ctx: &ParseContext) -> Result<ExprNode> {
             })
             .collect();
     }
-    // `CAST(x AS CHAR CHARSET cs)` — sqlparser has no charset clause there, so
-    // `rewrite_mysql_cast_charset` turns it into this marker call.
-    if name.eq_ignore_ascii_case(internal::CAST_CHARSET) && args.len() == 2 {
-        let mut it = args.into_iter();
-        let expr = it.next().unwrap();
-        let charset = match it.next() {
-            Some(ExprNode::Value(v)) => match v.datum {
-                Datum::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
-                _ => return Err(Error::unsupported("cast charset argument")),
-            },
-            _ => return Err(Error::unsupported("cast charset argument")),
-        };
-        let target = if let Some(base) = charset.strip_suffix(" array") {
-            format!("char charset {base} array")
-        } else {
-            format!("char charset {charset}")
-        };
-        return Ok(ExprNode::Cast(FuncCastExpr {
-            expr: Box::new(expr),
-            target,
-            json: false,
-        }));
-    }
     // `CHAR(expr USING cs)` — `TiDBDialect::parse_prefix` builds this internal
     // call directly with the charset as the trailing string argument.
     if name.eq_ignore_ascii_case(internal::CHAR_USING) && args.len() >= 2 {
@@ -23356,9 +23213,9 @@ fn lower_function(func: &Function, ctx: &ParseContext) -> Result<ExprNode> {
     } else {
         args
     };
-    // A leftover internal marker name here was not produced by a rewrite (all
-    // marker forms above returned or were renamed): reject it like any other
-    // unknown function instead of leaking it to the evaluator.
+    // A user-written internal function name that reached this fallthrough is
+    // rejected like any other unknown function instead of leaking to the
+    // evaluator.
     if internal::is_reserved_internal_function(&name) {
         return Err(unknown_function_error(&name));
     }
@@ -24893,6 +24750,22 @@ fn data_type_name(tp: &DataType) -> String {
             Some(len) => format!("CHAR({})", character_length(len)),
             None => "CHAR".to_string(),
         },
+        // `CAST(x AS CHAR CHARSET cs [ARRAY])` carries its charset as a custom
+        // type so the string target stays compatible with evaluator/planner.
+        DataType::Custom(name, modifiers)
+            if *name == cast_charset_type() && !modifiers.is_empty() =>
+        {
+            let charset = modifiers[0].trim();
+            let array = modifiers
+                .iter()
+                .skip(1)
+                .any(|modifier| modifier.eq_ignore_ascii_case("ARRAY"));
+            if array {
+                format!("char charset {charset} array")
+            } else {
+                format!("char charset {charset}")
+            }
+        }
         DataType::Varchar(len) => match len {
             Some(len) => format!("VARCHAR({})", character_length(len)),
             None => "VARCHAR".to_string(),
@@ -25152,11 +25025,24 @@ mod paren_from_tests {
             "cast(a as char charset latin1)",
         ] {
             let expr = parse_expr(sql).expect("cast charset parses");
+            let ExprNode::Cast(cast) = &expr else {
+                panic!("expected cast, got {expr:?}");
+            };
+            assert_eq!(cast.target, "char charset latin1");
             assert_eq!(
                 expr.restore_string_generated(),
                 "cast(`a` as char charset latin1)"
             );
         }
+        // Multi-valued index functional key form keeps the ARRAY marker.
+        let expr = parse_expr("cast(a as char(10) charset gbk array)").expect("array cast");
+        let ExprNode::Cast(cast) = &expr else {
+            panic!("expected cast, got {expr:?}");
+        };
+        assert_eq!(cast.target, "char charset gbk array");
+        // Plain CAST without a charset clause still parses.
+        let expr = parse_expr("cast(a as char(10))").expect("plain cast");
+        assert!(matches!(expr, ExprNode::Cast(_)));
     }
 
     #[test]
@@ -25381,11 +25267,11 @@ mod internal_function_namespace_tests {
     #[test]
     fn rejects_quoted_qualified_and_commented_calls() {
         for sql in [
-            "SELECT `__sealdb_cast_charset`(1)",
+            "SELECT `__sealdb_interval`(1)",
             "SELECT `__SEALDB_GETVAR`('@a')",
             "SELECT db.__like_escape('!', 'a', 'a', 0, 0)",
             "SELECT /*!50000 __collate('a', 'utf8mb4_bin') */",
-            "SELECT \"__sealdb_cast_charset\"(1)",
+            "SELECT \"__sealdb_trim_both\"(1)",
             "SELECT 1 WHERE __SEALDB_TRIM_BOTH /* x */ ('a', 'b') = 'a'",
         ] {
             let (code, msg) = parse_err(sql);

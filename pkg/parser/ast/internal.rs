@@ -9,26 +9,23 @@
 //! These names are implementation details, never part of the SQL function
 //! namespace. They are collected here so that:
 //!
-//! * [`is_rewriter_marker`] marks the few names injected into SQL *text* by the
-//!   bridge's text rewrites (they reach lowering as ordinary `Expr::Function`
-//!   nodes and must be accepted there);
+//! * [`is_rewriter_marker`] marks names injected into SQL *text* by the
+//!   bridge's text rewrites. No rewrite injects function markers any more, so
+//!   the list is empty and kept for the internal-namespace audits;
 //! * [`is_lowering_internal_function`] marks the names lowering/session/planner
 //!   construct from dedicated syntax nodes — a user-written call to any of them
 //!   is rejected with TiDB's 1305 `FUNCTION … does not exist`;
 //! * [`is_reserved_internal_function`] is the union used by the pre-parse text
-//!   scan that rejects user SQL calling any internal function, including the
-//!   rewriter markers;
+//!   scan that rejects user SQL calling any internal function;
 //! * [`is_fold_barrier`] / [`is_interval_function`] replace the ad-hoc string
 //!   checks in constant folding.
 
-/// Marker for `CAST(x AS CHAR CHARSET cs)`, which sqlparser cannot parse.
-pub const CAST_CHARSET: &str = "__sealdb_cast_charset";
-
 /// Names injected into rewritten SQL text by `parse_sql`'s rewrite passes.
 ///
-/// They are parsed back as functions and recognized by lowering; user SQL can
-/// never contain them because the pre-parse scan rejects the original text.
-pub const REWRITER_FUNCTIONS: &[&str] = &[CAST_CHARSET];
+/// No text rewrite injects synthetic function calls any more: every function
+/// this bridge needs is either a real SQL function or parsed structurally by
+/// `TiDBDialect`. The list is kept empty for the internal-namespace audits.
+pub const REWRITER_FUNCTIONS: &[&str] = &[];
 
 /// User-variable read (`@v`) evaluated per row.
 pub const VAR_READ: &str = "__sealdb_getvar";

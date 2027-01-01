@@ -1,9 +1,9 @@
 use std::any::TypeId;
 
 use sqlparser::ast::{
-    BinaryOperator, ColumnOption, DateTimeField, Expr, ExtractSyntax, Function, FunctionArg,
-    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, Interval, ObjectName,
-    Statement, UnaryOperator, Value,
+    BinaryOperator, CastKind, ColumnOption, DataType, DateTimeField, Expr, ExtractSyntax, Function,
+    FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, Interval,
+    ObjectName, Statement, UnaryOperator, Value,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
@@ -31,7 +31,9 @@ use crate::ast::internal;
 ///   sqlparser) and `CHAR(expr … USING charset)` parsed directly into function
 ///   calls instead of pre-parse text renames;
 /// - MySQL composite interval units (`INTERVAL '2:30' MINUTE_SECOND`,
-///   `EXTRACT(DAY_SECOND FROM …)`) as `DateTimeField::Custom`.
+///   `EXTRACT(DAY_SECOND FROM …)`) as `DateTimeField::Custom`;
+/// - MySQL `CAST(expr AS CHAR[(_)] [CHARSET|CHARACTER SET] cs [ARRAY])` as an
+///   `Expr::Cast` whose `DataType::Custom` carries the target charset.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
     mysql: MySqlDialect,
@@ -231,6 +233,56 @@ fn is_interval_unit_word(word: &str) -> bool {
     )
 }
 
+/// Name of the `DataType::Custom` that carries a `CAST(… AS CHAR CHARSET cs)`
+/// target charset. Lowering maps it back to `char charset <cs> [array]`.
+pub fn cast_charset_type() -> ObjectName {
+    ObjectName::from(vec![Ident::new("CHAR"), Ident::new("CHARSET")])
+}
+
+/// Parse `CAST(expr AS CHAR[(n)] [CHARSET|CHARACTER SET] cs [ARRAY])`.
+///
+/// `maybe_parse` reverts if the CAST has no charset clause, so ordinary casts
+/// fall through to sqlparser's own `CAST` grammar.
+fn parse_cast_charset(parser: &mut Parser) -> Result<Expr, ParserError> {
+    parser.next_token(); // CAST
+    parser.expect_token(&Token::LParen)?;
+    let expr = parser.parse_expr()?;
+    parser.expect_keyword(Keyword::AS)?;
+    let data_type = parser.parse_data_type()?;
+    if !matches!(data_type, DataType::Char(_)) {
+        return Err(ParserError::ParserError(
+            "expected CHAR type before CHARSET".to_string(),
+        ));
+    }
+    if !(parser.parse_keyword(Keyword::CHARSET)
+        || parser.parse_keywords(&[Keyword::CHARACTER, Keyword::SET]))
+    {
+        return Err(ParserError::ParserError(
+            "expected CHARSET or CHARACTER SET".to_string(),
+        ));
+    }
+    let charset = match parser.next_token().token {
+        Token::Word(word) => word.value,
+        token => {
+            return Err(ParserError::ParserError(format!(
+                "expected charset name, found {token}"
+            )));
+        }
+    };
+    let array = parser.parse_keyword(Keyword::ARRAY);
+    parser.expect_token(&Token::RParen)?;
+    let mut modifiers = vec![charset];
+    if array {
+        modifiers.push("ARRAY".to_string());
+    }
+    Ok(Expr::Cast {
+        kind: CastKind::Cast,
+        expr: Box::new(expr),
+        data_type: DataType::Custom(cast_charset_type(), modifiers),
+        format: None,
+    })
+}
+
 fn parse_char_using(parser: &mut Parser) -> Result<Expr, ParserError> {
     parser.next_token(); // CHAR
     parser.expect_token(&Token::LParen)?;
@@ -405,6 +457,19 @@ impl Dialect for TiDBDialect {
                 }
             } else if let Some(unit) = composite_interval_unit_ahead(parser) {
                 return Some(parse_composite_interval(parser, unit));
+            }
+        }
+        // MySQL `CAST(x AS CHAR CHARSET cs)`: sqlparser's CAST grammar stops
+        // after the data type and has no charset clause.
+        if peek_unquoted_word_is(parser, "CAST")
+            && matches!(parser.peek_nth_token_ref(1).token, Token::LParen)
+            && (paren_has_top_level_word(parser, 1, "CHARSET")
+                || paren_has_top_level_word(parser, 1, "CHARACTER"))
+        {
+            match parser.maybe_parse(parse_cast_charset) {
+                Ok(Some(expr)) => return Some(Ok(expr)),
+                Ok(None) => {}
+                Err(err) => return Some(Err(err)),
             }
         }
         // MySQL `EXTRACT(<composite unit> FROM <expr>)`: sqlparser's

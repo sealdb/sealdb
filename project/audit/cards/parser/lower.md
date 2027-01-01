@@ -156,7 +156,7 @@
 - **修复**：
   - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect::parse_prefix` 新增结构化前缀解析——`CHARSET(` 直接调用 `Parser::parse_function` 生成名为 `charset` 的普通函数；`INTERVAL(` 在匹配右括号后不是时间单位关键字时解析为 `interval` 函数，否则回落给 sqlparser 的区间字面量解析（`INTERVAL (1 + 2) DAY` 保持区间语义）；`CHAR(` 在顶层括号内含 `USING` 时直接解析参数列表、`USING` 与字符集名，构造内部 `__char_using` 函数调用节点并以尾随字符串携带字符集。
   - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_charset_function`、`rewrite_char_using_charset`、`rewrite_interval_function` 与 `split_char_using` 及 `parse_sql` 流水线调用；移除 `CHARSET_FN`/`INTERVAL_FN` 的 lowering 名称映射；`CHAR_USING` 分支直接消费解析器构造的内部调用（并在通用内部函数拒绝检查中放行该节点，用户直写仍由解析前扫描以 1305 拒绝）；RANGE 分区 `INTERVAL (…)` 提取不再接受已删除的 `__sealdb_interval_fn` 标记。
-  - `pkg/parser/ast/internal.rs`：删除 `CHARSET_FN`、`INTERVAL_FN`、`CHAR_USING_MARKER` 常量及 `REWRITER_FUNCTIONS` 注册（`INTERVAL_COMPOSITE` 已在第 17 节删除，当前仅保留 `CAST_CHARSET`）。
+  - `pkg/parser/ast/internal.rs`：删除 `CHARSET_FN`、`INTERVAL_FN`、`CHAR_USING_MARKER` 常量及 `REWRITER_FUNCTIONS` 注册（`INTERVAL_COMPOSITE` 已在第 17 节、`CAST_CHARSET` 已在第 18 节删除，`REWRITER_FUNCTIONS` 现为空）。
   - 新增 parser 单测 `charset_interval_and_char_using_parse_structurally`，覆盖 `CHARSET('a')`、`INTERVAL(3, 1, 2)`、`INTERVAL (1 + 2) DAY` 区间字面量、`CHAR(77, 78 USING UTF8MB4)` 参数/字符集/restore 无内部标记泄漏、未知字符集报错；内部函数命名空间拒绝用例改用 `__sealdb_cast_charset`。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
@@ -169,7 +169,18 @@
 - **修复**：
   - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect::parse_prefix` 直接结构化解析——`INTERVAL` 后非 `(` 时向前扫描值表达式（跳过括号嵌套、字符串 token、在单字段单位/逗号/分号/右括号处终止）遇到复合单位即消费并构造 `Expr::Interval { leading_field: Some(DateTimeField::Custom(Ident(<UNIT>))) }`；`EXTRACT(` 后首个 token 为复合单位时直接解析 `FROM <expr>` 并构造 `Expr::Extract { field: DateTimeField::Custom(...), syntax: From }`；标准 `INTERVAL 1 DAY`、`INTERVAL (1 + 2) DAY` 与 `INTERVAL(N, …)` 仍走原有路径。
   - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_mysql_interval_minute_second`、`rewrite_extract_composite_units`、`composite_extract_unit`、`find_composite_interval_unit`、`COMPOSITE_INTERVAL_UNITS` 与 `parse_sql` 流水线调用；`lower_interval_parts` 与窗口帧 `lower_frame_offset` 直接取 `leading_field` 字符串并统一大写（顺带修正此前窗口帧用 `Debug` 输出 `Some(...)` 拼单位的问题）；移除 `__sealdb_interval_composite` 与 `SEALDB_MS:` 恢复分支。
-  - `pkg/parser/ast/internal.rs`：删除 `INTERVAL_COMPOSITE` 常量及 `REWRITER_FUNCTIONS` 注册，当前仅剩 `CAST_CHARSET`。
+  - `pkg/parser/ast/internal.rs`：删除 `INTERVAL_COMPOSITE` 常量及 `REWRITER_FUNCTIONS` 注册（`CAST_CHARSET` 在第 18 节删除，`REWRITER_FUNCTIONS` 现为空）。
   - 新增 parser 单测 `composite_interval_and_extract_parse_structurally`，覆盖 `INTERVAL 2.2 MINUTE_SECOND`、`INTERVAL -2.2 DAY_SECOND`、`EXTRACT(DAY_SECOND FROM …)`、`EXTRACT(YEAR_MONTH FROM t)` restore 无内部标记、`DATE_ADD(d, INTERVAL 1 DAY)` 与 `INTERVAL(1 + 2) DAY` 回归，以及复合单位窗口帧解析。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets --quiet`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -t expression/time -s memory`（`PASS: memory=1`）及全量 `-s memory`；`python3 project/scripts/audit_gate.py` PASS。
-- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_mysql_cast_charset`、`rewrite_national_types` 等）、会话态线程局部广播与 34k 行单体仍 open。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 18. 修复记录（2027-01-01，AU-025 部分：`CAST(… AS CHAR CHARSET cs)` 结构化解析）
+
+- **问题**：MySQL/TiDB 的 `CAST(expr AS CHAR CHARSET cs)` / `CAST(expr AS CHAR CHARACTER SET cs)` / `CAST(expr AS CHAR(n) CHARSET cs ARRAY)` 在 sqlparser 的 CAST 文法中缺失 `CHARSET`/`CHARACTER SET` 子句；桥接通过 `rewrite_mysql_cast_charset` 全文字符扫描器（含 `split_cast_charset`）把整个 CAST 改写为合成函数 `__sealdb_cast_charset(expr, 'cs')`，lowering 再依据 `CAST_CHARSET` 标记与字符串后缀恢复 `cast.target = "char charset cs"`，并由 `parse_sql` 与 `parse_expr` 两处流水线调用；`REWRITER_FUNCTIONS` 因此仍保留唯一标记。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect::parse_prefix` 在 `CAST(` 的前置 token 扫描发现顶层 `CHARSET`/`CHARACTER` 时，以 `Parser::maybe_parse` 尝试直接解析 `CAST(expr AS CHAR[(n)] [CHARSET|CHARACTER SET] cs [ARRAY])`——校验类型为 `DataType::Char`、消费字符集名与可选 `ARRAY`，构造 `Expr::Cast { data_type: DataType::Custom(cast_charset_type(), vec![charset, "ARRAY"?]) }`；普通 CAST 因 `maybe_parse` 回退仍走 sqlparser 原生 CAST 文法。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_mysql_cast_charset`、`split_cast_charset` 及 `parse_sql`/`parse_expr` 调用；删除 `lower_function` 中 `CAST_CHARSET` 标记分支；`data_type_name` 识别 `CHAR.CHARSET` 自定义类型并生成原有 `char charset <cs> [array]` 目标串（保留 charset 大小写与 ARRAY 标记）。
+  - `pkg/parser/ast/internal.rs`：删除 `CAST_CHARSET` 常量与 `REWRITER_FUNCTIONS` 条目，`REWRITER_FUNCTIONS` 现为空（无文本改写注入合成函数）；更新模块注释。
+  - 扩展 `cast_charset_round_trips` 单测，断言 `CHARACTER SET`/`CHARSET` 两种写法的 `cast.target`、多值索引 `CHAR(10) CHARSET gbk ARRAY` 目标串及普通 `CAST(a AS CHAR(10))` 仍解析；内部函数命名空间拒绝用例改用仍在使用的 `__sealdb_interval`/`__sealdb_trim_both`。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -t new_character_set -s memory`（`PASS: memory=1`）及全量 `-s memory`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
