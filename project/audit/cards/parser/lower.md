@@ -310,4 +310,11 @@
   - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_alter_drop_key`、`rewrite_show_engines`、`rewrite_show_master_status`、`rewrite_show_privileges` 四个文本扫描改写器及流水线调用，改为引用共享常量。
   - 扩展 parser 单测 `token_normalization_tests`：`alter_drop_key_normalizes_to_drop_index`（比较 `DROP KEY`/`DROP INDEX` lowering 结果与字符串字面量不被改写）、`show_catalog_statements_decode_kinds`（三条 SHOW 解码为对应 `ShowStmtKind` 且清空 `db_name`，字符串不误改）。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（136 passed）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+## 32. 修复记录（2027-01-01，AU-025 部分：SHOW 诊断/统计语句 token 级规范化）
+
+- **问题**：`rewrite_show_warnings`、`rewrite_show_errors`、`rewrite_show_builtins`、`rewrite_show_table_status`、`rewrite_show_stats_topn`、`rewrite_show_stats_buckets`、`rewrite_show_stats_histograms` 七个独立全文扫描改写器分别把对应 `SHOW` 语句改写为伪 schema 的 `SHOW TABLES FROM <marker>`，各自重复词法处理、不区分字符串/注释且未限制语句起始位置。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：将 `normalize_show_catalog_tokens` 扩展为表驱动的 `SHOW_MARKER_FORMS`（覆盖 `ENGINES`、`MASTER STATUS`、`PRIVILEGES`、`WARNINGS`、`ERRORS`、`BUILTINS`、`TABLE STATUS`、`STATS_TOPN`、`STATS_BUCKETS`、`STATS_HISTOGRAMS`），仅在语句起始 `SHOW` 处匹配并保留后续 `WHERE`/`LIKE` token；迁移七个 `SHOW_*_SCHEMA` 常量为 `pub(crate)` 共享。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除上述七个全文扫描改写器与流水线调用，保留各自的 `decode_show_*` 解码函数；扩展 `token_normalization_tests::show_catalog_statements_decode_kinds` 覆盖全部十种 `SHOW` 形态及 `SHOW STATS_TOPN WHERE …` 过滤器保留。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（136 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_lock_of_list` 等）、会话态线程局部广播与 34k 行单体仍 open。

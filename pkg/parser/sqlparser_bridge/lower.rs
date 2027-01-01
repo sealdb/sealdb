@@ -1,6 +1,8 @@
 use super::dialect::{
-    DML_IGNORE_HINT, SHOW_ENGINES_SCHEMA, SHOW_MASTER_STATUS_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
-    cast_charset_type, dialect, parse_sql_statements,
+    DML_IGNORE_HINT, SHOW_BUILTINS_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA,
+    SHOW_MASTER_STATUS_SCHEMA, SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA,
+    SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA,
+    SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect, parse_sql_statements,
 };
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
@@ -722,14 +724,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_describe_column(&rewritten);
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
     let rewritten = rewrite_show_bindings(&rewritten);
-    let rewritten = rewrite_show_warnings(&rewritten);
-    let rewritten = rewrite_show_stats_topn(&rewritten);
-    let rewritten = rewrite_show_stats_buckets(&rewritten);
-    let rewritten = rewrite_show_stats_histograms(&rewritten);
     let rewritten = rewrite_show_open_tables(&rewritten, ctx);
-    let rewritten = rewrite_show_errors(&rewritten);
-    let rewritten = rewrite_show_builtins(&rewritten);
-    let rewritten = rewrite_show_table_status(&rewritten);
     let rewritten = rewrite_show_next_row_id(&rewritten, ctx);
     let rewritten = rewrite_alter_add_columns_paren(&rewritten);
     let rewritten = rewrite_rename_index(&rewritten);
@@ -2359,15 +2354,8 @@ const SHOW_INDEX_SCHEMA: &str = "__sealdb_index__";
 const SHOW_DDL_JOBS_SCHEMA: &str = "__sealdb_ddl_jobs__";
 const SHOW_BINDINGS_SCHEMA: &str = "__sealdb_bindings__";
 const SHOW_OPEN_TABLES_SCHEMA: &str = "__sealdb_open_tables__";
-const SHOW_ERRORS_SCHEMA: &str = "__sealdb_errors__";
-const SHOW_BUILTINS_SCHEMA: &str = "__sealdb_builtins__";
-const SHOW_TABLE_STATUS_SCHEMA: &str = "__sealdb_table_status__";
-const SHOW_WARNINGS_SCHEMA: &str = "__sealdb_warnings__";
-const SHOW_STATS_TOPN_SCHEMA: &str = "__sealdb_stats_topn__";
-const SHOW_STATS_BUCKETS_SCHEMA: &str = "__sealdb_stats_buckets__";
 /// Marker schema for `SHOW TABLE <tbl> NEXT_ROW_ID` (rewritten to SHOW TABLES).
 const SHOW_NEXT_ROW_ID_SCHEMA: &str = "__sealdb_next_row_id__";
-const SHOW_STATS_HISTOGRAMS_SCHEMA: &str = "__sealdb_stats_histograms__";
 const RENAME_INDEX_MARKER: &str = "__sealdb_rename_index__";
 const RENAME_INDEX_SEP: char = '\u{1f}';
 
@@ -4401,71 +4389,6 @@ fn split_top_level_commas(text: &str) -> Vec<String> {
     parts
 }
 
-fn rewrite_show_warnings(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 24);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "WARNINGS") {
-                out.push_str("SHOW TABLES FROM `");
-                out.push_str(SHOW_WARNINGS_SCHEMA);
-                out.push('`');
-                i = after_show + "WARNINGS".len();
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
-/// sqlparser has no `SHOW STATS_TOPN`; rewrite to SHOW TABLES FROM a marker
-/// schema while keeping the `WHERE` clause, then decode it back.
-fn rewrite_show_stats_topn(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 24);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "STATS_TOPN") {
-                out.push_str("SHOW TABLES FROM `");
-                out.push_str(SHOW_STATS_TOPN_SCHEMA);
-                out.push('`');
-                i = after_show + "STATS_TOPN".len();
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
-/// TiDB `SHOW STATS_BUCKETS [WHERE …]`; sqlparser has no such statement, so
-/// it is rewritten to `SHOW TABLES FROM <marker>` (keeping the `WHERE`), and
-/// decoded back to `StatsBuckets`.
-fn rewrite_show_stats_buckets(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "STATS_BUCKETS") {
-                out.push_str("SHOW TABLES FROM `");
-                out.push_str(SHOW_STATS_BUCKETS_SCHEMA);
-                out.push('`');
-                i = after_show + "STATS_BUCKETS".len();
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
 fn decode_show_stats_buckets(show: &mut ShowStmt) {
     if show.kind == ShowStmtKind::Tables
         && show
@@ -4476,29 +4399,6 @@ fn decode_show_stats_buckets(show: &mut ShowStmt) {
         show.kind = ShowStmtKind::StatsBuckets;
         show.db_name = None;
     }
-}
-
-/// TiDB `SHOW STATS_HISTOGRAMS [WHERE …]`; sqlparser has no such statement, so
-/// it is rewritten to `SHOW TABLES FROM <marker>` (keeping the `WHERE`), and
-/// decoded back to `StatsHistograms`.
-fn rewrite_show_stats_histograms(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "STATS_HISTOGRAMS") {
-                out.push_str("SHOW TABLES FROM `");
-                out.push_str(SHOW_STATS_HISTOGRAMS_SCHEMA);
-                out.push('`');
-                i = after_show + "STATS_HISTOGRAMS".len();
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
 }
 
 fn decode_show_stats_histograms(show: &mut ShowStmt) {
@@ -4571,28 +4471,6 @@ fn decode_show_open_tables(show: &mut ShowStmt, ctx: &ParseContext) {
     }
 }
 
-fn rewrite_show_errors(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 24);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "ERRORS") {
-                out.push_str("SHOW TABLES FROM `");
-                out.push_str(SHOW_ERRORS_SCHEMA);
-                out.push('`');
-                i = after_show + "ERRORS".len();
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 fn decode_show_errors(show: &mut ShowStmt) {
     if show.kind == ShowStmtKind::Tables
         && show
@@ -4605,28 +4483,6 @@ fn decode_show_errors(show: &mut ShowStmt) {
     }
 }
 
-fn rewrite_show_builtins(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 24);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "BUILTINS") {
-                out.push_str("SHOW TABLES FROM `");
-                out.push_str(SHOW_BUILTINS_SCHEMA);
-                out.push('`');
-                i = after_show + "BUILTINS".len();
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 fn decode_show_builtins(show: &mut ShowStmt) {
     if show.kind == ShowStmtKind::Tables
         && show
@@ -4637,31 +4493,6 @@ fn decode_show_builtins(show: &mut ShowStmt) {
         show.kind = ShowStmtKind::Builtins;
         show.db_name = None;
     }
-}
-
-fn rewrite_show_table_status(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "TABLE") {
-                let after_table = skip_ws(bytes, after_show + "TABLE".len());
-                if keyword_at(bytes, after_table, "STATUS") {
-                    out.push_str("SHOW TABLES FROM `");
-                    out.push_str(SHOW_TABLE_STATUS_SCHEMA);
-                    out.push('`');
-                    i = after_table + "STATUS".len();
-                    continue;
-                }
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 fn decode_show_table_status(show: &mut ShowStmt) {
@@ -24729,6 +24560,13 @@ mod token_normalization_tests {
             ("SHOW ENGINES", ShowStmtKind::Engines),
             ("SHOW MASTER STATUS", ShowStmtKind::MasterStatus),
             ("SHOW PRIVILEGES", ShowStmtKind::Privileges),
+            ("SHOW WARNINGS", ShowStmtKind::Warnings),
+            ("SHOW ERRORS", ShowStmtKind::Errors),
+            ("SHOW BUILTINS", ShowStmtKind::Builtins),
+            ("SHOW TABLE STATUS", ShowStmtKind::TableStatus),
+            ("SHOW STATS_TOPN", ShowStmtKind::StatsTopN),
+            ("SHOW STATS_BUCKETS", ShowStmtKind::StatsBuckets),
+            ("SHOW STATS_HISTOGRAMS", ShowStmtKind::StatsHistograms),
         ] {
             let stmts = parse_sql(sql).unwrap();
             let Statement::Show(show) = &stmts[0] else {
@@ -24737,6 +24575,14 @@ mod token_normalization_tests {
             assert_eq!(show.kind, kind);
             assert_eq!(show.db_name, None);
         }
+
+        // Trailing filter clauses survive the marker rewrite.
+        let stmts = parse_sql("SHOW STATS_TOPN WHERE db_name = 'x'").unwrap();
+        let Statement::Show(show) = &stmts[0] else {
+            panic!("expected SHOW");
+        };
+        assert_eq!(show.kind, ShowStmtKind::StatsTopN);
+        assert!(show.filter.is_some());
 
         // SHOW inside a string literal is untouched.
         let stmts = parse_sql("SELECT 'SHOW ENGINES'").unwrap();

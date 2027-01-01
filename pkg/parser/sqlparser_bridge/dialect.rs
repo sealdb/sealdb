@@ -612,6 +612,29 @@ fn normalize_backslash_null_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithS
 pub(crate) const SHOW_ENGINES_SCHEMA: &str = "__sealdb_show_engines__";
 pub(crate) const SHOW_MASTER_STATUS_SCHEMA: &str = "__sealdb_show_master_status__";
 pub(crate) const SHOW_PRIVILEGES_SCHEMA: &str = "__sealdb_show_privileges__";
+pub(crate) const SHOW_WARNINGS_SCHEMA: &str = "__sealdb_warnings__";
+pub(crate) const SHOW_ERRORS_SCHEMA: &str = "__sealdb_errors__";
+pub(crate) const SHOW_BUILTINS_SCHEMA: &str = "__sealdb_builtins__";
+pub(crate) const SHOW_TABLE_STATUS_SCHEMA: &str = "__sealdb_table_status__";
+pub(crate) const SHOW_STATS_TOPN_SCHEMA: &str = "__sealdb_stats_topn__";
+pub(crate) const SHOW_STATS_BUCKETS_SCHEMA: &str = "__sealdb_stats_buckets__";
+pub(crate) const SHOW_STATS_HISTOGRAMS_SCHEMA: &str = "__sealdb_stats_histograms__";
+
+/// `SHOW <name>` forms that sqlparser has no dedicated statement variant for;
+/// keyword, extra trailing keyword (if two-word) and the pseudo schema marker
+/// that lowering decodes back to the real `ShowStmtKind`.
+const SHOW_MARKER_FORMS: &[(&str, Option<&str>, &str)] = &[
+    ("ENGINES", None, SHOW_ENGINES_SCHEMA),
+    ("MASTER", Some("STATUS"), SHOW_MASTER_STATUS_SCHEMA),
+    ("PRIVILEGES", None, SHOW_PRIVILEGES_SCHEMA),
+    ("WARNINGS", None, SHOW_WARNINGS_SCHEMA),
+    ("ERRORS", None, SHOW_ERRORS_SCHEMA),
+    ("BUILTINS", None, SHOW_BUILTINS_SCHEMA),
+    ("TABLE", Some("STATUS"), SHOW_TABLE_STATUS_SCHEMA),
+    ("STATS_TOPN", None, SHOW_STATS_TOPN_SCHEMA),
+    ("STATS_BUCKETS", None, SHOW_STATS_BUCKETS_SCHEMA),
+    ("STATS_HISTOGRAMS", None, SHOW_STATS_HISTOGRAMS_SCHEMA),
+];
 
 /// TiDB accepts `ALTER TABLE … DROP KEY name` as a synonym for `DROP INDEX`.
 /// sqlparser only parses `DROP INDEX`, so normalize the two-word operation
@@ -659,9 +682,10 @@ fn normalize_alter_drop_key_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithS
     out
 }
 
-/// TiDB `SHOW ENGINES` / `SHOW MASTER STATUS` / `SHOW PRIVILEGES`: sqlparser
-/// has no dedicated statement variants, so canonicalize them to a
-/// `SHOW TABLES FROM <marker>` statement that lowering decodes back.
+/// TiDB `SHOW <name>` statements that sqlparser cannot parse (`SHOW ENGINES`,
+/// `SHOW MASTER STATUS`, `SHOW WARNINGS`, `SHOW TABLE STATUS`, `SHOW
+/// STATS_*`, …): canonicalize them to a `SHOW TABLES FROM <marker>` statement
+/// that lowering decodes back.
 fn normalize_show_catalog_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(tokens.len() + 8);
     let mut i = 0usize;
@@ -683,32 +707,28 @@ fn normalize_show_catalog_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
         at_statement_start = false;
         if is_start && token_is_unquoted_word(&token.token, "SHOW") {
             let after = next_non_trivia_token(&tokens, i + 1);
-            let matched = if tokens
-                .get(after)
-                .is_some_and(|next| token_is_unquoted_word(&next.token, "ENGINES"))
-            {
-                Some((after, SHOW_ENGINES_SCHEMA))
-            } else if tokens
-                .get(after)
-                .is_some_and(|next| token_is_unquoted_word(&next.token, "PRIVILEGES"))
-            {
-                Some((after, SHOW_PRIVILEGES_SCHEMA))
-            } else if tokens
-                .get(after)
-                .is_some_and(|next| token_is_unquoted_word(&next.token, "MASTER"))
-            {
-                let status = next_non_trivia_token(&tokens, after + 1);
-                if tokens
-                    .get(status)
-                    .is_some_and(|next| token_is_unquoted_word(&next.token, "STATUS"))
+            let mut matched = None;
+            for (head, tail, schema) in SHOW_MARKER_FORMS {
+                if !tokens
+                    .get(after)
+                    .is_some_and(|next| token_is_unquoted_word(&next.token, head))
                 {
-                    Some((status, SHOW_MASTER_STATUS_SCHEMA))
-                } else {
-                    None
+                    continue;
                 }
-            } else {
-                None
-            };
+                if let Some(tail) = tail {
+                    let second = next_non_trivia_token(&tokens, after + 1);
+                    if tokens
+                        .get(second)
+                        .is_some_and(|next| token_is_unquoted_word(&next.token, tail))
+                    {
+                        matched = Some((second, *schema));
+                        break;
+                    }
+                } else {
+                    matched = Some((after, *schema));
+                    break;
+                }
+            }
             if let Some((last, schema)) = matched {
                 out.push(token.clone());
                 out.push(space_token(token.span));
