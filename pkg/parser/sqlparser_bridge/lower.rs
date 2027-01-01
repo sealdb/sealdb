@@ -118,6 +118,10 @@ pub struct ParseContext {
     pending_drop_global_temp: RefCell<Vec<bool>>,
     projection_text_source: RefCell<Option<String>>,
     pending_show_next_row_id: RefCell<Option<TableName>>,
+    /// Number of `TableVersion::TimestampAsOf` clauses recorded by
+    /// `rewrite_as_of_timestamp`. Lowering consumes one per table factor and
+    /// rejects a version clause the rewrite did not produce.
+    pending_as_of_count: Cell<usize>,
     oracle_dup_derived: RefCell<Vec<String>>,
     oracle_dup_counter: RefCell<HashMap<String, usize>>,
 }
@@ -196,6 +200,7 @@ impl ParseContext {
         self.pending_partial_index_predicates.borrow_mut().clear();
         self.pending_group_by_order.set(false);
         *self.pending_show_next_row_id.borrow_mut() = None;
+        self.pending_as_of_count.set(0);
         self.pending_admin_reload.set(None);
         self.pending_admin_op.borrow_mut().take();
         self.pending_drop_global_temp.borrow_mut().clear();
@@ -1039,8 +1044,9 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // `SET TRANSACTION … AS OF TIMESTAMP …` — strip before sqlparser; the
     // session still detects stale-read intent from the original SQL text.
     let rewritten = strip_set_txn_as_of(&rewritten);
-    // TiDB `FROM t AS OF TIMESTAMP <expr>` stale read (no sqlparser grammar).
-    let rewritten = rewrite_as_of_timestamp(&rewritten);
+    // TiDB `FROM t AS OF TIMESTAMP <expr>` stale read (no sqlparser grammar):
+    // spell it as sqlparser's `TIMESTAMP AS OF <expr>` table version.
+    let rewritten = rewrite_as_of_timestamp(&rewritten, ctx);
     // MySQL 8 / TiDB `x MEMBER OF (json_array)` — no sqlparser grammar.
     let rewritten = rewrite_member_of(&rewritten);
     // TiDB `TABLESAMPLE REGIONS()` has no sqlparser grammar.
@@ -9156,21 +9162,17 @@ fn try_unwrap_union_derived(sql: &str, bytes: &[u8], start: usize) -> Option<(St
     Some((rewritten, close))
 }
 
-/// Strip MySQL parenthesized table refs that are not subqueries.
-/// `FROM (t)`, `FROM (t a, t2 b)`, `FROM (t JOIN t2)` → unwrapped for sqlparser.
-/// Marker prefix for the alias that carries a stale-read timestamp through
-/// sqlparser (its MySQL dialect has no `AS OF TIMESTAMP` grammar).
-const AS_OF_ALIAS_PREFIX: &str = "__sealdb_asof:";
-
 /// TiDB `FROM t AS OF TIMESTAMP <expr>` (stale read). sqlparser's MySQL
-/// dialect rejects the clause, so re-encode it as a backtick-quoted marker
-/// alias holding the raw expression text: ``FROM t `__sealdb_asof:@a` ``.
-/// `table_factor` turns the marker back into `TableName::as_of_ts` and keeps
-/// the physical table name (no alias was written by the user).
-fn rewrite_as_of_timestamp(sql: &str) -> String {
+/// grammar has no clause in that order, so rewrite it to sqlparser's native
+/// table-version form `FROM t TIMESTAMP AS OF <expr>`; lowering reads the
+/// `TableVersion::TimestampAsOf` node directly into `TableName::as_of_ts`
+/// without a marker alias. `ctx.pending_as_of_count` records how many clauses
+/// this rewrite produced so lowering can reject a user-written version clause.
+fn rewrite_as_of_timestamp(sql: &str, ctx: &ParseContext) -> String {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
+    let mut count = 0usize;
     while i < bytes.len() {
         let c = bytes[i];
         if c == b'\'' || c == b'"' || c == b'`' {
@@ -9197,10 +9199,9 @@ fn rewrite_as_of_timestamp(sql: &str) -> String {
                     let expr_end = scan_as_of_expr_end(bytes, expr_start);
                     if expr_end > expr_start {
                         let expr = sql[expr_start..expr_end].trim();
-                        out.push('`');
-                        out.push_str(AS_OF_ALIAS_PREFIX);
+                        out.push_str("TIMESTAMP AS OF ");
                         out.push_str(expr);
-                        out.push('`');
+                        count += 1;
                         i = expr_end;
                         continue;
                     }
@@ -9209,6 +9210,7 @@ fn rewrite_as_of_timestamp(sql: &str) -> String {
         }
         i = push_sql_char(&mut out, sql, i);
     }
+    ctx.pending_as_of_count.set(count);
     out
 }
 
@@ -9595,6 +9597,8 @@ fn scan_as_of_primary(bytes: &[u8], start: usize) -> usize {
     i
 }
 
+/// Strip MySQL parenthesized table refs that are not subqueries.
+/// `FROM (t)`, `FROM (t a, t2 b)`, `FROM (t JOIN t2)` → unwrapped for sqlparser.
 fn rewrite_mysql_paren_from(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
@@ -19803,6 +19807,33 @@ fn collect_from_item_aliases(item: &crate::ast::FromItem, out: &mut Vec<(String,
     }
 }
 
+/// Lower a SQL table version clause. Only `TIMESTAMP AS OF` emitted by
+/// `rewrite_as_of_timestamp` is accepted; it consumes one `pending_as_of_count`
+/// slot so user-written version syntax is still a syntax error.
+fn take_table_version_as_of(
+    version: &Option<sqlparser::ast::TableVersion>,
+    ctx: &ParseContext,
+) -> Result<Option<String>> {
+    match version {
+        None => Ok(None),
+        Some(sqlparser::ast::TableVersion::TimestampAsOf(expr)) => {
+            let remaining = ctx.pending_as_of_count.get();
+            if remaining == 0 {
+                return Err(Error::new(
+                    ERR_PARSE_ERROR,
+                    format!("{SYNTAX_ERROR_PREFIX}: unsupported table version clause"),
+                ));
+            }
+            ctx.pending_as_of_count.set(remaining - 1);
+            Ok(Some(expr.to_string()))
+        }
+        Some(_) => Err(Error::new(
+            ERR_PARSE_ERROR,
+            format!("{SYNTAX_ERROR_PREFIX}: unsupported table version clause"),
+        )),
+    }
+}
+
 fn table_factor_item(
     factor: &TableFactor,
     ctx: &ParseContext,
@@ -19822,10 +19853,12 @@ fn table_factor_item(
             alias,
             index_hints,
             partitions,
+            version,
             ..
         } => {
             let mut physical = object_table_name(name)?;
             physical.partition_names = partitions.iter().map(|p| p.value.clone()).collect();
+            physical.as_of_ts = take_table_version_as_of(version, ctx)?;
             for hint in index_hints {
                 if matches!(
                     hint.hint_type,
@@ -19836,15 +19869,6 @@ fn table_factor_item(
                         .use_indexes
                         .extend(hint.index_names.iter().map(|n| n.value.clone()));
                 }
-            }
-            // Stale read marker from `rewrite_as_of_timestamp`: the user wrote
-            // no alias, so keep the physical name and only take the timestamp.
-            if let Some(raw) = alias
-                .as_ref()
-                .and_then(|a| a.name.value.strip_prefix(AS_OF_ALIAS_PREFIX))
-            {
-                physical.as_of_ts = Some(raw.to_string());
-                return Ok((crate::ast::FromItem::Table(physical), Vec::new()));
             }
             // TiDB EXPLAIN uses the table alias as the scan name (`table:t1`).
             if let Some(a) = alias {
@@ -20261,11 +20285,13 @@ fn table_factor(
             index_hints,
             partitions,
             sample,
+            version,
             ..
         } => {
             let mut physical = object_table_name(name)?;
             physical.tablesample_regions = lower_table_sample(sample)?;
             physical.partition_names = partitions.iter().map(|p| p.value.clone()).collect();
+            physical.as_of_ts = take_table_version_as_of(version, ctx)?;
             // TiDB USE/FORCE INDEX — drive access_path selection in the planner.
             for hint in index_hints {
                 if matches!(
@@ -20283,15 +20309,6 @@ fn table_factor(
                         .ignore_indexes
                         .extend(hint.index_names.iter().map(|n| n.value.clone()));
                 }
-            }
-            // Stale read marker from `rewrite_as_of_timestamp`: the user wrote
-            // no alias, so keep the physical name and only take the timestamp.
-            if let Some(raw) = alias
-                .as_ref()
-                .and_then(|a| a.name.value.strip_prefix(AS_OF_ALIAS_PREFIX))
-            {
-                physical.as_of_ts = Some(raw.to_string());
-                return Ok((physical, None, Vec::new()));
             }
             // TiDB EXPLAIN uses the table alias as the scan name (`table:t1`).
             let alias = alias.as_ref().map(|a| a.name.value.clone());

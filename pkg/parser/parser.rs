@@ -2588,3 +2588,51 @@ mod column_attribute_flags {
         assert!(!restore(&stmt).contains("__sealdb"));
     }
 }
+
+#[cfg(test)]
+mod stale_read_as_of {
+    use super::*;
+    use crate::ast::Statement;
+
+    #[test]
+    fn as_of_timestamp_lowers_to_table_name_field() {
+        let stmt = Parser::new()
+            .parse_one_stmt("SELECT * FROM t1 AS OF TIMESTAMP @a")
+            .unwrap();
+        let Statement::Select(select) = &stmt else {
+            panic!("expected SelectStmt");
+        };
+        let table = select.from.as_ref().unwrap();
+        assert_eq!(table.as_of_ts.as_deref(), Some("@a"));
+        assert_eq!(table.name, "t1");
+        assert!(table.physical.is_none());
+        assert!(!select.text.contains("__sealdb"), "{}", select.text);
+        assert!(!select.text.contains("__sealdb_asof"), "{}", select.text);
+
+        let stmt = Parser::new()
+            .parse_one_stmt("SELECT * FROM t1 AS OF TIMESTAMP NOW(6) - INTERVAL 0.05 SECOND")
+            .unwrap();
+        let Statement::Select(select) = &stmt else {
+            panic!("expected SelectStmt");
+        };
+        let raw = select.from.as_ref().unwrap().as_of_ts.clone().unwrap();
+        assert!(
+            raw.to_ascii_lowercase().contains("now(6)"),
+            "unexpected as_of_ts: {raw}"
+        );
+        assert!(
+            raw.to_ascii_lowercase().contains("interval"),
+            "unexpected as_of_ts: {raw}"
+        );
+        assert!(!select.text.contains("__sealdb"), "{}", select.text);
+    }
+
+    #[test]
+    fn user_written_table_version_clause_is_rejected() {
+        assert!(
+            Parser::new()
+                .parse_one_stmt("SELECT * FROM t1 TIMESTAMP AS OF '2026-01-01 00:00:00'")
+                .is_err()
+        );
+    }
+}

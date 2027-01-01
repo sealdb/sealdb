@@ -108,3 +108,13 @@
   - 新增 parser 单测 `column_attribute_flags::zerofill_and_binary_attributes_are_structured` 与会话单测 `test_zerofill_and_binary_attributes`，覆盖 CREATE/ADD/MODIFY/CHANGE、restore 无标记泄漏、元数据无标记注释。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 12. 修复记录（2027-01-01，AU-019 / AU-025 部分：`AS OF TIMESTAMP` 别名标记消除）
+
+- **问题**：`FROM t AS OF TIMESTAMP <expr>` 不在 sqlparser MySQL 文法内，桥接把子句改写成反引号别名 `` `__sealdb_asof:<expr>` ``，lowering 再按前缀还原为 `TableName::as_of_ts`；标记别名会残留在 `SelectStmt::text` 等序列化文本中，且用户同名别名可能误触发。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect` 包装 `MySqlDialect` 并委派所有覆盖方法，仅开启 `supports_table_versioning()`；覆盖 `dialect()` 返回 `MySqlDialect` 的 `TypeId` 以保持 sqlparser 内部 `dialect_of!` 走 MySQL 路径。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `AS_OF_ALIAS_PREFIX`（`__sealdb_asof:`）；`rewrite_as_of_timestamp` 将 `AS OF TIMESTAMP <expr>` 改写为 sqlparser 原生 `TIMESTAMP AS OF <expr>` 并记录 `ParseContext.pending_as_of_count`；新增 `take_table_version_as_of`，`table_factor`/`table_factor_item` 从 `TableVersion::TimestampAsOf` 结构化写入 `TableName::as_of_ts`，仅放行改写产生的子句，用户直写 `TIMESTAMP AS OF` 或其他 version 子句返回 1064。
+  - 新增 parser 单测 `stale_read_as_of::as_of_timestamp_lowers_to_table_name_field` 与 `user_written_table_version_clause_is_rejected`，覆盖变量表达式、`NOW(6) - INTERVAL`、无标记文本与直写版本子句拒绝。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
