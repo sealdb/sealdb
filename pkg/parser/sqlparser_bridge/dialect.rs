@@ -1265,6 +1265,131 @@ fn normalize_alter_add_columns_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWi
     out
 }
 
+/// Push the tokens spelling `SELECT * FROM` using `span` on synthesized tokens.
+fn push_select_star_from(out: &mut Vec<TokenWithSpan>, span: sqlparser::tokenizer::Span) {
+    out.push(TokenWithSpan {
+        token: Token::make_word("SELECT", None),
+        span,
+    });
+    out.push(space_token(span));
+    out.push(TokenWithSpan {
+        token: Token::Mul,
+        span,
+    });
+    out.push(space_token(span));
+    out.push(TokenWithSpan {
+        token: Token::make_word("FROM", None),
+        span,
+    });
+}
+
+/// True when `token` can begin the table name after a `TABLE` query expression.
+fn token_starts_table_name(token: &Token) -> bool {
+    match token {
+        Token::Word(word) => {
+            word.quote_style == Some('`')
+                || (word.quote_style.is_none()
+                    && word
+                        .value
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_'))
+        }
+        _ => false,
+    }
+}
+
+/// MySQL `TABLE t` is a synonym for `SELECT * FROM t` (and `EXPLAIN|DESC|
+/// DESCRIBE TABLE t` explain that select). The query-expression form can also
+/// appear inside a CTE body, a parenthesized query, a set operation, or after
+/// another query expression. Normalize on the token stream so strings,
+/// comments, and DDL `… TABLE t` definitions are left untouched.
+fn normalize_table_statement_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len() + 16);
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    let mut statement_starts_with_alter = false;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            statement_starts_with_alter = false;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            let is_explain_form = token_is_unquoted_word(&token.token, "EXPLAIN")
+                || token_is_unquoted_word(&token.token, "DESCRIBE")
+                || token_is_unquoted_word(&token.token, "DESC");
+            if is_explain_form {
+                let table_pos = next_non_trivia_token(&tokens, i + 1);
+                if tokens
+                    .get(table_pos)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+                {
+                    out.push(replacement_word("EXPLAIN", token));
+                    out.push(space_token(token.span));
+                    push_select_star_from(&mut out, token.span);
+                    i = table_pos + 1;
+                    at_statement_start = false;
+                    statement_starts_with_alter = false;
+                    continue;
+                }
+            }
+            if token_is_unquoted_word(&token.token, "TABLE") {
+                push_select_star_from(&mut out, token.span);
+                i += 1;
+                at_statement_start = false;
+                statement_starts_with_alter = false;
+                continue;
+            }
+            statement_starts_with_alter = token_is_unquoted_word(&token.token, "ALTER");
+            at_statement_start = false;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        // Query-expression `TABLE t` inside a CTE body, parenthesized query
+        // (`FROM (TABLE t) x`), set operation, or after another query
+        // expression (`WITH c AS (TABLE t) TABLE c`).
+        if token_is_unquoted_word(&token.token, "TABLE") {
+            let prev = out
+                .iter()
+                .rev()
+                .find(|t| !matches!(t.token, Token::Whitespace(_)));
+            let prev_is_open = prev
+                .is_some_and(|t| matches!(t.token, Token::LParen | Token::RParen | Token::Comma));
+            let prev_is_query_kw = prev.is_some_and(|t| match &t.token {
+                Token::Word(word) => {
+                    ["AS", "UNION", "ALL"]
+                        .iter()
+                        .any(|kw| word.value.eq_ignore_ascii_case(kw))
+                        || (word.value.eq_ignore_ascii_case("WITH") && !statement_starts_with_alter)
+                }
+                _ => false,
+            });
+            let next_pos = next_non_trivia_token(&tokens, i + 1);
+            let next_ok = tokens
+                .get(next_pos)
+                .is_some_and(|t| token_starts_table_name(&t.token));
+            if (prev_is_open || prev_is_query_kw) && next_ok {
+                push_select_star_from(&mut out, token.span);
+                i += 1;
+                continue;
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
 /// `FOR UPDATE|SHARE OF t1, t2`: sqlparser only accepts a single object name
 /// after `OF`. Encode a comma-separated target list into one quoted identifier
 /// marker that lowering expands back. A single target is left untouched (it
@@ -1542,6 +1667,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), 
     let tokens = normalize_alter_add_columns_tokens(tokens);
     let tokens = normalize_lock_of_list_tokens(tokens);
     let tokens = normalize_alter_spec_tokens(tokens);
+    let tokens = normalize_table_statement_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;

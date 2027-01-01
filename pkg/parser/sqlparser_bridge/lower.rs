@@ -714,9 +714,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_show_grants(&rewritten)?;
     let (rewritten, into_outfile) = rewrite_into_outfile(&rewritten);
-    // MySQL `TABLE t` is a synonym for `SELECT * FROM t`; `EXPLAIN|DESC TABLE t`
-    // explain that select.
-    let rewritten = rewrite_table_statements(&rewritten);
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
     let rewritten = rewrite_show_open_tables(&rewritten, ctx);
     let rewritten = rewrite_show_next_row_id(&rewritten, ctx);
@@ -4020,93 +4017,6 @@ fn decode_show_privileges(show: &mut ShowStmt) {
         show.kind = ShowStmtKind::Privileges;
         show.db_name = None;
     }
-}
-
-/// `TABLE t` / `EXPLAIN TABLE t` / `DESC[RIBE] TABLE t`: MySQL synonyms for a
-/// `SELECT * FROM t` (the EXPLAIN forms explain that select).
-fn rewrite_table_statements(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut i = 0;
-    let mut at_stmt_start = true;
-    while i < bytes.len() {
-        if at_stmt_start {
-            let j = skip_ws(bytes, i);
-            if keyword_at(bytes, j, "EXPLAIN") || keyword_at(bytes, j, "DESCRIBE") {
-                let kw_len = if keyword_at(bytes, j, "EXPLAIN") {
-                    7
-                } else {
-                    8
-                };
-                let after_kw = skip_ws(bytes, j + kw_len);
-                if keyword_at(bytes, after_kw, "TABLE") {
-                    out.push_str("EXPLAIN SELECT * FROM ");
-                    i = skip_ws(bytes, after_kw + "TABLE".len());
-                    at_stmt_start = false;
-                    continue;
-                }
-            } else if keyword_at(bytes, j, "DESC") {
-                let after_kw = skip_ws(bytes, j + 4);
-                if keyword_at(bytes, after_kw, "TABLE") {
-                    out.push_str("EXPLAIN SELECT * FROM ");
-                    i = skip_ws(bytes, after_kw + "TABLE".len());
-                    at_stmt_start = false;
-                    continue;
-                }
-            }
-            if keyword_at(bytes, j, "TABLE") {
-                out.push_str("SELECT * FROM ");
-                i = skip_ws(bytes, j + "TABLE".len());
-                at_stmt_start = false;
-                continue;
-            }
-        }
-        if bytes[i] == b';' {
-            at_stmt_start = true;
-        } else if !bytes[i].is_ascii_whitespace() {
-            at_stmt_start = false;
-        }
-        // A `TABLE t` query expression can also appear inside a CTE body,
-        // a parenthesized query (`FROM (TABLE t) x`), a set operation, or
-        // after another query expression (`INSERT INTO … WITH c AS (TABLE t)
-        // TABLE c FOR UPDATE OF c`). Rewrite it to `SELECT * FROM t` as
-        // well; leave DDL (`CREATE/ALTER/DROP TABLE …`) alone since those
-        // are not preceded by query-expression punctuation/keywords.
-        if !at_stmt_start && keyword_at(bytes, i, "TABLE") {
-            let prev = out.trim_end().as_bytes().last().copied();
-            let prev_is_open = matches!(prev, Some(b'(' | b')' | b','));
-            let prev_word = out
-                .trim_end()
-                .rsplit(|c: char| !c.is_ascii_alphabetic() && c != '_')
-                .next()
-                .unwrap_or("");
-            let stmt_bytes = out
-                .rfind(';')
-                .map(|p| out[p + 1..].trim_start())
-                .unwrap_or_else(|| out.trim_start())
-                .as_bytes();
-            let in_alter_stmt = keyword_at(stmt_bytes, 0, "ALTER");
-            let prev_is_query_kw = ["AS", "UNION", "ALL"]
-                .iter()
-                .any(|kw| prev_word.eq_ignore_ascii_case(kw))
-                || (prev_word.eq_ignore_ascii_case("WITH") && !in_alter_stmt);
-            let after = skip_ws(bytes, i + "TABLE".len());
-            let next_ok = after < bytes.len()
-                && (bytes[after].is_ascii_alphanumeric()
-                    || bytes[after] == b'_'
-                    || bytes[after] == b'`');
-            if (prev_is_open || prev_is_query_kw) && next_ok {
-                out.push_str("SELECT * FROM ");
-                i = after;
-                at_stmt_start = false;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().expect("sql index in bounds");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 fn decode_show_bindings(show: &mut ShowStmt) {
@@ -24106,6 +24016,67 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"SHOW ENGINES".to_vec()));
+    }
+
+    #[test]
+    fn table_statements_normalize_at_token_level() {
+        // `TABLE t` → `SELECT * FROM t`.
+        for sql in ["TABLE t", "TABLE `db`.`t`"] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::Select(select) = &stmts[0] else {
+                panic!("expected SELECT for {sql}");
+            };
+            assert!(!select.fields.is_empty());
+            assert!(select.from.is_some());
+        }
+
+        // `EXPLAIN|DESC|DESCRIBE TABLE t` → EXPLAIN over `SELECT * FROM t`.
+        for sql in [
+            "EXPLAIN TABLE t",
+            "DESC TABLE t",
+            "DESCRIBE TABLE t",
+            "EXPLAIN TABLE db.t",
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::Explain(explain) = &stmts[0] else {
+                panic!("expected EXPLAIN for {sql}");
+            };
+            assert!(matches!(&*explain.stmt, Statement::Select(select) if select.from.is_some()));
+        }
+
+        // Query-expression forms: parenthesized derived table, CTE body and
+        // trailing statement table, set operation.
+        for sql in [
+            "SELECT * FROM (TABLE t) x",
+            "WITH c AS (TABLE t) SELECT * FROM c",
+            "INSERT INTO v0 WITH ta2 AS (TABLE v0) TABLE ta2 FOR UPDATE OF ta2",
+            "TABLE t UNION ALL TABLE u",
+        ] {
+            parse_sql(sql).unwrap_or_else(|e| panic!("parse failed for {sql}: {e}"));
+        }
+
+        // DDL `TABLE` references are not rewritten.
+        let stmts = parse_sql("CREATE TABLE t (a INT)").unwrap();
+        assert!(matches!(stmts[0], Statement::CreateTable(_)));
+        let stmts = parse_sql("DESC t c").unwrap();
+        let Statement::Show(show) = &stmts[0] else {
+            panic!("expected SHOW COLUMNS for DESC t c");
+        };
+        assert_eq!(show.kind, ShowStmtKind::Columns);
+
+        // `TABLE` inside string literals and comments is untouched.
+        let stmts = parse_sql("SELECT 'TABLE t', 'EXPLAIN TABLE t' /* TABLE t */").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"TABLE t".to_vec()));
+        let ExprNode::Value(value) = &select.fields[1].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"EXPLAIN TABLE t".to_vec()));
     }
 
     #[test]
