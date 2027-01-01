@@ -476,3 +476,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `comment_double_quotes_normalize_at_token_level` 与 `enum_set_members_normalize_at_token_level` 覆盖 `COMMENT` 列/索引/表选项与内含单引号、`ENUM`/`SET` 双引号成员、`b'…'`/`b"…"`/`0b…`/`0X…`/`X'…'`/`0x…` 字节序列等价、单引号成员内嵌双引号与字符串字面量不受影响。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（153 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 49. 修复记录（2027-01-02，AU-025 部分：`INSERT … PARTITION (…) (cols)` token 级规范化）
+
+- **问题**：`rewrite_insert_partition_columns` 以 `find_word` 在全文小写文本中查找首个 `insert`/`into`（可能命中字符串、注释或其他语句中的词），手写扫描反引号表名与括号配对，再把 `PARTITION (…) (cols)` 重新拼成格式化文本 `"… {cols} PARTITION (parts){rest}"`，丢失原始表名/序列化细节且不校验语句起始。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_insert_partition_columns_tokens`，按语句分段（`;` 后重置）仅在语句起始未加引号 `INSERT` 处识别（允许 `INSERT IGNORE`/`LOW_PRIORITY`/`OR …` 等词性修饰符直至 `INTO`），`qualified_ident_tokens_end` 读取 `[db.]table`/反引号表名，要求其后依次为 `PARTITION (…)` 与 `(cols)` 两个括号组，再将 `(cols)` token 区间整体移到 `PARTITION (…)` 之前（保留原 token 与 Span，括号内字符串/注释由 tokenizer 区分）；不满足形态（已按 sqlparser 顺序、无列清单）时保持原样。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_insert_partition_columns` 文本扫描改写器与流水线调用。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `insert_partition_columns_normalize_at_token_level` 覆盖多分区与列清单 `INSERT INTO t PARTITION (p0, p1) (a, b) VALUES`、限定表名 `INSERT INTO db.t … SELECT`、`INSERT IGNORE`、已规范顺序与无列清单、以及字符串字面量内含 `PARTITION (x) (y)` 不被误交换。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（154 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。

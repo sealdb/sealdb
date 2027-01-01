@@ -2193,6 +2193,102 @@ fn binary_member_literal(value: u128, byte_len: usize) -> String {
     out
 }
 
+/// MySQL `INSERT INTO t PARTITION (p0, p1) (a, b) VALUES …` — sqlparser only
+/// accepts the column list *before* `PARTITION`, so swap the two parenthesized
+/// token groups on the token stream (quoted strings and comments are already
+/// distinct tokens, so a literal `PARTITION` inside them is never touched).
+fn normalize_insert_partition_columns_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut at_statement_start = true;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            let end = tokens[i..]
+                .iter()
+                .position(|t| matches!(t.token, Token::SemiColon))
+                .map_or(tokens.len(), |rel| i + rel);
+            if let Some(rewritten) = rewrite_insert_partition_statement_tokens(&tokens[i..end]) {
+                out.extend(rewritten);
+                i = end;
+                continue;
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
+/// Reorder one `INSERT INTO <table> PARTITION (…) (cols) …` statement's token
+/// slice into `INSERT INTO <table> (cols) PARTITION (…) …`. Returns `None`
+/// when the statement does not have both parenthesized lists in that order.
+fn rewrite_insert_partition_statement_tokens(
+    tokens: &[TokenWithSpan],
+) -> Option<Vec<TokenWithSpan>> {
+    let first = tokens.first()?;
+    if !token_is_unquoted_word(&first.token, "INSERT") {
+        return None;
+    }
+    // Optional modifiers (`IGNORE`, `LOW_PRIORITY`, `OR …`) may precede `INTO`.
+    let mut into_index = 1usize;
+    let into = loop {
+        let token = tokens.get(into_index)?;
+        if matches!(token.token, Token::Whitespace(_)) {
+            into_index += 1;
+            continue;
+        }
+        if token_is_unquoted_word(&token.token, "INTO") {
+            break into_index;
+        }
+        if matches!(token.token, Token::Word(_)) {
+            into_index += 1;
+            continue;
+        }
+        return None;
+    };
+    let table_start = next_non_trivia_token(tokens, into + 1);
+    let table_end = qualified_ident_tokens_end(tokens, table_start)?;
+    let partition = next_non_trivia_token(tokens, table_end);
+    if !tokens
+        .get(partition)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "PARTITION"))
+    {
+        return None;
+    }
+    let part_open = next_non_trivia_token(tokens, partition + 1);
+    if !matches!(tokens.get(part_open).map(|t| &t.token), Some(Token::LParen)) {
+        return None;
+    }
+    let part_close = matching_token_paren(tokens, part_open)?;
+    let col_open = next_non_trivia_token(tokens, part_close + 1);
+    if !matches!(tokens.get(col_open).map(|t| &t.token), Some(Token::LParen)) {
+        return None;
+    }
+    let col_close = matching_token_paren(tokens, col_open)?;
+    let span = tokens[partition].span;
+    let mut out = Vec::with_capacity(tokens.len());
+    out.extend_from_slice(&tokens[..table_end]);
+    out.push(space_token(span));
+    out.extend_from_slice(&tokens[col_open..=col_close]);
+    out.push(space_token(span));
+    out.extend_from_slice(&tokens[partition..=part_close]);
+    out.extend_from_slice(&tokens[col_close + 1..]);
+    Some(out)
+}
+
 /// Marker comment for TiDB hypothetical indexes (`CREATE INDEX … TYPE HYPO`).
 pub(crate) const HYPO_INDEX_MARKER: &str = "sealdb_hypo_index";
 
@@ -3045,6 +3141,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_hypo_ddl_tokens(tokens);
     let tokens = normalize_comment_double_quotes_tokens(tokens);
     let tokens = normalize_enum_set_tokens(tokens);
+    let tokens = normalize_insert_partition_columns_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;

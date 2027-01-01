@@ -674,9 +674,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // TiDB `CREATE TABLE (... PRIMARY KEY (c) CLUSTERED) pre_split_regions=2`:
     // drop index-option/table-option clauses sqlparser rejects.
     let rewritten = strip_tidb_create_table_options(&rewritten, ctx)?;
-    // MySQL `INSERT … PARTITION (p0, p1) (cols) VALUES` — sqlparser wants the
-    // column list first.
-    let rewritten = rewrite_insert_partition_columns(&rewritten);
     // TiDB accepts expression columns in FOREIGN KEY; sqlparser only parses
     // identifiers, so replace an expression key column with the hidden name
     // TiDB assigns (`_V$_<fk>_<pos>`).
@@ -12677,81 +12674,6 @@ fn rewrite_foreign_key_expression_columns(sql: &str) -> String {
     out
 }
 
-/// MySQL `INSERT INTO t PARTITION (p0, p1) (a, b) VALUES …` — sqlparser only
-/// accepts the column list *before* `PARTITION`, so swap them before parsing.
-fn rewrite_insert_partition_columns(sql: &str) -> String {
-    let lower = sql.to_ascii_lowercase();
-    let bytes = sql.as_bytes();
-    let Some(ins) = find_word(&lower, "insert", 0) else {
-        return sql.to_string();
-    };
-    let Some(into) = find_word(&lower, "into", ins + "insert".len()) else {
-        return sql.to_string();
-    };
-    // Table name: `t`, `db.t`, `` `db`.`t` ``.
-    let mut i = skip_ws(bytes, into + "into".len());
-    while i < bytes.len() {
-        match bytes[i] {
-            b'`' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'`' {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-            }
-            b'.' => i += 1,
-            b if is_ident_byte(b) => i += 1,
-            _ => break,
-        }
-    }
-    i = skip_ws(bytes, i);
-    if !keyword_at(bytes, i, "PARTITION") {
-        return sql.to_string();
-    }
-    let part_open = skip_ws(bytes, i + "PARTITION".len());
-    if part_open >= bytes.len() || bytes[part_open] != b'(' {
-        return sql.to_string();
-    }
-    let Some(part_close) = matching_paren(bytes, part_open) else {
-        return sql.to_string();
-    };
-    let col_open = skip_ws(bytes, part_close + 1);
-    if col_open >= bytes.len() || bytes[col_open] != b'(' {
-        return sql.to_string();
-    }
-    let Some(col_close) = matching_paren(bytes, col_open) else {
-        return sql.to_string();
-    };
-    let table_end = skip_ws(bytes, into + "into".len());
-    // `table_end` is where the table name starts; find where it ends again.
-    let mut table_stop = table_end;
-    while table_stop < bytes.len() {
-        match bytes[table_stop] {
-            b'`' => {
-                table_stop += 1;
-                while table_stop < bytes.len() && bytes[table_stop] != b'`' {
-                    table_stop += 1;
-                }
-                if table_stop < bytes.len() {
-                    table_stop += 1;
-                }
-            }
-            b'.' => table_stop += 1,
-            b if is_ident_byte(b) => table_stop += 1,
-            _ => break,
-        }
-    }
-    format!(
-        "{} {} PARTITION ({}){}",
-        &sql[..table_stop],
-        &sql[col_open..=col_close],
-        &sql[part_open + 1..part_close],
-        &sql[col_close + 1..]
-    )
-}
-
 /// First `word` occurrence at a word boundary at or after `from`.
 fn find_word(haystack: &str, word: &str, from: usize) -> Option<usize> {
     let bytes = haystack.as_bytes();
@@ -22988,6 +22910,54 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"ENUM(\"a\")".to_vec()));
+    }
+
+    #[test]
+    fn insert_partition_columns_normalize_at_token_level() {
+        let stmts = parse_sql("INSERT INTO t PARTITION (p0, p1) (a, b) VALUES (1, 'x')").unwrap();
+        let Statement::Insert(insert) = &stmts[0] else {
+            panic!("expected INSERT");
+        };
+        assert_eq!(insert.partitions, vec!["p0", "p1"]);
+        assert_eq!(insert.columns, vec!["a", "b"]);
+        assert_eq!(insert.rows.len(), 1);
+
+        let stmts = parse_sql("INSERT INTO db.t PARTITION (p0) (a) SELECT b FROM s").unwrap();
+        let Statement::Insert(insert) = &stmts[0] else {
+            panic!("expected INSERT");
+        };
+        assert_eq!(insert.partitions, vec!["p0"]);
+        assert_eq!(insert.columns, vec!["a"]);
+        assert!(insert.select.is_some());
+
+        let stmts = parse_sql("INSERT IGNORE INTO t PARTITION (p0) (a) VALUES (1)").unwrap();
+        let Statement::Insert(insert) = &stmts[0] else {
+            panic!("expected INSERT");
+        };
+        assert!(insert.ignore);
+        assert_eq!(insert.partitions, vec!["p0"]);
+        assert_eq!(insert.columns, vec!["a"]);
+
+        // Already in sqlparser's order, or without a column list.
+        for sql in [
+            "INSERT INTO t (a) PARTITION (p0) VALUES (1)",
+            "INSERT INTO t PARTITION (p0) VALUES (1)",
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::Insert(insert) = &stmts[0] else {
+                panic!("expected INSERT");
+            };
+            assert_eq!(insert.partitions, vec!["p0"], "{sql}");
+        }
+
+        // Parentheses inside a string literal are not swapped.
+        let stmts =
+            parse_sql("INSERT INTO t PARTITION (p0) (a) VALUES ('PARTITION (x) (y)')").unwrap();
+        let Statement::Insert(insert) = &stmts[0] else {
+            panic!("expected INSERT");
+        };
+        assert_eq!(insert.partitions, vec!["p0"]);
+        assert_eq!(insert.columns, vec!["a"]);
     }
 
     #[test]
