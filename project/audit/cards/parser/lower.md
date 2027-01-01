@@ -456,3 +456,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `show_grants_normalizes_at_token_level` 覆盖 `FOR 'u'@'%' USING 'r1'@'%', 'r2'@'localhost'`、无参数 `SHOW GRANTS`、`CURRENT_USER()`、裸用户名默认 `%`、多语句批量重写与反引号角色名。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（150 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 47. 修复记录（2027-01-02，AU-025 部分：TiDB 假设索引/假设 TiFlash 副本 DDL token 级规范化）
+
+- **问题**：`rewrite_hypo_ddl` 对整段 SQL 文本做前缀判断与字节/字符串扫描：`CREATE INDEX … TYPE HYPO` 在整个文本（含后续语句与字面量）中查找 `type hypo` 并删除后追加索引 `COMMENT` 标记（丢失语句边界），`DROP HYPO INDEX` 仅在整串以 `drop ` 开头时改写，`ALTER TABLE … SET HYPO TIFLASH REPLICA n` 仅匹配整条语句且丢弃原始限定表名 token/空格；`HYPO_INDEX_MARKER` 常量位于 `lower.rs`。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_hypo_ddl_tokens`，按语句分段（`;` 分隔，先定位每条语句起止再处理），在 token 流上分别处理：`ALTER TABLE <qualified name> SET HYPO TIFLASH REPLICA <u8>` 规范化为 `ALTER TABLE <name> SET (sealdb_hypo_tiflash_replica = <number>)`（仅当数字后无其他有效 token 且值可解析为 `u8`，保留原数字 token 与表名 token）；`DROP HYPO INDEX` 删除 `HYPO` token；`CREATE [UNIQUE|FULLTEXT|SPATIAL] INDEX … TYPE HYPO` 在括号深度 0 定位 `TYPE HYPO` token 对并删除，在语句末尾追加 `COMMENT 'sealdb_hypo_index'`（保留原 Span）；`qualified_ident_tokens_end` 处理 `db.table`/反引号限定名；`HYPO_INDEX_MARKER` 迁入 `dialect.rs` 共享。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_hypo_ddl`、`HYPO_INDEX_MARKER` 常量定义与流水线调用，改为从 `dialect` 导入标记；并移除残留的孤立 `ALTER TABLE t COMMENT` 文档注释。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `hypo_ddl_normalizes_at_token_level` 覆盖 `CREATE INDEX`/`CREATE UNIQUE INDEX` `TYPE HYPO`、`DROP HYPO INDEX`、`ALTER TABLE [db.]t SET HYPO TIFLASH REPLICA 0|1`、越界计数（256）不改写、多语句独立重写与字符串字面量不受影响。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（151 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。

@@ -1979,6 +1979,236 @@ fn parse_identity_part_tokens(tokens: &[TokenWithSpan], index: usize) -> Option<
     }
 }
 
+/// Marker comment for TiDB hypothetical indexes (`CREATE INDEX … TYPE HYPO`).
+pub(crate) const HYPO_INDEX_MARKER: &str = "sealdb_hypo_index";
+
+/// TiDB `TYPE HYPO` index DDL and `SET HYPO TIFLASH REPLICA` are not in
+/// sqlparser's grammar. Carry the flags through internal markers:
+/// `CREATE INDEX … TYPE HYPO` appends an index COMMENT marker recovered by
+/// `index_def_hypo`; `DROP HYPO INDEX` drops the `HYPO` keyword; and
+/// `ALTER TABLE … SET HYPO TIFLASH REPLICA n` becomes the `SET (...)` marker
+/// recovered in `lower_alter_table_spec`.
+fn normalize_hypo_ddl_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut at_statement_start = true;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            let end = tokens[i..]
+                .iter()
+                .position(|t| matches!(t.token, Token::SemiColon))
+                .map_or(tokens.len(), |rel| i + rel);
+            if let Some(rewritten) = rewrite_hypo_statement_tokens(&tokens[i..end]) {
+                out.extend(rewritten);
+                i = end;
+                continue;
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
+fn rewrite_hypo_statement_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
+    let first = tokens.first()?;
+    if token_is_unquoted_word(&first.token, "ALTER") {
+        return rewrite_hypo_alter_tokens(tokens);
+    }
+    if token_is_unquoted_word(&first.token, "DROP") {
+        let hypo = next_non_trivia_token(tokens, 1);
+        if !tokens
+            .get(hypo)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "HYPO"))
+        {
+            return None;
+        }
+        let index = next_non_trivia_token(tokens, hypo + 1);
+        if !tokens
+            .get(index)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "INDEX"))
+        {
+            return None;
+        }
+        return Some(
+            tokens
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != hypo)
+                .map(|(_, token)| token.clone())
+                .collect(),
+        );
+    }
+    if token_is_unquoted_word(&first.token, "CREATE") {
+        return rewrite_hypo_create_index_tokens(tokens);
+    }
+    None
+}
+
+fn rewrite_hypo_alter_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
+    let table_kw = next_non_trivia_token(tokens, 1);
+    if !tokens
+        .get(table_kw)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+    {
+        return None;
+    }
+    let name_start = next_non_trivia_token(tokens, table_kw + 1);
+    let after_table = qualified_ident_tokens_end(tokens, name_start)?;
+    let set = next_non_trivia_token(tokens, after_table);
+    if !tokens
+        .get(set)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "SET"))
+    {
+        return None;
+    }
+    let hypo = next_non_trivia_token(tokens, set + 1);
+    let tiflash = next_non_trivia_token(tokens, hypo + 1);
+    let replica = next_non_trivia_token(tokens, tiflash + 1);
+    let number = next_non_trivia_token(tokens, replica + 1);
+    for (idx, kw) in [(hypo, "HYPO"), (tiflash, "TIFLASH"), (replica, "REPLICA")] {
+        if !tokens
+            .get(idx)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, kw))
+        {
+            return None;
+        }
+    }
+    let number_token = tokens.get(number)?;
+    let Token::Number(count_text, _) = &number_token.token else {
+        return None;
+    };
+    if count_text.is_empty() || !count_text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    count_text.parse::<u8>().ok()?;
+    if tokens[number + 1..]
+        .iter()
+        .any(|t| !matches!(t.token, Token::Whitespace(_)))
+    {
+        return None;
+    }
+    let span = tokens[set].span;
+    let mut out: Vec<TokenWithSpan> = tokens[..after_table].to_vec();
+    out.push(space_token(span));
+    out.push(replacement_word("SET", &tokens[set]));
+    out.push(space_token(span));
+    out.push(TokenWithSpan {
+        token: Token::LParen,
+        span,
+    });
+    out.push(replacement_word(
+        "sealdb_hypo_tiflash_replica",
+        &tokens[set],
+    ));
+    out.push(space_token(span));
+    out.push(TokenWithSpan {
+        token: Token::Eq,
+        span,
+    });
+    out.push(space_token(span));
+    out.push(number_token.clone());
+    out.push(TokenWithSpan {
+        token: Token::RParen,
+        span,
+    });
+    Some(out)
+}
+
+fn rewrite_hypo_create_index_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
+    let mut index_kw = next_non_trivia_token(tokens, 1);
+    let starts_index = tokens
+        .get(index_kw)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "INDEX"));
+    if !starts_index {
+        let modifier = tokens.get(index_kw).is_some_and(|t| {
+            ["UNIQUE", "FULLTEXT", "SPATIAL"]
+                .iter()
+                .any(|kw| token_is_unquoted_word(&t.token, kw))
+        });
+        if !modifier {
+            return None;
+        }
+        index_kw = next_non_trivia_token(tokens, index_kw + 1);
+        if !tokens
+            .get(index_kw)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "INDEX"))
+        {
+            return None;
+        }
+    }
+    let mut depth = 0i32;
+    let mut found = None;
+    let mut j = index_kw + 1;
+    while j < tokens.len() {
+        match &tokens[j].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ if depth == 0 && token_is_unquoted_word(&tokens[j].token, "TYPE") => {
+                let hypo = next_non_trivia_token(tokens, j + 1);
+                if tokens
+                    .get(hypo)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "HYPO"))
+                {
+                    found = Some((j, hypo));
+                    break;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    let (type_pos, hypo_pos) = found?;
+    let mut out = Vec::with_capacity(tokens.len() + 4);
+    for (idx, token) in tokens.iter().enumerate() {
+        if idx == type_pos || idx == hypo_pos {
+            continue;
+        }
+        out.push(token.clone());
+    }
+    let source = &tokens[hypo_pos];
+    out.push(space_token(source.span));
+    out.push(replacement_word("COMMENT", source));
+    out.push(space_token(source.span));
+    out.push(TokenWithSpan {
+        token: Token::SingleQuotedString(HYPO_INDEX_MARKER.to_string()),
+        span: source.span,
+    });
+    Some(out)
+}
+
+/// Index just past a possibly qualified `` `db`.`table` ``-style identifier.
+fn qualified_ident_tokens_end(tokens: &[TokenWithSpan], start: usize) -> Option<usize> {
+    if !matches!(tokens.get(start)?.token, Token::Word(_)) {
+        return None;
+    }
+    let mut end = start + 1;
+    loop {
+        let dot = next_non_trivia_token(tokens, end);
+        if !matches!(tokens.get(dot).map(|t| &t.token), Some(Token::Period)) {
+            return Some(end);
+        }
+        let next = next_non_trivia_token(tokens, dot + 1);
+        if !matches!(tokens.get(next)?.token, Token::Word(_)) {
+            return None;
+        }
+        end = next + 1;
+    }
+}
+
 /// TiDB `PRIMARY KEY [CLUSTERED|NONCLUSTERED]` marker: column-level markers
 /// ride on a `COMMENT` column option, table-level markers are spliced in front
 /// of the first key part so lowering recovers the flag from the parsed index.
@@ -2598,6 +2828,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_primary_key_clustered_tokens(tokens);
     let tokens = normalize_show_grants_tokens(tokens);
     let tokens = normalize_weight_string_padding_tokens(tokens);
+    let tokens = normalize_hypo_ddl_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;

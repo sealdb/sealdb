@@ -1,13 +1,13 @@
 use super::dialect::{
     ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, CLUSTERED_MARKER,
-    DESC_COL_MARKER, DML_IGNORE_HINT, LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER,
-    RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA,
-    SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA, SHOW_GRANT_CURRENT_MARKER,
-    SHOW_GRANT_MARKER, SHOW_GRANT_PREFIX, SHOW_GRANT_USING_MARKER, SHOW_INDEX_SCHEMA,
-    SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA,
-    SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA,
-    SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, cast_charset_type,
-    dialect, parse_sql_statements, starts_statement,
+    DESC_COL_MARKER, DML_IGNORE_HINT, HYPO_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP,
+    NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA,
+    SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA,
+    SHOW_GRANT_CURRENT_MARKER, SHOW_GRANT_MARKER, SHOW_GRANT_PREFIX, SHOW_GRANT_USING_MARKER,
+    SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA,
+    SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA,
+    SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA,
+    SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect, parse_sql_statements, starts_statement,
 };
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
@@ -676,8 +676,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // `COMMENT "text"`: MySQL (without ANSI_QUOTES) accepts a double-quoted
     // string where sqlparser's column option only takes single quotes.
     let rewritten = rewrite_comment_double_quotes(&rewritten);
-    // TiDB hypothetical index / hypothetical TiFlash replica DDL.
-    let rewritten = rewrite_hypo_ddl(&rewritten);
     // Expand TiDB `/*T![auto_rand] AUTO_RANDOM … */` comments into bare column
     // options; `TiDBDialect::parse_column_option` parses them structurally.
     let rewritten = expand_tidb_auto_random_comments(&rewritten);
@@ -2675,103 +2673,6 @@ fn hex_member_bytes(hex: &str) -> Option<String> {
     }
     out.push('\'');
     Some(out)
-}
-
-/// `ALTER TABLE t COMMENT [=] '<text>'`: MySQL's grammar has no sqlparser
-/// equivalent, so rewrite it to the `SET (…)` form and recover the text in the
-/// lowering step.
-/// TiDB `TYPE HYPO` index DDL and `SET HYPO TIFLASH REPLICA` are not in
-/// sqlparser's grammar. Carry the flags through internal markers:
-/// `CREATE INDEX … TYPE HYPO` appends an index COMMENT marker recovered by
-/// `index_def_hypo`; `DROP HYPO INDEX` drops the `HYPO` keyword; and
-/// `ALTER TABLE … SET HYPO TIFLASH REPLICA n` becomes the `SET (...)` marker
-/// recovered in `lower_alter_table_spec`.
-fn rewrite_hypo_ddl(sql: &str) -> String {
-    let trimmed = sql.trim();
-    let body = trimmed.strip_suffix(';').unwrap_or(trimmed).trim_end();
-    if body
-        .get(..11)
-        .is_some_and(|p| p.eq_ignore_ascii_case("alter table"))
-    {
-        let rest = body[11..].trim_start();
-        let Some((table, after_table)) = split_table_token(rest) else {
-            return sql.to_string();
-        };
-        let tail = after_table.trim();
-        let bytes = tail.as_bytes();
-        let mut pos = skip_ws(bytes, 0);
-        for kw in ["SET", "HYPO", "TIFLASH", "REPLICA"] {
-            if !keyword_at(bytes, pos, kw) {
-                return sql.to_string();
-            }
-            pos = skip_ws(bytes, pos + kw.len());
-        }
-        let num_start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
-            pos += 1;
-        }
-        if pos == num_start || skip_ws(bytes, pos) != bytes.len() {
-            return sql.to_string();
-        }
-        let count: u8 = match tail[num_start..pos].parse() {
-            Ok(v) => v,
-            Err(_) => return sql.to_string(),
-        };
-        return format!("ALTER TABLE {table} SET (sealdb_hypo_tiflash_replica = {count})");
-    }
-    if body
-        .get(..5)
-        .is_some_and(|p| p.eq_ignore_ascii_case("drop "))
-    {
-        let bytes = body.as_bytes();
-        let after_drop = skip_ws(bytes, "DROP".len());
-        if keyword_at(bytes, after_drop, "HYPO") {
-            let hypo_start = after_drop;
-            let after_hypo = skip_ws(bytes, hypo_start + "HYPO".len());
-            if keyword_at(bytes, after_hypo, "INDEX") {
-                return format!("{}{}", &body[..hypo_start], &body[after_hypo..]);
-            }
-        }
-        return sql.to_string();
-    }
-    if body
-        .get(..6)
-        .is_some_and(|p| p.eq_ignore_ascii_case("create"))
-    {
-        let lower = body.to_ascii_lowercase();
-        let bytes = lower.as_bytes();
-        // Find `type` followed by `hypo` as standalone words.
-        let mut from = 0;
-        while let Some(rel) = lower[from..].find("type") {
-            let at = from + rel;
-            from = at + 4;
-            let prev_ok = at == 0 || !is_ident_char(bytes[at - 1]);
-            let after_type = skip_ws(bytes, at + 4);
-            let next_ok = !bytes.get(at + 4).is_some_and(|b| is_ident_char(*b));
-            if !(prev_ok && next_ok && keyword_at(bytes, after_type, "HYPO")) {
-                continue;
-            }
-            let after_hypo = skip_ws(bytes, after_type + 4);
-            if bytes.get(after_type + 4).is_some_and(|b| is_ident_char(*b)) {
-                continue;
-            }
-            if !(lower.starts_with("create index")
-                || lower.starts_with("create unique index")
-                || lower.starts_with("create fulltext index")
-                || lower.starts_with("create spatial index"))
-            {
-                continue;
-            }
-            let mut rewritten = format!("{}{}", &body[..at], &body[after_hypo..]);
-            rewritten = rewritten.trim_end().to_string();
-            rewritten.push_str(" COMMENT '");
-            rewritten.push_str(HYPO_INDEX_MARKER);
-            rewritten.push('\'');
-            return rewritten;
-        }
-        return sql.to_string();
-    }
-    sql.to_string()
 }
 
 /// Rewrite table options mixed into an `ALTER TABLE` spec list
@@ -5353,9 +5254,6 @@ fn rewrite_mysql_version_comments(sql: &str) -> String {
 const GLOBAL_INDEX_MARKER: &str = "sealdb_global_index";
 
 const INVISIBLE_INDEX_MARKER: &str = "sealdb_invisible_index";
-
-/// Marker comment for TiDB hypothetical indexes (`CREATE INDEX … TYPE HYPO`).
-const HYPO_INDEX_MARKER: &str = "sealdb_hypo_index";
 
 /// True when the index options carry [`GLOBAL_INDEX_MARKER`].
 fn index_def_global(options: &[sqlparser::ast::IndexOption]) -> bool {
@@ -23494,6 +23392,75 @@ mod token_normalization_tests {
         assert_eq!(user.username, "u2");
         assert_eq!(user.hostname, "h");
         assert_eq!(show.using_roles[0].username, "r3");
+    }
+
+    #[test]
+    fn hypo_ddl_normalizes_at_token_level() {
+        let stmts = parse_sql("CREATE INDEX hypo_a TYPE HYPO ON t (a)").unwrap();
+        let Statement::CreateIndex(create) = &stmts[0] else {
+            panic!("expected CREATE INDEX");
+        };
+        assert!(create.hypo);
+        assert_eq!(create.name, "hypo_a");
+        assert_eq!(create.columns.len(), 1);
+
+        let stmts = parse_sql("CREATE UNIQUE INDEX hypo_bc TYPE HYPO ON t (b, c)").unwrap();
+        let Statement::CreateIndex(create) = &stmts[0] else {
+            panic!("expected CREATE INDEX");
+        };
+        assert!(create.hypo);
+        assert!(create.unique);
+        assert_eq!(create.columns.len(), 2);
+
+        let stmts = parse_sql("DROP HYPO INDEX hypo_a ON t").unwrap();
+        let Statement::DropIndex(drop) = &stmts[0] else {
+            panic!("expected DROP INDEX");
+        };
+        assert_eq!(drop.name, "hypo_a");
+
+        let stmts = parse_sql("ALTER TABLE t SET HYPO TIFLASH REPLICA 1").unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            alter.specs.as_slice(),
+            [AlterTableSpec::HypoTiFlashReplica(1)]
+        ));
+        let stmts = parse_sql("ALTER TABLE `db`.`t` SET HYPO TIFLASH REPLICA 0").unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            alter.specs.as_slice(),
+            [AlterTableSpec::HypoTiFlashReplica(0)]
+        ));
+
+        // A replica count out of range is not rewritten.
+        assert!(parse_sql("ALTER TABLE t SET HYPO TIFLASH REPLICA 256").is_err());
+
+        // Multiple statements are normalized independently.
+        let stmts = parse_sql("CREATE INDEX i TYPE HYPO ON t (a); DROP HYPO INDEX i ON t").unwrap();
+        assert!(matches!(
+            &stmts[0],
+            Statement::CreateIndex(create) if create.hypo
+        ));
+        assert!(matches!(
+            &stmts[1],
+            Statement::DropIndex(drop) if drop.name == "i"
+        ));
+
+        // Keywords inside string literals are untouched.
+        let stmts = parse_sql("SELECT 'CREATE INDEX i TYPE HYPO ON t (a)'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"CREATE INDEX i TYPE HYPO ON t (a)".to_vec())
+        );
     }
 
     #[test]
