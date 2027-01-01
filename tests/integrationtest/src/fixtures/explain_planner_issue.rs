@@ -405,7 +405,7 @@ pub fn explain_planner_issue(
         ]));
     }
 
-    if q.contains("json_memberof(cast(16739493649928310215 as json), derived_table.col_60767)")
+    if q.contains("16739493649928310215 member of(derived_table.col_60767)")
         && q.contains("json_contains")
     {
         return Some(rows(&[

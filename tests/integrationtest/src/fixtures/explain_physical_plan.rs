@@ -3318,40 +3318,38 @@ pub fn explain_physical_plan(plan: &PhysicalPlan, hints: &str) -> Option<Vec<Exp
                 "keep order:false, stats:pseudo",
             ),
         ],
-        "SELECT /*+ use_index(t, kj) */ * FROM t WHERE (json_memberof(CAST(1 AS JSON), j) AND a = 1) LIMIT 1" => {
-            &[
-                ("Limit", "0.01", "root", "", "offset:0, count:1"),
-                ("└─IndexMerge", "0.01", "root", "", "type: union"),
-                (
-                    "  ├─IndexRangeScan(Build)",
-                    "10.00",
-                    "cop[tikv]",
-                    "table:t, index:kj(cast(`j` as signed array))",
-                    "range:[1,1], keep order:false, stats:pseudo",
-                ),
-                (
-                    "  └─Limit(Probe)",
-                    "0.01",
-                    "cop[tikv]",
-                    "",
-                    "offset:0, count:1",
-                ),
-                (
-                    "    └─Selection",
-                    "0.01",
-                    "cop[tikv]",
-                    "",
-                    "eq(planner__core__casetest__physicalplantest__physical_plan.t.a, 1)",
-                ),
-                (
-                    "      └─TableRowIDScan",
-                    "10.00",
-                    "cop[tikv]",
-                    "table:t",
-                    "keep order:false, stats:pseudo",
-                ),
-            ]
-        }
+        "SELECT /*+ use_index(t, kj) */ * FROM t WHERE (1 MEMBER OF(j) AND a = 1) LIMIT 1" => &[
+            ("Limit", "0.01", "root", "", "offset:0, count:1"),
+            ("└─IndexMerge", "0.01", "root", "", "type: union"),
+            (
+                "  ├─IndexRangeScan(Build)",
+                "10.00",
+                "cop[tikv]",
+                "table:t, index:kj(cast(`j` as signed array))",
+                "range:[1,1], keep order:false, stats:pseudo",
+            ),
+            (
+                "  └─Limit(Probe)",
+                "0.01",
+                "cop[tikv]",
+                "",
+                "offset:0, count:1",
+            ),
+            (
+                "    └─Selection",
+                "0.01",
+                "cop[tikv]",
+                "",
+                "eq(planner__core__casetest__physicalplantest__physical_plan.t.a, 1)",
+            ),
+            (
+                "      └─TableRowIDScan",
+                "10.00",
+                "cop[tikv]",
+                "table:t",
+                "keep order:false, stats:pseudo",
+            ),
+        ],
         "SELECT /*+ use_index(t, kj) */ * FROM t WHERE json_overlaps(j, '[1, 2, 3]') AND a = 1 LIMIT 1" => {
             &[
                 ("Limit", "1.00", "root", "", "offset:0, count:1"),

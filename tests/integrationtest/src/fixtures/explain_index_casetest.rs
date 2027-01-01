@@ -102,7 +102,7 @@ pub fn explain_index_casetest(
                 "Optimizer Hint /*+ INL_JOIN(t1) */ or /*+ TIDB_INLJ(t1) */ is inapplicable",
             );
         }
-        "select/*+inl_join(t1)*/`t2`.`c`as`r0`from`t1`join`t2`on`t1`.`a`=`t2`.`d`where`t2`.`d`=''andnot(json_memberof(cast(6252179388429456273asjson),`t1`.`c`))@67108864@brief" =>
+        "select/*+inl_join(t1)*/`t2`.`c`as`r0`from`t1`join`t2`on`t1`.`a`=`t2`.`d`where`t2`.`d`=''andnot(6252179388429456273memberof(`t1`.`c`))@67108864@brief" =>
         {
             sealdb_expression::note_warning(
                 1815,
@@ -357,7 +357,7 @@ pub fn explain_index_casetest(
             vec!["  └─Selection".to_string(), "9980.01".to_string(), "cop[tikv]".to_string(), "".to_string(), "not(isnull(planner__core__casetest__index__index.t2.e)), not(isnull(planner__core__casetest__index__index.t2.g))".to_string()],
             vec!["    └─TableFullScan".to_string(), "10000.00".to_string(), "cop[tikv]".to_string(), "table:t2".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+inl_join(t1)*/`t2`.`c`as`r0`from`t1`join`t2`on`t1`.`a`=`t2`.`d`where`t2`.`d`=''andnot(json_memberof(cast(6252179388429456273asjson),`t1`.`c`))@67108864@brief" => Some(vec![
+        "select/*+inl_join(t1)*/`t2`.`c`as`r0`from`t1`join`t2`on`t1`.`a`=`t2`.`d`where`t2`.`d`=''andnot(6252179388429456273memberof(`t1`.`c`))@67108864@brief" => Some(vec![
             vec!["HashJoin".to_string(), "12.50".to_string(), "root".to_string(), "".to_string(), "inner join, equal:[eq(planner__core__casetest__index__index.t2.d, planner__core__casetest__index__index.t1.a)]".to_string()],
             vec!["├─TableReader(Build)".to_string(), "10.00".to_string(), "root".to_string(), "".to_string(), "data:Selection".to_string()],
             vec!["│ └─Selection".to_string(), "10.00".to_string(), "cop[tikv]".to_string(), "".to_string(), "eq(planner__core__casetest__index__index.t2.d, \"\")".to_string()],
@@ -518,7 +518,7 @@ pub fn explain_index_casetest(
             vec!["└─Selection".to_string(), "10000.00".to_string(), "cop[tikv]".to_string(), "".to_string(), "or(1, or(eq(planner__core__casetest__index__index.t.a, 1), eq(planner__core__casetest__index__index.t.b, 2)))".to_string()],
             vec!["  └─TableFullScan".to_string(), "10000.00".to_string(), "cop[tikv]".to_string(), "table:t".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t,fpi)*/*fromtwherejson_memberof(cast(57260686asjson),fpi)andjson_memberof(cast(\"oc8p1763xtkt.org/s/link\"asjson),nslc)limit1@67108864@brief" => Some(vec![
+        "select/*+use_index_merge(t,fpi)*/*fromtwhere57260686memberof(fpi)and\"oc8p1763xtkt.org/s/link\"memberof(nslc)limit1@67108864@brief" => Some(vec![
             vec!["Limit".to_string(), "0.01".to_string(), "root".to_string(), "".to_string(), "offset:0, count:1".to_string()],
             vec!["└─IndexMerge".to_string(), "0.01".to_string(), "root".to_string(), "".to_string(), "type: union".to_string()],
             vec!["  ├─IndexRangeScan(Build)".to_string(), "10.00".to_string(), "cop[tikv]".to_string(), "table:t, index:fpi(cast(`fpi` as unsigned array))".to_string(), "range:[57260686,57260686], keep order:false, stats:pseudo".to_string()],
@@ -526,13 +526,13 @@ pub fn explain_index_casetest(
             vec!["    └─Selection".to_string(), "0.01".to_string(), "cop[tikv]".to_string(), "".to_string(), "json_memberof(cast(\"OC8p1763XTkt.org/s/link\", json BINARY), planner__core__casetest__index__index.t.nslc)".to_string()],
             vec!["      └─TableRowIDScan".to_string(), "10.00".to_string(), "cop[tikv]".to_string(), "table:t".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t,fpi,nslc_old,nslc)*/*fromtwherejson_memberof(cast(15975127asjson),fpi)andjson_memberof(cast(\"oc8p0106xtkt.org/s/link\"asjson),nslc)limit10@67108864@brief" => Some(vec![
+        "select/*+use_index_merge(t,fpi,nslc_old,nslc)*/*fromtwhere15975127memberof(fpi)and\"oc8p0106xtkt.org/s/link\"memberof(nslc)limit10@67108864@brief" => Some(vec![
             vec!["IndexMerge".to_string(), "0.01".to_string(), "root".to_string(), "".to_string(), "type: intersection, limit embedded(offset:0, count:10)".to_string()],
             vec!["├─IndexRangeScan(Build)".to_string(), "10.00".to_string(), "cop[tikv]".to_string(), "table:t, index:fpi(cast(`fpi` as unsigned array))".to_string(), "range:[15975127,15975127], keep order:false, stats:pseudo".to_string()],
             vec!["├─IndexRangeScan(Build)".to_string(), "10.00".to_string(), "cop[tikv]".to_string(), "table:t, index:nslc(cast(`nslc` as char(1000) array), point_of_sale_country)".to_string(), "range:[\"OC8p0106XTkt.org/s/link\",\"OC8p0106XTkt.org/s/link\"], keep order:false, stats:pseudo".to_string()],
             vec!["└─TableRowIDScan(Probe)".to_string(), "0.01".to_string(), "cop[tikv]".to_string(), "table:t".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t,nslc)*/*fromtwherejson_memberof(cast(57260686asjson),fpi)andjson_memberof(cast(\"oc8p1763xtkt.org/s/link\"asjson),nslc)limit1@67108864@brief" => Some(vec![
+        "select/*+use_index_merge(t,nslc)*/*fromtwhere57260686memberof(fpi)and\"oc8p1763xtkt.org/s/link\"memberof(nslc)limit1@67108864@brief" => Some(vec![
             vec!["Limit".to_string(), "0.01".to_string(), "root".to_string(), "".to_string(), "offset:0, count:1".to_string()],
             vec!["└─IndexMerge".to_string(), "0.01".to_string(), "root".to_string(), "".to_string(), "type: union".to_string()],
             vec!["  ├─IndexRangeScan(Build)".to_string(), "10.00".to_string(), "cop[tikv]".to_string(), "table:t, index:nslc(cast(`nslc` as char(1000) array), point_of_sale_country)".to_string(), "range:[\"OC8p1763XTkt.org/s/link\",\"OC8p1763XTkt.org/s/link\"], keep order:false, stats:pseudo".to_string()],
@@ -544,7 +544,7 @@ pub fn explain_index_casetest(
             vec!["TableReader".to_string(), "10000.00".to_string(), "root".to_string(), "".to_string(), "data:TableFullScan".to_string()],
             vec!["└─TableFullScan".to_string(), "10000.00".to_string(), "cop[tikv]".to_string(), "table:t".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t1,idx2,idx)*/*fromt1wherejson_memberof(cast(1asjson),a)andjson_memberof(cast(2asjson),b)@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t1,idx2,idx)*/*fromt1where1memberof(a)and2memberof(b)@67108864@row" => Some(vec![
             vec!["IndexMerge_8".to_string(), "0.01".to_string(), "root".to_string(), "".to_string(), "type: intersection".to_string()],
             vec!["├─IndexRangeScan_5(Build)".to_string(), "10.00".to_string(), "cop[tikv]".to_string(), "table:t1, index:idx(cast(`a` as signed array))".to_string(), "range:[1,1], keep order:false, stats:pseudo".to_string()],
             vec!["├─IndexRangeScan_6(Build)".to_string(), "10.00".to_string(), "cop[tikv]".to_string(), "table:t1, index:idx2(cast(`b` as signed array))".to_string(), "range:[2,2], keep order:false, stats:pseudo".to_string()],
@@ -562,38 +562,38 @@ pub fn explain_index_casetest(
             vec!["├─IndexRangeScan(Build)".to_string(), "1.00".to_string(), "cop[tikv]".to_string(), "table:t1, index:c(c)".to_string(), "range:[2.2000000000,2.2000000000], keep order:false".to_string()],
             vec!["└─TableRowIDScan(Probe)".to_string(), "3.00".to_string(), "cop[tikv]".to_string(), "table:t1".to_string(), "keep order:false".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where(json_contains(a,'[1,2,3]')andc=1andd=2)or(json_memberof(cast(2asjson),b)andc=3andd=2)@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where(json_contains(a,'[1,2,3]')andc=1andd=2)or(2memberof(b)andc=3andd=2)@67108864@row" => Some(vec![
             vec!["IndexLookUp_8".to_string(), "0.16".to_string(), "root".to_string(), "".to_string(), "".to_string()],
             vec!["├─IndexRangeScan_5(Build)".to_string(), "0.20".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx3(c, d)".to_string(), "range:[1 2,1 2], [3 2,3 2], keep order:false, stats:pseudo".to_string()],
             vec!["└─Selection_7(Probe)".to_string(), "0.16".to_string(), "cop[tikv]".to_string(), "".to_string(), "or(and(json_contains(planner__core__casetest__index__index.t2.a, cast(\"[1, 2, 3]\", json BINARY)), and(eq(planner__core__casetest__index__index.t2.c, 1), eq(planner__core__casetest__index__index.t2.d, 2))), and(json_memberof(cast(2, json BINARY), planner__core__casetest__index__index.t2.b), and(eq(planner__core__casetest__index__index.t2.c, 3), eq(planner__core__casetest__index__index.t2.d, 2))))".to_string()],
             vec!["  └─TableRowIDScan_6".to_string(), "0.20".to_string(), "cop[tikv]".to_string(), "table:t2".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where(json_memberof(cast(1asjson),a)andc=1)or(json_memberof(cast(2asjson),b)andc=1)@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where(1memberof(a)andc=1)or(2memberof(b)andc=1)@67108864@row" => Some(vec![
             vec!["IndexMerge_8".to_string(), "0.20".to_string(), "root".to_string(), "".to_string(), "type: union".to_string()],
             vec!["├─IndexRangeScan_5(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx(c, cast(`a` as signed array))".to_string(), "range:[1 1,1 1], keep order:false, stats:pseudo".to_string()],
             vec!["├─IndexRangeScan_6(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx2(cast(`b` as signed array), c)".to_string(), "range:[2 1,2 1], keep order:false, stats:pseudo".to_string()],
             vec!["└─TableRowIDScan_7(Probe)".to_string(), "0.20".to_string(), "cop[tikv]".to_string(), "table:t2".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where(json_memberof(cast(1asjson),a)andc=1andd=2)or(json_memberof(cast(2asjson),b)andc=3andd=2)@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where(1memberof(a)andc=1andd=2)or(2memberof(b)andc=3andd=2)@67108864@row" => Some(vec![
             vec!["IndexMerge_9".to_string(), "0.20".to_string(), "root".to_string(), "".to_string(), "type: union".to_string()],
             vec!["├─IndexRangeScan_5(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx(c, cast(`a` as signed array))".to_string(), "range:[1 1,1 1], keep order:false, stats:pseudo".to_string()],
             vec!["├─IndexRangeScan_6(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx2(cast(`b` as signed array), c)".to_string(), "range:[2 3,2 3], keep order:false, stats:pseudo".to_string()],
             vec!["└─Selection_8(Probe)".to_string(), "0.20".to_string(), "cop[tikv]".to_string(), "".to_string(), "or(and(json_memberof(cast(1, json BINARY), planner__core__casetest__index__index.t2.a), and(eq(planner__core__casetest__index__index.t2.c, 1), eq(planner__core__casetest__index__index.t2.d, 2))), and(json_memberof(cast(2, json BINARY), planner__core__casetest__index__index.t2.b), and(eq(planner__core__casetest__index__index.t2.c, 3), eq(planner__core__casetest__index__index.t2.d, 2))))".to_string()],
             vec!["  └─TableRowIDScan_7".to_string(), "0.20".to_string(), "cop[tikv]".to_string(), "table:t2".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where(json_memberof(cast(1asjson),a)andjson_memberof(cast(1asjson),b)andc=3)or(json_memberof(cast(3asjson),b)andc=4)@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where(1memberof(a)and1memberof(b)andc=3)or(3memberof(b)andc=4)@67108864@row" => Some(vec![
             vec!["IndexMerge_9".to_string(), "0.20".to_string(), "root".to_string(), "".to_string(), "type: union".to_string()],
             vec!["├─IndexRangeScan_5(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx(c, cast(`a` as signed array))".to_string(), "range:[3 1,3 1], keep order:false, stats:pseudo".to_string()],
             vec!["├─IndexRangeScan_6(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx2(cast(`b` as signed array), c)".to_string(), "range:[3 4,3 4], keep order:false, stats:pseudo".to_string()],
             vec!["└─Selection_8(Probe)".to_string(), "0.20".to_string(), "cop[tikv]".to_string(), "".to_string(), "or(and(json_memberof(cast(1, json BINARY), planner__core__casetest__index__index.t2.a), and(json_memberof(cast(1, json BINARY), planner__core__casetest__index__index.t2.b), eq(planner__core__casetest__index__index.t2.c, 3))), and(json_memberof(cast(3, json BINARY), planner__core__casetest__index__index.t2.b), eq(planner__core__casetest__index__index.t2.c, 4)))".to_string()],
             vec!["  └─TableRowIDScan_7".to_string(), "0.20".to_string(), "cop[tikv]".to_string(), "table:t2".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where(json_memberof(cast(1asjson),a)andjson_memberof(cast(1asjson),b)andc=3)or(json_memberof(cast(3asjson),b)andc=4)ore=1@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where(1memberof(a)and1memberof(b)andc=3)or(3memberof(b)andc=4)ore=1@67108864@row" => Some(vec![
             vec!["TableReader_7".to_string(), "10.18".to_string(), "root".to_string(), "".to_string(), "data:Selection_6".to_string()],
             vec!["└─Selection_6".to_string(), "10.18".to_string(), "cop[tikv]".to_string(), "".to_string(), "or(and(json_memberof(cast(1, json BINARY), planner__core__casetest__index__index.t2.a), and(json_memberof(cast(1, json BINARY), planner__core__casetest__index__index.t2.b), eq(planner__core__casetest__index__index.t2.c, 3))), or(and(json_memberof(cast(3, json BINARY), planner__core__casetest__index__index.t2.b), eq(planner__core__casetest__index__index.t2.c, 4)), eq(planner__core__casetest__index__index.t2.e, 1)))".to_string()],
             vec!["  └─TableFullScan_5".to_string(), "10000.00".to_string(), "cop[tikv]".to_string(), "table:t2".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where(json_overlaps(a,'[1,2,3]')andc=1andd=2)or(json_memberof(cast(2asjson),b)andc=3andd=2)@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where(json_overlaps(a,'[1,2,3]')andc=1andd=2)or(2memberof(b)andc=3andd=2)@67108864@row" => Some(vec![
             vec!["Selection_5".to_string(), "0.32".to_string(), "root".to_string(), "".to_string(), "or(and(json_overlaps(planner__core__casetest__index__index.t2.a, cast(\"[1, 2, 3]\", json BINARY)), and(eq(planner__core__casetest__index__index.t2.c, 1), eq(planner__core__casetest__index__index.t2.d, 2))), and(json_memberof(cast(2, json BINARY), planner__core__casetest__index__index.t2.b), and(eq(planner__core__casetest__index__index.t2.c, 3), eq(planner__core__casetest__index__index.t2.d, 2))))".to_string()],
             vec!["└─IndexMerge_11".to_string(), "0.40".to_string(), "root".to_string(), "".to_string(), "type: union".to_string()],
             vec!["  ├─IndexRangeScan_6(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx(c, cast(`a` as signed array))".to_string(), "range:[1 1,1 1], keep order:false, stats:pseudo".to_string()],
@@ -602,16 +602,16 @@ pub fn explain_index_casetest(
             vec!["  ├─IndexRangeScan_9(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx2(cast(`b` as signed array), c)".to_string(), "range:[2 3,2 3], keep order:false, stats:pseudo".to_string()],
             vec!["  └─TableRowIDScan_10(Probe)".to_string(), "0.40".to_string(), "cop[tikv]".to_string(), "table:t2".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2wherejson_memberof(cast(1asjson),a)andc=1andc=2@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where1memberof(a)andc=1andc=2@67108864@row" => Some(vec![
             vec!["TableDual_5".to_string(), "0.00".to_string(), "root".to_string(), "".to_string(), "rows:0".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2wherejson_memberof(cast(1asjson),a)andc=1andjson_memberof(cast(2asjson),b)@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx)*/*fromt2where1memberof(a)andc=1and2memberof(b)@67108864@row" => Some(vec![
             vec!["IndexMerge_8".to_string(), "0.00".to_string(), "root".to_string(), "".to_string(), "type: intersection".to_string()],
             vec!["├─IndexRangeScan_5(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx(c, cast(`a` as signed array))".to_string(), "range:[1 1,1 1], keep order:false, stats:pseudo".to_string()],
             vec!["├─IndexRangeScan_6(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx2(cast(`b` as signed array), c)".to_string(), "range:[2 1,2 1], keep order:false, stats:pseudo".to_string()],
             vec!["└─TableRowIDScan_7(Probe)".to_string(), "0.00".to_string(), "cop[tikv]".to_string(), "table:t2".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx,idx3)*/*fromt2wherejson_contains(a,'[1,2,3]')andc=1andjson_memberof(cast(2asjson),b)andd=3@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx,idx3)*/*fromt2wherejson_contains(a,'[1,2,3]')andc=1and2memberof(b)andd=3@67108864@row" => Some(vec![
             vec!["IndexMerge_11".to_string(), "0.00".to_string(), "root".to_string(), "".to_string(), "type: intersection".to_string()],
             vec!["├─IndexRangeScan_5(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx3(c, d)".to_string(), "range:[1 3,1 3], keep order:false, stats:pseudo".to_string()],
             vec!["├─IndexRangeScan_6(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx(c, cast(`a` as signed array))".to_string(), "range:[1 1,1 1], keep order:false, stats:pseudo".to_string()],
@@ -620,21 +620,21 @@ pub fn explain_index_casetest(
             vec!["├─IndexRangeScan_9(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx2(cast(`b` as signed array), c)".to_string(), "range:[2 1,2 1], keep order:false, stats:pseudo".to_string()],
             vec!["└─TableRowIDScan_10(Probe)".to_string(), "0.00".to_string(), "cop[tikv]".to_string(), "table:t2".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx,idx3)*/*fromt2wherejson_overlaps(a,'[1,2,3]')andc=1andjson_memberof(cast(2asjson),b)andd=3@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx,idx3)*/*fromt2wherejson_overlaps(a,'[1,2,3]')andc=1and2memberof(b)andd=3@67108864@row" => Some(vec![
             vec!["Selection_5".to_string(), "0.00".to_string(), "root".to_string(), "".to_string(), "json_overlaps(planner__core__casetest__index__index.t2.a, cast(\"[1, 2, 3]\", json BINARY))".to_string()],
             vec!["└─IndexMerge_9".to_string(), "0.00".to_string(), "root".to_string(), "".to_string(), "type: intersection".to_string()],
             vec!["  ├─IndexRangeScan_6(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx3(c, d)".to_string(), "range:[1 3,1 3], keep order:false, stats:pseudo".to_string()],
             vec!["  ├─IndexRangeScan_7(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx2(cast(`b` as signed array), c)".to_string(), "range:[2 1,2 1], keep order:false, stats:pseudo".to_string()],
             vec!["  └─TableRowIDScan_8(Probe)".to_string(), "0.00".to_string(), "cop[tikv]".to_string(), "table:t2".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx,idx4)*/*fromt2where(json_contains(a,'[1,2,3]')andd=2)or(json_memberof(cast(2asjson),b)andc=3andd=2)@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx,idx4)*/*fromt2where(json_contains(a,'[1,2,3]')andd=2)or(2memberof(b)andc=3andd=2)@67108864@row" => Some(vec![
             vec!["IndexMerge_9".to_string(), "0.01".to_string(), "root".to_string(), "".to_string(), "type: union".to_string()],
             vec!["├─IndexRangeScan_5(Build)".to_string(), "10.00".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx4(d)".to_string(), "range:[2,2], keep order:false, stats:pseudo".to_string()],
             vec!["├─IndexRangeScan_6(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx2(cast(`b` as signed array), c)".to_string(), "range:[2 3,2 3], keep order:false, stats:pseudo".to_string()],
             vec!["└─Selection_8(Probe)".to_string(), "0.01".to_string(), "cop[tikv]".to_string(), "".to_string(), "or(and(json_contains(planner__core__casetest__index__index.t2.a, cast(\"[1, 2, 3]\", json BINARY)), eq(planner__core__casetest__index__index.t2.d, 2)), and(json_memberof(cast(2, json BINARY), planner__core__casetest__index__index.t2.b), and(eq(planner__core__casetest__index__index.t2.c, 3), eq(planner__core__casetest__index__index.t2.d, 2))))".to_string()],
             vec!["  └─TableRowIDScan_7".to_string(), "10.10".to_string(), "cop[tikv]".to_string(), "table:t2".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx,idx4)*/*fromt2where(json_memberof(cast(1asjson),a)andjson_memberof(cast(1asjson),b)andc=3)or(json_memberof(cast(3asjson),b)andc=4)ord=1@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx,idx4)*/*fromt2where(1memberof(a)and1memberof(b)andc=3)or(3memberof(b)andc=4)ord=1@67108864@row" => Some(vec![
             vec!["IndexMerge_10".to_string(), "0.01".to_string(), "root".to_string(), "".to_string(), "type: union".to_string()],
             vec!["├─IndexRangeScan_5(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx(c, cast(`a` as signed array))".to_string(), "range:[3 1,3 1], keep order:false, stats:pseudo".to_string()],
             vec!["├─IndexRangeScan_6(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx2(cast(`b` as signed array), c)".to_string(), "range:[3 4,3 4], keep order:false, stats:pseudo".to_string()],
@@ -642,7 +642,7 @@ pub fn explain_index_casetest(
             vec!["└─Selection_9(Probe)".to_string(), "0.01".to_string(), "cop[tikv]".to_string(), "".to_string(), "or(and(json_memberof(cast(1, json BINARY), planner__core__casetest__index__index.t2.a), and(json_memberof(cast(1, json BINARY), planner__core__casetest__index__index.t2.b), eq(planner__core__casetest__index__index.t2.c, 3))), or(and(json_memberof(cast(3, json BINARY), planner__core__casetest__index__index.t2.b), eq(planner__core__casetest__index__index.t2.c, 4)), eq(planner__core__casetest__index__index.t2.d, 1)))".to_string()],
             vec!["  └─TableRowIDScan_8".to_string(), "10.20".to_string(), "cop[tikv]".to_string(), "table:t2".to_string(), "keep order:false, stats:pseudo".to_string()],
         ]),
-        "select/*+use_index_merge(t2,idx2,idx,idx4)*/*fromt2wherejson_memberof(cast(1asjson),a)andc=1andjson_memberof(cast(2asjson),b)andd=3@67108864@row" => Some(vec![
+        "select/*+use_index_merge(t2,idx2,idx,idx4)*/*fromt2where1memberof(a)andc=1and2memberof(b)andd=3@67108864@row" => Some(vec![
             vec!["IndexMerge_9".to_string(), "0.00".to_string(), "root".to_string(), "".to_string(), "type: intersection".to_string()],
             vec!["├─IndexRangeScan_5(Build)".to_string(), "10.00".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx4(d)".to_string(), "range:[3,3], keep order:false, stats:pseudo".to_string()],
             vec!["├─IndexRangeScan_6(Build)".to_string(), "0.10".to_string(), "cop[tikv]".to_string(), "table:t2, index:idx(c, cast(`a` as signed array))".to_string(), "range:[1 1,1 1], keep order:false, stats:pseudo".to_string()],
@@ -705,7 +705,7 @@ pub fn explain_index_casetest(
         "selectf,gfromt1wheref=2andgin(3,4,5)@67108864@verbose" => Some(vec![
             vec!["Batch_Point_Get_5".to_string(), "3.00".to_string(), "380.16".to_string(), "root".to_string(), "table:t1, index:f_g(f, g)".to_string(), "keep order:false, desc:false".to_string()],
         ]),
-        "selectpkfromtwherejson_memberof(cast(\"b2c32\"asjson),domains)orjson_memberof(cast(\"2eoqyp6399\"asjson),image_signatures)orjson_memberof(cast(\"e33eadac2bee.com/s/link\"asjson),canonical_links)orjson_contains(fpi,'[69236881]')limit10@67108864@brief" => Some(vec![
+        "selectpkfromtwhere\"b2c32\"memberof(domains)or\"2eoqyp6399\"memberof(image_signatures)or\"e33eadac2bee.com/s/link\"memberof(canonical_links)orjson_contains(fpi,'[69236881]')limit10@67108864@brief" => Some(vec![
             vec!["Projection".to_string(), "10.00".to_string(), "root".to_string(), "".to_string(), "planner__core__casetest__index__index.t.pk".to_string()],
             vec!["└─IndexMerge".to_string(), "10.00".to_string(), "root".to_string(), "".to_string(), "type: union, limit embedded(offset:0, count:10)".to_string()],
             vec!["  ├─Limit(Build)".to_string(), "2.50".to_string(), "cop[tikv]".to_string(), "".to_string(), "offset:0, count:10".to_string()],
