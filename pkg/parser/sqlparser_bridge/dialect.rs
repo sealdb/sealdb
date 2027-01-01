@@ -1,9 +1,9 @@
 use std::any::TypeId;
 
 use sqlparser::ast::{
-    BinaryOperator, CastKind, ColumnOption, DataType, DateTimeField, Expr, ExtractSyntax, Function,
-    FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, Interval,
-    ObjectName, Statement, UnaryOperator, Value,
+    BeginTransactionKind, BinaryOperator, CastKind, ColumnOption, DataType, DateTimeField, Expr,
+    ExtractSyntax, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
+    Ident, Interval, ObjectName, Statement, TransactionModifier, UnaryOperator, Value,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
@@ -37,7 +37,10 @@ use crate::ast::internal;
 /// - MySQL `TRIM([BOTH|LEADING|TRAILING] FROM <expr>)` with the default
 ///   single-space trim pattern filled in as `Expr::Trim`;
 /// - MySQL binary literals (`0b101`) parsed as the equivalent byte-aligned
-///   `Value::HexStringLiteral` instead of being treated as identifiers.
+///   `Value::HexStringLiteral` instead of being treated as identifiers;
+/// - TiDB `BEGIN PESSIMISTIC|OPTIMISTIC` and
+///   `START TRANSACTION PESSIMISTIC|OPTIMISTIC` transaction modes parsed
+///   structurally.
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
@@ -57,11 +60,63 @@ pub fn dialect() -> TiDBDialect {
 }
 
 fn peek_unquoted_word_is(parser: &Parser, expected: &str) -> bool {
+    peek_nth_unquoted_word_is(parser, 0, expected)
+}
+
+fn peek_nth_unquoted_word_is(parser: &Parser, index: usize, expected: &str) -> bool {
     matches!(
-        &parser.peek_token_ref().token,
+        &parser.peek_nth_token_ref(index).token,
         Token::Word(word)
             if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected)
     )
+}
+
+/// TiDB `BEGIN PESSIMISTIC|OPTIMISTIC` and
+/// `START TRANSACTION PESSIMISTIC|OPTIMISTIC`. The pessimistic flag is carried
+/// to lowering as `modifier = Immediate` plus `has_end_keyword = true` (the
+/// latter is never set by sqlparser's simple `BEGIN`, so user-written
+/// `BEGIN IMMEDIATE` cannot collide).
+fn parse_tidb_transaction(parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
+    let (begin, prefix_len) = if peek_unquoted_word_is(parser, "BEGIN") {
+        (true, 1)
+    } else if peek_unquoted_word_is(parser, "START")
+        && peek_nth_unquoted_word_is(parser, 1, "TRANSACTION")
+    {
+        (false, 2)
+    } else {
+        return None;
+    };
+    let pessimistic = peek_nth_unquoted_word_is(parser, prefix_len, "PESSIMISTIC");
+    let optimistic = peek_nth_unquoted_word_is(parser, prefix_len, "OPTIMISTIC");
+    if !pessimistic && !optimistic {
+        return None;
+    }
+    for _ in 0..=prefix_len {
+        parser.next_token();
+    }
+    let transaction = if begin {
+        match parser.parse_one_of_keywords(&[Keyword::TRANSACTION, Keyword::WORK, Keyword::TRAN]) {
+            Some(Keyword::TRANSACTION) => Some(BeginTransactionKind::Transaction),
+            Some(Keyword::WORK) => Some(BeginTransactionKind::Work),
+            Some(Keyword::TRAN) => Some(BeginTransactionKind::Tran),
+            _ => None,
+        }
+    } else {
+        Some(BeginTransactionKind::Transaction)
+    };
+    let modes = match parser.parse_transaction_modes() {
+        Ok(modes) => modes,
+        Err(err) => return Some(Err(err)),
+    };
+    Some(Ok(Statement::StartTransaction {
+        modes,
+        begin,
+        transaction,
+        modifier: pessimistic.then_some(TransactionModifier::Immediate),
+        statements: Vec::new(),
+        exception: None,
+        has_end_keyword: pessimistic,
+    }))
 }
 
 /// Convert a MySQL binary literal word (`0b101`) to the hex digits of its
@@ -598,6 +653,9 @@ impl Dialect for TiDBDialect {
     }
 
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
+        if let Some(statement) = parse_tidb_transaction(parser) {
+            return Some(statement);
+        }
         self.mysql.parse_statement(parser)
     }
 

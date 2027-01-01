@@ -222,3 +222,13 @@
   - 新增 parser 单测 `mysql_bit_literal_tests::binary_literals_parse_structurally_as_bits` 与 `binary_literal_expressions_lower_and_other_uses`，覆盖 `0b`/`0B`、1 位、字节对齐、128 位上界、`SELECT` 表达式降级、字符串内不误改、SET/INSERT 路径。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（116 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 23. 修复记录（2027-01-01，AU-025 部分：`BEGIN/START TRANSACTION PESSIMISTIC|OPTIMISTIC` 结构化解析）
+
+- **问题**：`rewrite_begin_pessimistic` 全文逐字节扫描所有 `BEGIN PESSIMISTIC|OPTIMISTIC` 与 `START TRANSACTION PESSIMISTIC|OPTIMISTIC`，删除模式词并把布尔序列交给 `parse_sql` 按 `Statement::Begin` 顺序消费；扫描不跳过字符串/注释（`SELECT 'BEGIN PESSIMISTIC'` 会被改写），且标记与语句对齐依赖消费顺序，每条 SQL 还多一次全文遍历与分配。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect::parse_statement` 在 token 层拦截 `BEGIN PESSIMISTIC|OPTIMISTIC [TRANSACTION|WORK|TRAN] [modes]` 与 `START TRANSACTION PESSIMISTIC|OPTIMISTIC [modes]`，调用 `Parser::parse_transaction_modes` 构造 `Statement::StartTransaction`；PESSIMISTIC 以 `modifier = Immediate` + `has_end_keyword = true` 内部传递（简单 `BEGIN` 不会置位后者，避免与用户 `BEGIN IMMEDIATE` 冲突），OPTIMISTIC 不带标记；未匹配修饰词时回退原解析路径，字符串/注释中的文本由 tokenizer 自然区分。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：`lower_statement` 从 `modifier`/`has_end_keyword` 计算 `BeginStmt.pessimistic`；删除 `rewrite_begin_pessimistic`、`pessimistic_flags` 队列与 `parse_sql` 流水线调用，首条改写直接基于原始 `sql`。
+  - 扩展 parser 单测 `test_parse_for_update_and_begin_pessimistic`，覆盖正反序混合语句（`BEGIN PESSIMISTIC; BEGIN`）、两种 `OPTIMISTIC` 写法、`BEGIN PESSIMISTIC WORK`、`BEGIN PESSIMISTIC READ ONLY` 与字符串字面量不被改写。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（116 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。

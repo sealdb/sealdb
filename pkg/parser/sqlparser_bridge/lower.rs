@@ -277,9 +277,10 @@ use sqlparser::ast::{
     RenameTableNameKind, Revoke, SchemaName, SelectItem, Set, SetExpr, SetOperator, SetQuantifier,
     ShowCreateObject, ShowStatementFilter, ShowStatementFilterPosition, ShowStatementOptions,
     Statement as SqlStatement, TableConstraint, TableFactor, TableObject, TableWithJoins,
-    TransactionAccessMode, TransactionIsolationLevel, TransactionMode, TypedString, UnaryOperator,
-    Update, Use, Value, Values, WindowFrameBound as SqlWindowFrameBound,
-    WindowFrameUnits as SqlWindowFrameUnits, WindowType, With,
+    TransactionAccessMode, TransactionIsolationLevel, TransactionMode, TransactionModifier,
+    TypedString, UnaryOperator, Update, Use, Value, Values,
+    WindowFrameBound as SqlWindowFrameBound, WindowFrameUnits as SqlWindowFrameUnits, WindowType,
+    With,
 };
 use sqlparser::parser::Parser;
 use std::collections::HashMap;
@@ -766,11 +767,10 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // 8200. Validate on the original text so the reported position matches.
     validate_create_table_clustered_suffix(sql)?;
     reject_dot_numeric_alias_trailing(sql)?;
-    let (rewritten, pessimistic_flags) = rewrite_begin_pessimistic(sql);
     // MySQL/TiDB allow identifiers that begin with digits (`1e`, `99e`);
     // sqlparser mis-tokenizes a trailing `e` as the start of an exponent. Quote
     // such tokens as identifiers before parsing.
-    let rewritten = rewrite_numeric_prefixed_identifiers(&rewritten);
+    let rewritten = rewrite_numeric_prefixed_identifiers(sql);
     let rewritten = quote_definer_accounts(&rewritten);
     // MySQL `SET @v := expr`: sqlparser's SET grammar only knows `=` / `TO`.
     let rewritten = rewrite_set_assign_operator(&rewritten);
@@ -928,7 +928,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_backslash_null(&rewritten);
     let stmts =
         Parser::parse_sql(&dialect(), &rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
-    let mut flags = pessimistic_flags.into_iter();
     let mut ttls = ttls.into_iter();
     let mut create_affinities = create_affinities.into_iter();
     let mut create_checks = create_checks.into_iter();
@@ -974,11 +973,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             && let Some(Some(opt)) = view_checks.next()
         {
             create.check_option = opt;
-        }
-        if let Statement::Begin(begin) = &mut lowered
-            && flags.next() == Some(true)
-        {
-            begin.pessimistic = true;
         }
         if let Statement::Begin(begin) = &mut lowered
             && let Some(Some(raw)) = begin_as_of.next()
@@ -2360,6 +2354,8 @@ fn lower_statement(stmt: &SqlStatement, ctx: &ParseContext) -> Result<Statement>
             modes,
             statements,
             exception,
+            modifier,
+            has_end_keyword,
             ..
         } => {
             // Completeness wave: causal consistency / BEGIN ... END / SERIALIZABLE.
@@ -2368,7 +2364,10 @@ fn lower_statement(stmt: &SqlStatement, ctx: &ParseContext) -> Result<Statement>
             }
             let chars = txn_chars(modes)?;
             Ok(Statement::Begin(BeginStmt {
-                pessimistic: false,
+                // `parse_tidb_transaction` encodes PESSIMISTIC as
+                // Immediate + has_end_keyword; simple BEGIN never sets the latter.
+                pessimistic: matches!(modifier, Some(TransactionModifier::Immediate))
+                    && *has_end_keyword,
                 isolation: chars.isolation,
                 read_only: chars.read_only,
                 as_of_ts: None,
@@ -9397,51 +9396,6 @@ fn quote_definer_accounts(sql: &str) -> String {
 
 fn is_definer_account_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'%' | b'.' | b'-')
-}
-
-fn rewrite_begin_pessimistic(sql: &str) -> (String, Vec<bool>) {
-    let mut out = String::with_capacity(sql.len());
-    let mut flags = Vec::new();
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "START") {
-            let after_start = skip_ws(bytes, i + 5);
-            if keyword_at(bytes, after_start, "TRANSACTION") {
-                let after_txn = skip_ws(bytes, after_start + "TRANSACTION".len());
-                let pessimistic = keyword_at(bytes, after_txn, "PESSIMISTIC");
-                let optimistic = !pessimistic && keyword_at(bytes, after_txn, "OPTIMISTIC");
-                flags.push(pessimistic);
-                out.push_str(&sql[i..after_start + "TRANSACTION".len()]);
-                i = if pessimistic {
-                    after_txn + "PESSIMISTIC".len()
-                } else if optimistic {
-                    after_txn + "OPTIMISTIC".len()
-                } else {
-                    after_start + "TRANSACTION".len()
-                };
-                continue;
-            }
-        }
-        if keyword_at(bytes, i, "BEGIN") {
-            let after = skip_ws(bytes, i + 5);
-            let pessimistic = keyword_at(bytes, after, "PESSIMISTIC");
-            let optimistic = !pessimistic && keyword_at(bytes, after, "OPTIMISTIC");
-            flags.push(pessimistic);
-            out.push_str("BEGIN");
-            i = if pessimistic {
-                after + "PESSIMISTIC".len()
-            } else if optimistic {
-                after + "OPTIMISTIC".len()
-            } else {
-                i + 5
-            };
-            continue;
-        }
-        out.push(sql[i..].chars().next().unwrap());
-        i += sql[i..].chars().next().unwrap().len_utf8();
-    }
-    (out, flags)
 }
 
 /// MySQL `UPDATE t1, (SELECT ...) t2 SET ...` — sqlparser only accepts a single

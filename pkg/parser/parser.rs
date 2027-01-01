@@ -1261,6 +1261,14 @@ mod tests {
             }
             other => panic!("expected two BeginStmts, got {other:?}"),
         }
+        let reverse = parser.parse_sql("BEGIN PESSIMISTIC; BEGIN").unwrap();
+        match (&reverse[0], &reverse[1]) {
+            (crate::ast::Statement::Begin(first), crate::ast::Statement::Begin(second)) => {
+                assert!(first.pessimistic);
+                assert!(!second.pessimistic);
+            }
+            other => panic!("expected two BeginStmts, got {other:?}"),
+        }
         match parser
             .parse_one_stmt("START TRANSACTION PESSIMISTIC")
             .unwrap()
@@ -1268,6 +1276,31 @@ mod tests {
             crate::ast::Statement::Begin(begin) => assert!(begin.pessimistic),
             other => panic!("expected BeginStmt, got {other:?}"),
         }
+        for sql in ["BEGIN OPTIMISTIC", "START TRANSACTION OPTIMISTIC"] {
+            match parser.parse_one_stmt(sql).unwrap() {
+                crate::ast::Statement::Begin(begin) => assert!(!begin.pessimistic, "{sql}"),
+                other => panic!("expected BeginStmt, got {other:?}"),
+            }
+        }
+        match parser.parse_one_stmt("BEGIN PESSIMISTIC WORK").unwrap() {
+            crate::ast::Statement::Begin(begin) => assert!(begin.pessimistic),
+            other => panic!("expected BeginStmt, got {other:?}"),
+        }
+        match parser
+            .parse_one_stmt("BEGIN PESSIMISTIC READ ONLY")
+            .unwrap()
+        {
+            crate::ast::Statement::Begin(begin) => {
+                assert!(begin.pessimistic);
+                assert_eq!(begin.read_only, Some(true));
+            }
+            other => panic!("expected BeginStmt, got {other:?}"),
+        }
+        let literal = parser.parse_one_stmt("SELECT 'BEGIN PESSIMISTIC'").unwrap();
+        let crate::ast::Statement::Select(select) = literal else {
+            panic!("expected SelectStmt");
+        };
+        assert_eq!(select.text, "SELECT 'BEGIN PESSIMISTIC'");
         let share = parser.parse_one_stmt("SELECT * FROM t FOR SHARE").unwrap();
         assert_eq!(
             share.as_select().unwrap().lock,
