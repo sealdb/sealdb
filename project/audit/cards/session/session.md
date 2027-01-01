@@ -132,3 +132,16 @@
   - 新增 `correlated_aggregate_tests::correlated_aggregate_hidden_columns_are_structured`，覆盖执行结果、用户同命名别名冲突避免与 AST 结构化标志。
 - **验证**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：会话态线程局部广播与 34k 行单体仍 open（AU-019 其余部分）。
+
+## 14. 修复记录（2027-01-01，AU-019 / AU-025 部分：INTO OUTFILE 标记消除与 SetOpr 鉴权）
+
+- **问题**：`SELECT … INTO OUTFILE|DUMPFILE` 以派生表别名 `__sealdb_into_outfile` 作为内部标记，会话扫描 `SelectStmt::text` 触发 `FILE` 鉴权；`Statement::SetOpr` 各查询臂未做表级/列级/视图级与 `CLUSTER_*` 鉴权，与 TiDB `buildSetOpr` 存在差异。
+- **修复**：
+  - `pkg/parser/ast/dml.rs`：`SelectStmt` 新增 `into_outfile: bool`。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `INTO_OUTFILE_MARKER` 与派生表包装；`rewrite_into_outfile` 剥离子句并返回 `(String, bool)`，`parse_sql` 将标志写入顶层 `Statement::Select` 或 `Statement::SetOpr.first`。
+  - `pkg/parser/lib.rs`：移除 `INTO_OUTFILE_MARKER` 重导出。
+  - `pkg/session/session.rs`：`check_privilege` 改按 `statement_into_outfile` 结构化标志统一要求全局 `FILE`；新增 `check_statement_view_privileges` 与 `check_select_cluster_privileges`，为 `Statement::SetOpr` 的 `first` 与所有 `rest` 分支补齐表级/列级/视图级与 `CLUSTER_*` CONFIG/PROCESS 鉴权，并递归处理 `EXPLAIN`；视图检查统一走 `check_statement_view_privileges`。
+  - 新增会话单测 `test_setopr_and_into_outfile_privileges`：覆盖 UNION/EXCEPT/INTERSECT 各臂权限拒绝、OUTFILE/DUMPFILE 与 UNION 尾部 OUTFILE 的 FILE 拒绝。
+  - 新增 parser 单测 `into_outfile_is_structured_not_marker_alias`：覆盖 OUTFILE/DUMPFILE 标志、SET 操作首臂标志与引号字符串不误触发。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：会话态线程局部广播与 34k 行单体仍 open（AU-019 其余部分）。

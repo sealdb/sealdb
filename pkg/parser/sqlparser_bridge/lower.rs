@@ -967,7 +967,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_dml_ignore(&rewritten);
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_show_grants(&rewritten)?;
-    let rewritten = rewrite_into_outfile(&rewritten);
+    let (rewritten, into_outfile) = rewrite_into_outfile(&rewritten);
     let rewritten = rewrite_show_create_database(&rewritten);
     let rewritten = rewrite_show_index(&rewritten);
     // MySQL `TABLE t` is a synonym for `SELECT * FROM t`; `EXPLAIN|DESC TABLE t`
@@ -1074,8 +1074,22 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let mut begin_as_of = begin_as_of.into_iter();
     let mut materialize_hints = materialize_hints;
     let mut out = Vec::new();
+    let mut into_outfile = into_outfile;
     for stmt in &stmts {
         let mut lowered = lower_statement(stmt, ctx)?;
+        if into_outfile {
+            match &mut lowered {
+                Statement::Select(select) => {
+                    select.into_outfile = true;
+                    into_outfile = false;
+                }
+                Statement::SetOpr(set) => {
+                    set.first.into_outfile = true;
+                    into_outfile = false;
+                }
+                _ => {}
+            }
+        }
         if let Statement::Explain(explain) = &mut lowered
             && let Some(Some(fmt)) = explain_formats.next()
         {
@@ -6904,18 +6918,14 @@ fn decode_show_index(show: &mut ShowStmt) {
     }
 }
 
-/// Alias injected by [`rewrite_into_outfile`]; sessions see it in the
-/// re-serialized `SelectStmt::text` and require the `FILE` privilege.
-pub const INTO_OUTFILE_MARKER: &str = "__sealdb_into_outfile";
-
-/// sqlparser rejects MySQL `SELECT … INTO OUTFILE|DUMPFILE 'path'`. Wrap the
-/// select in a derived table carrying [`INTO_OUTFILE_MARKER`] so parsing
-/// succeeds and the session can demand `FILE` before executing anything.
-fn rewrite_into_outfile(sql: &str) -> String {
+/// sqlparser rejects MySQL `SELECT … INTO OUTFILE|DUMPFILE 'path'`. Strip the
+/// clause so parsing succeeds and report whether the lowered statement must
+/// require the `FILE` privilege before executing anything.
+fn rewrite_into_outfile(sql: &str) -> (String, bool) {
     let bytes = sql.as_bytes();
     let first = skip_ws_and_comments(bytes, 0);
     if !keyword_at(bytes, first, "SELECT") {
-        return sql.to_string();
+        return (sql.to_string(), false);
     }
     let mut i = first;
     while i < bytes.len() {
@@ -6957,15 +6967,15 @@ fn rewrite_into_outfile(sql: &str) -> String {
                     let tail = sql[end..].trim_start();
                     let tail = tail.strip_prefix(';').unwrap_or(tail).trim_start();
                     if tail.is_empty() {
-                        return format!("SELECT * FROM ({head}) AS {INTO_OUTFILE_MARKER}");
+                        return (head.to_string(), true);
                     }
-                    return format!("SELECT * FROM ({head}) AS {INTO_OUTFILE_MARKER} {tail}");
+                    return (format!("{head} {tail}"), true);
                 }
             }
         }
         i += 1;
     }
-    sql.to_string()
+    (sql.to_string(), false)
 }
 
 fn rewrite_show_grants(sql: &str) -> Result<String> {
@@ -19280,6 +19290,7 @@ fn isolate_setopr_group(query: &Query, ctx: &ParseContext) -> Result<SelectStmt>
         }),
         text: String::new(),
         synthesized: false,
+        into_outfile: false,
     })
 }
 
@@ -19497,6 +19508,7 @@ fn lower_select_inner(
         with: with_from_derived(derived),
         text,
         synthesized: false,
+        into_outfile: false,
     })
 }
 
@@ -26092,6 +26104,41 @@ mod clustered_suffix_tests {
     fn primary_key_clustered_is_accepted() {
         parse_sql("create table t (a int, primary key(a) clustered)").unwrap();
         parse_sql("create table t (a int primary key nonclustered)").unwrap();
+    }
+
+    #[test]
+    fn into_outfile_is_structured_not_marker_alias() {
+        for sql in [
+            "SELECT 1 INTO OUTFILE '/tmp/out'",
+            "SELECT 1 INTO DUMPFILE \"/tmp/out\"",
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            assert_eq!(stmts.len(), 1, "{sql}");
+            let Statement::Select(select) = &stmts[0] else {
+                panic!("expected Select for {sql}, got {:?}", stmts[0]);
+            };
+            assert!(select.into_outfile, "{sql}");
+            assert!(!select.text.contains("__sealdb"), "{sql}: {}", select.text);
+            let mut ctx = crate::format::RestoreCtx::new();
+            stmts[0].restore(&mut ctx).unwrap();
+            assert!(!ctx.into_string().contains("__sealdb"), "{sql}");
+        }
+
+        // A set operation records the flag on its first arm.
+        let stmts = parse_sql("SELECT 1 UNION ALL SELECT 2 INTO OUTFILE '/tmp/out'").unwrap();
+        let Statement::SetOpr(set) = &stmts[0] else {
+            panic!("expected SetOpr, got {:?}", stmts[0]);
+        };
+        assert!(set.first.into_outfile);
+
+        // Quoted occurrences are ordinary strings, not the outfile clause.
+        for sql in ["SELECT '__sealdb_into_outfile'", "SELECT 'INTO OUTFILE'"] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::Select(select) = &stmts[0] else {
+                panic!("expected Select for {sql}, got {:?}", stmts[0]);
+            };
+            assert!(!select.into_outfile, "{sql}");
+        }
     }
 
     #[test]

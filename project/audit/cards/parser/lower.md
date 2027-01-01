@@ -33,7 +33,7 @@
 - 2 个 `thread_local!` 块共 16 个静态状态（14 个定义于 :43-105 + 2 个 `ORACLE_*` 于 :265），取用函数 `take_pending_create_checks`（:117）、`take_admin_*`、`take_group_by_order_seen`、`take_partial_index_predicate` 等。
 - `SHOW_*_SCHEMA` 常量 16 个显式定义（:2613-2629，命名 `__sealdb_*__`；含 grant/其他标记共 20+）。
 - `is_placeholder`（:2068-2074）：匹配 `SET NAMES <marker>`。
-- 文件内原 126 处 `__sealdb` 提及：含 16 个显式 `SHOW_*_SCHEMA` 伪 schema 常量（`__sealdb_*__`）、多个 DDL/索引标记常量（`CLUSTERED_MARKER`、`NONCLUSTERED_MARKER`、`AUTO_RANDOM_MARKER_PREFIX`、`ALTER_INDEX_MARKER`、`ALTER_CHECK_MARKER`、`ADD_COLUMN_IF_NOT_EXISTS_MARKER`、`DESC_COL_MARKER`、`INTO_OUTFILE_MARKER`、`GLOBAL_INDEX_MARKER`、`INVISIBLE_INDEX_MARKER`、`HYPO_INDEX_MARKER`、`LOCK_OF_MARKER`、`RENAME_INDEX_MARKER`、`BINARY_ATTR_COMMENT_MARKER`、`ZEROFILL_COMMENT_MARKER` 等）与 7 个合成函数名。
+- 文件内原 126 处 `__sealdb` 提及：含 16 个显式 `SHOW_*_SCHEMA` 伪 schema 常量（`__sealdb_*__`）、多个 DDL/索引标记常量（`CLUSTERED_MARKER`、`NONCLUSTERED_MARKER`、`AUTO_RANDOM_MARKER_PREFIX`、`ALTER_INDEX_MARKER`、`ALTER_CHECK_MARKER`、`ADD_COLUMN_IF_NOT_EXISTS_MARKER`、`DESC_COL_MARKER`、`GLOBAL_INDEX_MARKER`、`INVISIBLE_INDEX_MARKER`、`HYPO_INDEX_MARKER`、`LOCK_OF_MARKER`、`RENAME_INDEX_MARKER`、`BINARY_ATTR_COMMENT_MARKER`、`ZEROFILL_COMMENT_MARKER` 等）与 7 个合成函数名。
 
 ## 3. 性能设计评述（非语言本身）
 
@@ -85,3 +85,15 @@
 - **`ParseContext` 承载会话模式**：`lower.rs` 的 `ParseContext` 新增上述解析期槽位与公开 setter；`parse_sql_with_context` 按上下文解码字符集，`lower_select`/`lower_table`/`lower_typed_string`/`lower_from`/`lower_update`/`update` 逗号连接改写/一元 `IN` 折叠全部消费上下文；`UPDATE` 派生表别名写入上下文并由 `lower_update` 取走，`reset_pending` 清空。
 - **会话与执行器边界**：`Session::execute_all` 按 `sql_mode`/`character_set_client` 配置 `ParseContext`；`CREATE/DROP/SET BINDING` 与 binding key 解析分别构造显式上下文（`preserve_in_list` / `allow_derived_without_alias`）；`ShowExec::render_create_table` 改读 `sealdb_expression::sql_mode_flag("ANSI_QUOTES")`（执行期 `with_sql_mode` 范围）。
 - **测试与残余**：新增 `test_parse_context_carries_session_modes_without_thread_locals` 锁定上下文隔离；AU-025 仍为 partial，残余为 88 个生产 `rewrite_*`、16 个伪 schema 与 `SET NAMES` 占位协议（见 ADR-0018 阶段 2/3 路线）。
+
+## 10. 修复记录（2027-01-01，AU-019 / AU-025 部分：`INTO OUTFILE` 标记消除）
+
+- **问题**：`SELECT … INTO OUTFILE|DUMPFILE` 通过 `rewrite_into_outfile` 把查询包成派生表并注入别名 `__sealdb_into_outfile`，会话在重序列化 `SelectStmt::text` 中扫描该标记以检查 `FILE` 权限；标记会出现在 AST 文本/恢复输出中。
+- **修复**：
+  - `pkg/parser/ast/dml.rs`：`SelectStmt` 新增 `into_outfile: bool`。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `INTO_OUTFILE_MARKER`；`rewrite_into_outfile` 改为返回 `(String, bool)`，剥离 `INTO OUTFILE|DUMPFILE '<path>'`（含尾部选项文本）并报告是否命中；`parse_sql` 将标志落到顶层 `Statement::Select` 或 `Statement::SetOpr.first` 的首臂。
+  - `pkg/parser/lib.rs`：移除 `INTO_OUTFILE_MARKER` 重导出。
+  - `pkg/session/session.rs`：`check_privilege` 改读结构化 `into_outfile` 标志统一检查全局 `FILE`（含 SET 操作）；新增 `check_statement_view_privileges`/`check_select_cluster_privileges`，为 `Statement::SetOpr` 所有分支补齐表级/列级/视图级与 `CLUSTER_*` CONFIG/PROCESS 鉴权。
+  - 新增 parser 单测 `into_outfile_is_structured_not_marker_alias` 与会话单测 `test_setopr_and_into_outfile_privileges`，覆盖 OUTFILE/DUMPFILE、UNION 首臂、引号误触发与旧标记字符串普通语义。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。

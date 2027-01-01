@@ -384,6 +384,10 @@ pub struct SelectStmt {
     /// Synthesized planner scan for an `UPDATE` / `DELETE` child (its `text`
     /// may carry the DML optimizer hints but it is not a user query block).
     pub synthesized: bool,
+    /// `SELECT … INTO OUTFILE|DUMPFILE`: the parser bridge strips the clause
+    /// (sqlparser has no grammar for it) and records the privilege-gate intent
+    /// structurally instead of smuggling a marker alias into the query text.
+    pub into_outfile: bool,
 }
 
 #[derive(Clone, Debug)]

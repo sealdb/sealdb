@@ -2790,6 +2790,7 @@ impl Session {
                             with: None,
                             text: String::new(),
                             synthesized: false,
+                            into_outfile: false,
                         };
                         self.execute_one_inner(&Statement::Select(select))?;
                         continue;
@@ -3858,19 +3859,13 @@ impl Session {
         };
         expand_views(&mut expanded, &is, &current_db, &view_priv)?;
         crate::default_function::rewrite_default_functions(&mut expanded, &is, &current_db)?;
-        // TiDB `buildSelect` collects view-level privileges after the view body
-        // has been accepted (1356 wins over 1142/1143). The original statement
-        // still names the views; expansion has replaced them by CTEs/joins.
-        if let Statement::Select(select) = stmt {
-            self.check_select_table_privileges(select, true)?;
-        }
-        // `EXPLAIN` collects the inner SELECT's visitInfo too: after SHOW VIEW
-        // is satisfied by expansion, a missing SELECT on the view is 1142.
-        if let Statement::Explain(explain) = stmt
-            && let Statement::Select(select) = explain.stmt.as_ref()
-        {
-            self.check_select_table_privileges(select, true)?;
-        }
+        // TiDB `buildSelect`/`buildSetOpr` collects view-level privileges after
+        // the view body has been accepted (1356 wins over 1142/1143). The
+        // original statement still names the views; expansion has replaced
+        // them by CTEs/joins. `EXPLAIN` collects the inner query's visitInfo
+        // too: after SHOW VIEW is satisfied by expansion, a missing SELECT on
+        // the view is 1142.
+        self.check_statement_view_privileges(stmt)?;
         // Refuse unknown table qualifiers (`xxxxx.a`, or bare `t.a` when the
         // FROM item is aliased as `tmp`) with TiDB's 1054 clause wording.
         set_validate_stmt_sql(Some(&stmt_sql));
@@ -5714,6 +5709,72 @@ impl Session {
         Ok(())
     }
 
+    /// Whether the statement is a `SELECT … INTO OUTFILE|DUMPFILE` or a set
+    /// operation whose first arm is one (the bridge records the flag there).
+    fn statement_into_outfile(stmt: &Statement) -> bool {
+        match stmt {
+            Statement::Select(select) => select.into_outfile,
+            Statement::SetOpr(set) => set.first.into_outfile,
+            _ => false,
+        }
+    }
+
+    /// View-level SELECT checks for the arms of a `SELECT` / set operation
+    /// (recursing through `EXPLAIN`), matching TiDB's `buildSelect` and
+    /// `buildSetOpr`.
+    fn check_statement_view_privileges(&self, stmt: &Statement) -> Result<()> {
+        match stmt {
+            Statement::Select(select) => self.check_select_table_privileges(select, true)?,
+            Statement::SetOpr(set) => {
+                self.check_select_table_privileges(&set.first, true)?;
+                for (_, arm) in &set.rest {
+                    self.check_select_table_privileges(arm, true)?;
+                }
+            }
+            Statement::Explain(explain) => {
+                self.check_statement_view_privileges(&explain.stmt)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Global CONFIG / PROCESS gates on `information_schema.CLUSTER_*` tables
+    /// inside one query arm (the check runs at plan-build time, so `LIMIT 0`
+    /// cannot bypass it).
+    fn check_select_cluster_privileges(
+        &self,
+        select: &SelectStmt,
+        mgr: &sealdb_privilege::Manager,
+        user: &sealdb_parser::ast::UserIdentity,
+        roles: &[sealdb_parser::ast::UserIdentity],
+        current_db: &str,
+    ) -> Result<()> {
+        for table in select.join_tables() {
+            let (schema, name) = table.qualified(current_db);
+            if !schema.eq_ignore_ascii_case("information_schema") {
+                continue;
+            }
+            let gate = match name.to_ascii_lowercase().as_str() {
+                "cluster_config" | "cluster_hardware" => Some((PrivilegeType::CONFIG, "CONFIG")),
+                "cluster_info" | "cluster_load" | "cluster_systeminfo" | "cluster_log" => {
+                    Some((PrivilegeType::PROCESS, "PROCESS"))
+                }
+                // `DEADLOCKS` / `CLUSTER_DEADLOCKS` expose other sessions'
+                // transactions, so TiDB gates them on the global PROCESS
+                // privilege.
+                "deadlocks" | "cluster_deadlocks" => Some((PrivilegeType::PROCESS, "PROCESS")),
+                _ => None,
+            };
+            if let Some((privilege, label)) = gate
+                && !mgr.request_verification_with_roles(user, roles, "", "", privilege)
+            {
+                return Err(specific_access_denied(label));
+            }
+        }
+        Ok(())
+    }
+
     fn check_privilege(&self, stmt: &Statement) -> Result<()> {
         let mgr = self.domain.privilege();
         if mgr.skip_grant_table() {
@@ -5732,6 +5793,13 @@ impl Session {
             .clone();
         if let Statement::Explain(explain) = stmt {
             return self.check_privilege(&explain.stmt);
+        }
+        // `SELECT … INTO OUTFILE|DUMPFILE` writes a server-side file: TiDB asks
+        // for the global `FILE` privilege before running the query.
+        if Self::statement_into_outfile(stmt)
+            && !mgr.request_verification_with_roles(&user, &roles, "", "", PrivilegeType::FILE)
+        {
+            return Err(specific_access_denied("FILE"));
         }
         match stmt {
             Statement::Grant(grant) => {
@@ -6217,54 +6285,20 @@ impl Session {
                 ));
             }
             Statement::Select(select) => {
-                // `SELECT … INTO OUTFILE` writes a server-side file: TiDB asks
-                // for the global `FILE` privilege before running the query.
-                if select.text.contains(sealdb_parser::INTO_OUTFILE_MARKER)
-                    && !mgr.request_verification_with_roles(
-                        &user,
-                        &roles,
-                        "",
-                        "",
-                        PrivilegeType::FILE,
-                    )
-                {
-                    return Err(specific_access_denied("FILE"));
-                }
-                let tables: Vec<&TableName> = select.join_tables();
-                // TiDB's `CLUSTER_*` information_schema tables are gated by the
-                // global CONFIG / PROCESS privilege instead of SELECT (the
-                // check happens while building the plan, so `LIMIT 0` does not
-                // bypass it).
-                for table in &tables {
-                    let (schema, name) = table.qualified(&current_db);
-                    if !schema.eq_ignore_ascii_case("information_schema") {
-                        continue;
-                    }
-                    let gate = match name.to_ascii_lowercase().as_str() {
-                        "cluster_config" | "cluster_hardware" => {
-                            Some((PrivilegeType::CONFIG, "CONFIG"))
-                        }
-                        "cluster_info" | "cluster_load" | "cluster_systeminfo" | "cluster_log" => {
-                            Some((PrivilegeType::PROCESS, "PROCESS"))
-                        }
-                        // `DEADLOCKS` / `CLUSTER_DEADLOCKS` expose other
-                        // sessions' transactions, so TiDB gates them on the
-                        // global PROCESS privilege.
-                        "deadlocks" | "cluster_deadlocks" => {
-                            Some((PrivilegeType::PROCESS, "PROCESS"))
-                        }
-                        _ => None,
-                    };
-                    if let Some((privilege, label)) = gate
-                        && !mgr.request_verification_with_roles(&user, &roles, "", "", privilege)
-                    {
-                        return Err(specific_access_denied(label));
-                    }
-                }
                 // Views are checked after their body passes during expansion
                 // (`check_view_body_privileges`): TiDB reports the 1356 body
                 // error before the 1142/1143 view-level denials.
+                self.check_select_cluster_privileges(select, &mgr, &user, &roles, &current_db)?;
                 self.check_select_table_privileges(select, false)?;
+            }
+            // TiDB `buildSetOpr` checks every query arm (first and all rest).
+            Statement::SetOpr(set) => {
+                self.check_select_cluster_privileges(&set.first, &mgr, &user, &roles, &current_db)?;
+                self.check_select_table_privileges(&set.first, false)?;
+                for (_, arm) in &set.rest {
+                    self.check_select_cluster_privileges(arm, &mgr, &user, &roles, &current_db)?;
+                    self.check_select_table_privileges(arm, false)?;
+                }
             }
             Statement::Insert(insert) => {
                 // TiDB `buildInsert`: a column list requests column-level
@@ -34076,6 +34110,47 @@ mod tests {
             denied_again.code,
             sealdb_errno::ERR_TABLEACCESS_DENIED_ERROR
         );
+    }
+
+    #[test]
+    fn test_setopr_and_into_outfile_privileges() {
+        let session = Session::with_grant_table();
+        session
+            .execute_stmt(
+                "CREATE DATABASE db1; CREATE TABLE db1.t (id INT); CREATE TABLE db1.t2 (id INT); INSERT INTO db1.t VALUES (1), (2); INSERT INTO db1.t2 VALUES (3); CREATE USER 'u'@'%'; GRANT SELECT ON db1.t TO 'u'@'%'",
+            )
+            .unwrap();
+        session.set_current_user(sealdb_parser::ast::UserIdentity::new("u", "%"));
+
+        let allowed = session
+            .execute_stmt("SELECT * FROM db1.t UNION ALL SELECT * FROM db1.t")
+            .unwrap();
+        assert_eq!(allowed.display_rows().len(), 4);
+
+        for op in ["UNION", "UNION ALL", "EXCEPT", "INTERSECT"] {
+            let sql = format!("SELECT * FROM db1.t {op} SELECT * FROM db1.t2");
+            let denied = session.execute_stmt(&sql).unwrap_err();
+            assert_eq!(
+                denied.code,
+                sealdb_errno::ERR_TABLEACCESS_DENIED_ERROR,
+                "{sql}"
+            );
+        }
+
+        // The FILE privilege is required for both the first arm and a set
+        // operation ending in an outfile clause.
+        for sql in [
+            "SELECT 1 INTO OUTFILE '/tmp/sealdb-no-file'",
+            "SELECT 1 INTO DUMPFILE '/tmp/sealdb-no-file'",
+            "SELECT 1 UNION ALL SELECT 2 INTO OUTFILE '/tmp/sealdb-no-file'",
+        ] {
+            let denied = session.execute_stmt(sql).unwrap_err();
+            assert_eq!(
+                denied.code,
+                sealdb_errno::ERR_SPECIFIC_ACCESS_DENIED_ERROR,
+                "{sql}"
+            );
+        }
     }
 
     #[test]

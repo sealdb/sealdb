@@ -2082,6 +2082,7 @@ fn dml_scan_select(
         // Keep the DML statement text (optimizer hints) for the scan plan.
         text: text.to_string(),
         synthesized: true,
+        into_outfile: false,
     }
 }
 

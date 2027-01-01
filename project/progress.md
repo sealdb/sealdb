@@ -6920,3 +6920,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `project/audit/ledger.md` AU-019、`audit/cards/session/session.md` §13、`audit/gaps.md`、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 与 `project/status-report.md` 同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：AU-019 仍为 open——会话态线程局部广播与 34k 行单体未动。
+
+### 2027-01-01 — `INTO OUTFILE` 内部标记消除与 SetOpr 鉴权补齐（AU-019 / AU-025 部分）
+
+- **改动**：
+  - `pkg/parser/ast/dml.rs`：`SelectStmt` 新增 `into_outfile: bool`。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `INTO_OUTFILE_MARKER`（`__sealdb_into_outfile`）及派生表包装，`rewrite_into_outfile` 改为剥离 `INTO OUTFILE|DUMPFILE` 子句并返回 `(String, bool)`；`parse_sql` 将标志落到顶层 `Statement::Select` 或 `Statement::SetOpr.first`。
+  - `pkg/parser/lib.rs`：移除 `INTO_OUTFILE_MARKER` 重导出。
+  - `pkg/session/session.rs`：`check_privilege` 改按 `statement_into_outfile` 结构化标志统一要求全局 `FILE`；新增 `check_statement_view_privileges` 与 `check_select_cluster_privileges`，为 `Statement::SetOpr` 的 `first`/所有 `rest` 分支补齐表级/列级/视图级与 `CLUSTER_*` CONFIG/PROCESS 鉴权，并递归处理 `EXPLAIN`。
+  - 新增 parser 单测 `into_outfile_is_structured_not_marker_alias` 与会话单测 `test_setopr_and_into_outfile_privileges`；`project/audit/ledger.md` AU-019/AU-025、`audit/cards/parser/lower.md` §10、`audit/cards/session/session.md` §14、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 与 `project/status-report.md` 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-019 仍为 open——会话态线程局部广播与 34k 行单体未动；AU-025 仍为 partial——其余解析占位/伪 schema 与 `rewrite_*` 未动。

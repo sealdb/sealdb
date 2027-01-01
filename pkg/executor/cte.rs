@@ -169,6 +169,7 @@ pub fn eval_named_cte(
         with: Some(with.clone()),
         text: String::new(),
         synthesized: false,
+        into_outfile: false,
     };
     run_select(&select, domain, current_db, txn, runner, None)
 }

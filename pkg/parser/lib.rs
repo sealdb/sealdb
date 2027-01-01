@@ -14,4 +14,3 @@ pub mod terror;
 pub mod types;
 
 pub use parser::{Parser, parse_to_oracle_json};
-pub use sqlparser_bridge::lower::INTO_OUTFILE_MARKER;
