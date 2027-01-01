@@ -623,6 +623,11 @@ pub(crate) const SHOW_CREATE_DB_SCHEMA: &str = "__sealdb_db__";
 pub(crate) const SHOW_INDEX_SCHEMA: &str = "__sealdb_index__";
 pub(crate) const SHOW_BINDINGS_SCHEMA: &str = "__sealdb_bindings__";
 pub(crate) const DESC_COL_MARKER: &str = "__sealdb_desc_col__";
+pub(crate) const SHOW_OPEN_TABLES_SCHEMA: &str = "__sealdb_open_tables__";
+/// Marker schema for `SHOW TABLE <tbl> NEXT_ROW_ID` (rewritten to SHOW TABLES).
+pub(crate) const SHOW_NEXT_ROW_ID_SCHEMA: &str = "__sealdb_next_row_id__";
+/// Separates a marker schema from an encoded payload (database/table names).
+pub(crate) const SHOW_MARKER_SEP: char = '\u{1f}';
 /// Marker put in front of a column name expanded from
 /// `ADD COLUMN IF NOT EXISTS …`: sqlparser's MySQL dialect drops the clause, so
 /// the rewrite carries it to `lower_alter_spec` through the name.
@@ -881,6 +886,100 @@ fn normalize_show_extended_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSp
                     });
                     i = name_pos + 1;
                     continue;
+                }
+            }
+            if tokens
+                .get(op)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "OPEN"))
+            {
+                let tables_pos = next_non_trivia_token(&tokens, op + 1);
+                if tokens
+                    .get(tables_pos)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLES"))
+                {
+                    let mut last = tables_pos;
+                    let mut db: Option<String> = None;
+                    let after = next_non_trivia_token(&tokens, tables_pos + 1);
+                    if tokens.get(after).is_some_and(|t| {
+                        token_is_unquoted_word(&t.token, "FROM")
+                            || token_is_unquoted_word(&t.token, "IN")
+                    }) {
+                        let name_pos = next_non_trivia_token(&tokens, after + 1);
+                        if let Some(name) = tokens
+                            .get(name_pos)
+                            .and_then(|t| token_ident_value(&t.token))
+                            && !name.is_empty()
+                        {
+                            db = Some(name);
+                            last = name_pos;
+                        }
+                    }
+                    let schema = match db {
+                        Some(db) => format!("{SHOW_OPEN_TABLES_SCHEMA}{SHOW_MARKER_SEP}{db}"),
+                        None => SHOW_OPEN_TABLES_SCHEMA.to_string(),
+                    };
+                    out.push(replacement_word("SHOW", token));
+                    out.push(space_token(token.span));
+                    out.push(replacement_word("TABLES", &tokens[op]));
+                    out.push(space_token(token.span));
+                    out.push(replacement_word("FROM", &tokens[op]));
+                    out.push(space_token(token.span));
+                    out.push(TokenWithSpan {
+                        token: Token::make_word(&schema, Some('`')),
+                        span: token.span,
+                    });
+                    i = last + 1;
+                    continue;
+                }
+            }
+            if tokens
+                .get(op)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+            {
+                let first_pos = next_non_trivia_token(&tokens, op + 1);
+                let first = tokens
+                    .get(first_pos)
+                    .and_then(|t| token_ident_value(&t.token))
+                    .filter(|name| !name.is_empty());
+                if let Some(first) = first {
+                    let mut table = first;
+                    let mut db: Option<String> = None;
+                    let mut last = first_pos;
+                    let dot = next_non_trivia_token(&tokens, first_pos + 1);
+                    if matches!(tokens.get(dot).map(|t| &t.token), Some(Token::Period)) {
+                        let second_pos = next_non_trivia_token(&tokens, dot + 1);
+                        if let Some(second) = tokens
+                            .get(second_pos)
+                            .and_then(|t| token_ident_value(&t.token))
+                            .filter(|name| !name.is_empty())
+                        {
+                            db = Some(table);
+                            table = second;
+                            last = second_pos;
+                        }
+                    }
+                    let next_row_id = next_non_trivia_token(&tokens, last + 1);
+                    if tokens
+                        .get(next_row_id)
+                        .is_some_and(|t| token_is_unquoted_word(&t.token, "NEXT_ROW_ID"))
+                    {
+                        let schema = format!(
+                            "{SHOW_NEXT_ROW_ID_SCHEMA}{SHOW_MARKER_SEP}{}{SHOW_MARKER_SEP}{table}",
+                            db.as_deref().unwrap_or("")
+                        );
+                        out.push(replacement_word("SHOW", token));
+                        out.push(space_token(token.span));
+                        out.push(replacement_word("TABLES", &tokens[op]));
+                        out.push(space_token(token.span));
+                        out.push(replacement_word("FROM", &tokens[op]));
+                        out.push(space_token(token.span));
+                        out.push(TokenWithSpan {
+                            token: Token::make_word(&schema, Some('`')),
+                            span: token.span,
+                        });
+                        i = next_row_id + 1;
+                        continue;
+                    }
                 }
             }
             let is_index = tokens.get(op).is_some_and(|t| {

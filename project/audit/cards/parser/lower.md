@@ -366,3 +366,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `table_statements_normalize_at_token_level` 覆盖 `TABLE t`/限定名、三种 `EXPLAIN|DESC|DESCRIBE TABLE t`、括号派生表/CTE/`INSERT … WITH … TABLE … FOR UPDATE OF`/集合运算、`CREATE TABLE` 与 `DESC t c` 不受影响、字符串与注释不被改写。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（141 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_explain_format`、`rewrite_cte_materialized` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 38. 修复记录（2027-01-01，AU-025 部分：`SHOW OPEN TABLES` 与 `SHOW TABLE … NEXT_ROW_ID` token 级规范化）
+
+- **问题**：`rewrite_show_open_tables` 与 `rewrite_show_next_row_id` 两个独立文本扫描改写器分别处理 `SHOW OPEN TABLES [FROM|IN db]` 和 `SHOW TABLE [db.]tbl NEXT_ROW_ID`，改写为伪 schema 的 `SHOW TABLES FROM <marker>` 并把可选数据库/表名写入 `ParseContext.pending_show_open_tables`/`pending_show_next_row_id`；重复词法处理、不区分字符串/注释、未限制语句起始位置，且多语句共享 pending 槽位存在消费错位风险。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：在 `normalize_show_extended_tokens` 的语句起始 `SHOW` 分支新增 `SHOW OPEN TABLES [FROM|IN db]` 与 `SHOW TABLE [db.]tbl NEXT_ROW_ID` 识别，统一规范化为 `SHOW TABLES FROM` 标记 schema；可选数据库/表名以 `SHOW_MARKER_SEP` 编码进 schema 标识符负载（`SHOW_OPEN_TABLES_SCHEMA`/`SHOW_NEXT_ROW_ID_SCHEMA` 常量迁入并 `pub(crate)` 共享），保留后续 token 与 Span，字符串/注释/引号标识符由 tokenizer 区分。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_show_open_tables`、`rewrite_show_next_row_id` 与流水线调用，移除 `ParseContext.pending_show_open_tables`/`pending_show_next_row_id` 槽位与重置；`decode_show_open_tables`/`decode_show_next_row_id` 改为从标记 schema 负载解码数据库/限定表名（新增 `strip_marker_schema` 前缀辅助），不再依赖 pending 状态。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `show_open_tables_and_next_row_id_normalize_at_token_level` 覆盖 `SHOW OPEN TABLES`、`IN`/`FROM` 可选库、`SHOW TABLE t NEXT_ROW_ID`（裸名/限定名/大小写）、以及同一 SQL 多语句独立解码。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（142 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_explain_format`、`rewrite_cte_materialized` 等）、会话态线程局部广播与 34k 行单体仍 open。

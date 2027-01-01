@@ -2,7 +2,8 @@ use super::dialect::{
     ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, DESC_COL_MARKER,
     DML_IGNORE_HINT, LOCK_OF_MARKER, LOCK_OF_SEP, RENAME_INDEX_MARKER, RENAME_INDEX_SEP,
     SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA,
-    SHOW_ERRORS_SCHEMA, SHOW_INDEX_SCHEMA, SHOW_MASTER_STATUS_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
+    SHOW_ERRORS_SCHEMA, SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA,
+    SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
     SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA,
     SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect,
     parse_sql_statements, starts_statement,
@@ -118,14 +119,12 @@ pub struct ParseContext {
     pending_pre_split_regions: Cell<Option<u32>>,
     pending_auto_id_cache: RefCell<Option<String>>,
     pending_auto_random_base: Cell<Option<i64>>,
-    pending_show_open_tables: RefCell<Option<Option<String>>>,
     pending_partial_index_predicates: RefCell<Vec<(String, String)>>,
     pending_group_by_order: Cell<bool>,
     pending_admin_reload: Cell<Option<AdminReloadKind>>,
     pending_admin_op: RefCell<Option<AdminOp>>,
     pending_drop_global_temp: RefCell<Vec<bool>>,
     projection_text_source: RefCell<Option<String>>,
-    pending_show_next_row_id: RefCell<Option<TableName>>,
     /// Number of `TableVersion::TimestampAsOf` clauses recorded by
     /// `rewrite_as_of_timestamp`. Lowering consumes one per table factor and
     /// rejects a version clause the rewrite did not produce.
@@ -204,10 +203,8 @@ impl ParseContext {
         self.pending_pre_split_regions.set(None);
         *self.pending_auto_id_cache.borrow_mut() = None;
         self.pending_auto_random_base.set(None);
-        *self.pending_show_open_tables.borrow_mut() = None;
         self.pending_partial_index_predicates.borrow_mut().clear();
         self.pending_group_by_order.set(false);
-        *self.pending_show_next_row_id.borrow_mut() = None;
         self.pending_as_of_count.set(0);
         self.pending_admin_reload.set(None);
         self.pending_admin_op.borrow_mut().take();
@@ -715,8 +712,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_show_grants(&rewritten)?;
     let (rewritten, into_outfile) = rewrite_into_outfile(&rewritten);
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
-    let rewritten = rewrite_show_open_tables(&rewritten, ctx);
-    let rewritten = rewrite_show_next_row_id(&rewritten, ctx);
     let (rewritten, explain_formats) = rewrite_explain_format(&rewritten);
     let (rewritten, materialize_hints) = rewrite_cte_materialized(&rewritten);
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
@@ -823,14 +818,14 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             decode_show_ddl_jobs(show);
             decode_show_bindings(show);
             decode_show_warnings(show);
-            decode_show_next_row_id(show, ctx);
+            decode_show_next_row_id(show);
             decode_show_engines(show);
             decode_show_master_status(show);
             decode_show_privileges(show);
             decode_show_stats_topn(show);
             decode_show_stats_buckets(show);
             decode_show_stats_histograms(show);
-            decode_show_open_tables(show, ctx);
+            decode_show_open_tables(show);
             decode_show_errors(show);
             decode_show_builtins(show);
             decode_show_table_status(show);
@@ -2338,9 +2333,6 @@ const SHOW_GRANT_PREFIX: &str = "__sealdb_grant_";
 /// Separates the grant marker from the encoded `USING` role list.
 const SHOW_GRANT_USING_MARKER: &str = "__using__";
 const SHOW_DDL_JOBS_SCHEMA: &str = "__sealdb_ddl_jobs__";
-const SHOW_OPEN_TABLES_SCHEMA: &str = "__sealdb_open_tables__";
-/// Marker schema for `SHOW TABLE <tbl> NEXT_ROW_ID` (rewritten to SHOW TABLES).
-const SHOW_NEXT_ROW_ID_SCHEMA: &str = "__sealdb_next_row_id__";
 
 /// `CURRENT_TIME(-1)` / `NOW(2147483647)` etc: MySQL/TiDB reject a negative or
 /// oversized fractional-precision argument at parse time (1064 / 1426).
@@ -4055,61 +4047,23 @@ fn decode_show_stats_histograms(show: &mut ShowStmt) {
     }
 }
 
-/// sqlparser has no `SHOW OPEN TABLES [FROM|IN db]`; rewrite to
-/// `SHOW TABLES FROM <marker>` and remember the optional database.
-fn rewrite_show_open_tables(sql: &str, ctx: &ParseContext) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "OPEN") {
-                let after_open = skip_ws(bytes, after_show + "OPEN".len());
-                if keyword_at(bytes, after_open, "TABLES") {
-                    let mut end = after_open + "TABLES".len();
-                    let after = skip_ws(bytes, end);
-                    let mut db = None;
-                    let after_kw = if keyword_at(bytes, after, "FROM") {
-                        Some(after + "FROM".len())
-                    } else if keyword_at(bytes, after, "IN") {
-                        Some(after + "IN".len())
-                    } else {
-                        None
-                    };
-                    if let Some(after_kw) = after_kw {
-                        let (name, after_name) =
-                            read_quoted_or_ident(bytes, skip_ws(bytes, after_kw));
-                        if !name.is_empty() {
-                            db = Some(name);
-                            end = after_name;
-                        }
-                    }
-                    *ctx.pending_show_open_tables.borrow_mut() = Some(db);
-                    out.push_str("SHOW TABLES FROM `");
-                    out.push_str(SHOW_OPEN_TABLES_SCHEMA);
-                    out.push('`');
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
+/// Strip an internal marker schema prefix case-insensitively, returning the
+/// remainder (payload) when `name` starts with `marker`.
+fn strip_marker_schema<'a>(name: &'a str, marker: &str) -> Option<&'a str> {
+    let head = name.get(..marker.len())?;
+    head.eq_ignore_ascii_case(marker)
+        .then(|| &name[marker.len()..])
 }
 
-fn decode_show_open_tables(show: &mut ShowStmt, ctx: &ParseContext) {
+fn decode_show_open_tables(show: &mut ShowStmt) {
     if show.kind == ShowStmtKind::Tables
-        && show
+        && let Some(rest) = show
             .db_name
             .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_OPEN_TABLES_SCHEMA))
+            .and_then(|name| strip_marker_schema(name, SHOW_OPEN_TABLES_SCHEMA))
     {
         show.kind = ShowStmtKind::OpenTables;
-        show.db_name = ctx.pending_show_open_tables.borrow_mut().take().flatten();
+        show.db_name = rest.strip_prefix(SHOW_MARKER_SEP).map(|db| db.to_string());
     }
 }
 
@@ -4149,43 +4103,6 @@ fn decode_show_table_status(show: &mut ShowStmt) {
     }
 }
 
-/// sqlparser has no `SHOW TABLE <tbl> NEXT_ROW_ID`; rewrite the statement to
-/// `SHOW TABLES FROM <marker>` and remember the named table.
-fn rewrite_show_next_row_id(sql: &str, ctx: &ParseContext) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "TABLE") {
-                let after_table = skip_ws(bytes, after_show + "TABLE".len());
-                let (first, after_first) = read_quoted_or_ident(bytes, after_table);
-                let mut table = TableName::new(None, first);
-                let mut end = skip_ws(bytes, after_first);
-                if !table.name.is_empty() && end < bytes.len() && bytes[end] == b'.' {
-                    let (second, after_second) =
-                        read_quoted_or_ident(bytes, skip_ws(bytes, end + 1));
-                    if !second.is_empty() {
-                        table = TableName::new(Some(table.name), second);
-                        end = skip_ws(bytes, after_second);
-                    }
-                }
-                if !table.name.is_empty() && keyword_at(bytes, end, "NEXT_ROW_ID") {
-                    *ctx.pending_show_next_row_id.borrow_mut() = Some(table);
-                    out.push_str("SHOW TABLES FROM `");
-                    out.push_str(SHOW_NEXT_ROW_ID_SCHEMA);
-                    out.push('`');
-                    i = end + "NEXT_ROW_ID".len();
-                    continue;
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
 fn decode_show_stats_topn(show: &mut ShowStmt) {
     if show.kind == ShowStmtKind::Tables
         && show
@@ -4210,16 +4127,21 @@ fn decode_show_warnings(show: &mut ShowStmt) {
     }
 }
 
-fn decode_show_next_row_id(show: &mut ShowStmt, ctx: &ParseContext) {
+fn decode_show_next_row_id(show: &mut ShowStmt) {
     if show.kind == ShowStmtKind::Tables
-        && show
+        && let Some(rest) = show
             .db_name
             .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_NEXT_ROW_ID_SCHEMA))
+            .and_then(|name| strip_marker_schema(name, SHOW_NEXT_ROW_ID_SCHEMA))
     {
+        let rest = rest.strip_prefix(SHOW_MARKER_SEP).unwrap_or(rest);
+        let (db, table) = match rest.split_once(SHOW_MARKER_SEP) {
+            Some((db, table)) => ((!db.is_empty()).then(|| db.to_string()), table.to_string()),
+            None => (None, rest.to_string()),
+        };
         show.kind = ShowStmtKind::NextRowId;
         show.db_name = None;
-        show.table = ctx.pending_show_next_row_id.borrow_mut().take();
+        show.table = Some(TableName::new(db, table));
     }
 }
 
@@ -24016,6 +23938,62 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"SHOW ENGINES".to_vec()));
+    }
+
+    #[test]
+    fn show_open_tables_and_next_row_id_normalize_at_token_level() {
+        let stmts = parse_sql("SHOW OPEN TABLES").unwrap();
+        let Statement::Show(show) = &stmts[0] else {
+            panic!("expected SHOW");
+        };
+        assert_eq!(show.kind, ShowStmtKind::OpenTables);
+        assert_eq!(show.db_name, None);
+
+        for sql in [
+            "SHOW OPEN TABLES IN executor__show",
+            "SHOW OPEN TABLES FROM `executor__show`",
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::Show(show) = &stmts[0] else {
+                panic!("expected SHOW for {sql}");
+            };
+            assert_eq!(show.kind, ShowStmtKind::OpenTables);
+            assert_eq!(show.db_name.as_deref(), Some("executor__show"));
+        }
+
+        let stmts = parse_sql("SHOW TABLE t_473 NEXT_ROW_ID").unwrap();
+        let Statement::Show(show) = &stmts[0] else {
+            panic!("expected SHOW");
+        };
+        assert_eq!(show.kind, ShowStmtKind::NextRowId);
+        assert_eq!(show.db_name, None);
+        assert_eq!(show.table, Some(TableName::new(None, "t_473")));
+
+        let stmts = parse_sql("SHOW TABLE `db`.`t` next_row_id").unwrap();
+        let Statement::Show(show) = &stmts[0] else {
+            panic!("expected SHOW");
+        };
+        assert_eq!(show.kind, ShowStmtKind::NextRowId);
+        assert_eq!(
+            show.table,
+            Some(TableName::new(Some("db".to_string()), "t"))
+        );
+
+        // Multiple statements keep independent decoded state.
+        let stmts = parse_sql("SHOW OPEN TABLES IN db1; SHOW TABLE db2.tbl NEXT_ROW_ID").unwrap();
+        let Statement::Show(first) = &stmts[0] else {
+            panic!("expected SHOW");
+        };
+        assert_eq!(first.kind, ShowStmtKind::OpenTables);
+        assert_eq!(first.db_name.as_deref(), Some("db1"));
+        let Statement::Show(second) = &stmts[1] else {
+            panic!("expected SHOW");
+        };
+        assert_eq!(second.kind, ShowStmtKind::NextRowId);
+        assert_eq!(
+            second.table,
+            Some(TableName::new(Some("db2".to_string()), "tbl"))
+        );
     }
 
     #[test]
