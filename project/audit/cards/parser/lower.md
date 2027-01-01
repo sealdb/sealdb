@@ -146,6 +146,19 @@
   - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect` 覆盖 `parse_prefix`，遇到 `Token::ExclamationMark` 时消费 token，并以 `prec_value(Precedence::MulDivModOp)`（与 sqlparser 一元 `-` 相同的 `neg` 绑定强度）解析操作数，返回 `Expr::UnaryOp { op: UnaryOperator::BangNot }`；`!=` 仍由 tokenizer 识别为 `Token::Neq`，字符串/注释/MySQL 版本注释中的 `!` 由词法器自然区分。
   - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_mysql_bang` 全文扫描改写器及 `parse_sql` 流水线调用；`lower_unary_op` 将 `UnaryOperator::BangNot` 映射为 `Op::Not2`；删除 `__sealdb_bang` 的 lowering 合成函数分支。
   - `pkg/parser/ast/internal.rs`：删除 `BANG` 常量与 `REWRITER_FUNCTIONS` 中的 `__sealdb_bang` 注册。
-  - 新增/扩展 `bang_not2_tests`，覆盖 `!(1 + 2)` restore、`!1`/`!0`/`!null`/`!dayname(...)`、`!1 * 2` 与 `!1 + 2`（算术在 `!` 外层）、`!(1 = 2)` 括号复合子表达式及 `!=` 保持 `Op::Ne`；内部函数命名空间测试改用仍在使用的 `__sealdb_charset`。
+  - 新增/扩展 `bang_not2_tests`，覆盖 `!(1 + 2)` restore、`!1`/`!0`/`!null`/`!dayname(...)`、`!1 * 2` 与 `!1 + 2`（算术在 `!` 外层）、`!(1 = 2)` 括号复合子表达式及 `!=` 保持 `Op::Ne`；内部函数命名空间测试改用仍在使用的 `__sealdb_cast_charset`。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 16. 修复记录（2027-01-01，AU-025 部分：`CHARSET()` / `INTERVAL()` / `CHAR(… USING …)` 结构化解析）
+
+- **问题**：`CHARSET(expr)`、`INTERVAL(N, …)` 与 `CHAR(expr … USING charset)` 三个函数调用在 sqlparser MySQL 文法中分别是保留字/缺失 `USING` 子句，桥接通过 `rewrite_charset_function`、`rewrite_interval_function`、`rewrite_char_using_charset` 三个全文字符扫描改写器分别替换为合成函数 `__sealdb_charset`、`__sealdb_interval_fn` 与 `__sealdb_char_using`；`CHAR(... USING ...)` 把 charset 混入参数列表并依赖标记协议，`INTERVAL (` 的粗粒度改写还会误伤 `INTERVAL (expr) DAY` 区间字面量（被改写成函数调用别名）。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect::parse_prefix` 新增结构化前缀解析——`CHARSET(` 直接调用 `Parser::parse_function` 生成名为 `charset` 的普通函数；`INTERVAL(` 在匹配右括号后不是时间单位关键字时解析为 `interval` 函数，否则回落给 sqlparser 的区间字面量解析（`INTERVAL (1 + 2) DAY` 保持区间语义）；`CHAR(` 在顶层括号内含 `USING` 时直接解析参数列表、`USING` 与字符集名，构造内部 `__char_using` 函数调用节点并以尾随字符串携带字符集。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_charset_function`、`rewrite_char_using_charset`、`rewrite_interval_function` 与 `split_char_using` 及 `parse_sql` 流水线调用；移除 `CHARSET_FN`/`INTERVAL_FN` 的 lowering 名称映射；`CHAR_USING` 分支直接消费解析器构造的内部调用（并在通用内部函数拒绝检查中放行该节点，用户直写仍由解析前扫描以 1305 拒绝）；RANGE 分区 `INTERVAL (…)` 提取不再接受已删除的 `__sealdb_interval_fn` 标记。
+  - `pkg/parser/ast/internal.rs`：删除 `CHARSET_FN`、`INTERVAL_FN`、`CHAR_USING_MARKER` 常量及 `REWRITER_FUNCTIONS` 注册（仅保留 `CAST_CHARSET` 与 `INTERVAL_COMPOSITE`）。
+  - 新增 parser 单测 `charset_interval_and_char_using_parse_structurally`，覆盖 `CHARSET('a')`、`INTERVAL(3, 1, 2)`、`INTERVAL (1 + 2) DAY` 区间字面量、`CHAR(77, 78 USING UTF8MB4)` 参数/字符集/restore 无内部标记泄漏、未知字符集报错；内部函数命名空间拒绝用例改用 `__sealdb_cast_charset`。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。

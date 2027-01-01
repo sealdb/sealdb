@@ -5003,7 +5003,7 @@ fn eval_func(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> Result<Da
             }
             Ok(Datum::Bytes(v.as_bytes()))
         }
-        // MySQL `CHAR(expr USING cs)` (`rewrite_char_using_charset`).
+        // MySQL `CHAR(expr USING cs)`.
         "__CHAR_USING" => eval_char_using(func, schema, row),
         "YEAR" => eval_date_part(func, schema, row, |t| i64::from(t.year)),
         // `EXTRACT(<unit> FROM <expr>)`: TiDB `builtinExtractSig`.

@@ -21,16 +21,8 @@
 //! * [`is_fold_barrier`] / [`is_interval_function`] replace the ad-hoc string
 //!   checks in constant folding.
 
-/// Marker for `CHARSET(expr)`: sqlparser treats `CHARSET` as a keyword.
-pub const CHARSET_FN: &str = "__sealdb_charset";
 /// Marker for `CAST(x AS CHAR CHARSET cs)`, which sqlparser cannot parse.
 pub const CAST_CHARSET: &str = "__sealdb_cast_charset";
-/// Marker for `CHAR(expr USING cs)`: sqlparser has no `USING` clause inside a
-/// function call.
-pub const CHAR_USING_MARKER: &str = "__sealdb_char_using";
-/// Marker for `INTERVAL(N, …)` function calls (sqlparser reads `INTERVAL` as
-/// the interval-literal keyword).
-pub const INTERVAL_FN: &str = "__sealdb_interval_fn";
 /// Marker for composite `INTERVAL '…' MINUTE_SECOND` literals.
 pub const INTERVAL_COMPOSITE: &str = "__sealdb_interval_composite";
 
@@ -38,13 +30,7 @@ pub const INTERVAL_COMPOSITE: &str = "__sealdb_interval_composite";
 ///
 /// They are parsed back as functions and recognized by lowering; user SQL can
 /// never contain them because the pre-parse scan rejects the original text.
-pub const REWRITER_FUNCTIONS: &[&str] = &[
-    CHARSET_FN,
-    CAST_CHARSET,
-    CHAR_USING_MARKER,
-    INTERVAL_FN,
-    INTERVAL_COMPOSITE,
-];
+pub const REWRITER_FUNCTIONS: &[&str] = &[CAST_CHARSET, INTERVAL_COMPOSITE];
 
 /// User-variable read (`@v`) evaluated per row.
 pub const VAR_READ: &str = "__sealdb_getvar";
@@ -72,7 +58,7 @@ pub const UTF8MB4_LITERAL: &str = "__utf8mb4_literal";
 pub const CHARSET_LITERAL: &str = "__charset_literal";
 /// `expr [NOT] LIKE pattern ESCAPE esc` (also ILIKE).
 pub const LIKE_ESCAPE: &str = "__like_escape";
-/// `CHAR(expr … USING charset)`.
+/// `CHAR(expr … USING charset)` built by `TiDBDialect::parse_prefix`.
 pub const CHAR_USING: &str = "__char_using";
 /// Collation key bytes of an expression for hash/grouping.
 pub const COLL_KEY: &str = "__coll_key";

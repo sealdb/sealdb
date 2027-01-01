@@ -1,10 +1,15 @@
 use std::any::TypeId;
 
-use sqlparser::ast::{BinaryOperator, ColumnOption, Expr, Statement, UnaryOperator};
+use sqlparser::ast::{
+    BinaryOperator, ColumnOption, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentList, FunctionArguments, Ident, ObjectName, Statement, UnaryOperator, Value,
+};
 use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
+
+use crate::ast::internal;
 
 /// TiDB-facing dialect. sqlparser's MySQL dialect is the starting point;
 /// extra TiDB syntax is handled by dialect hooks + lowering.
@@ -20,7 +25,10 @@ use sqlparser::tokenizer::Token;
 /// - MySQL/TiDB `expr MOD expr` as the `%` `BinaryOperator::Modulo` infix
 ///   operator (`MOD(a, b)` stays an ordinary function call);
 /// - MySQL/TiDB unary `! expr` as `UnaryOperator::BangNot` with TiDB's unary
-///   precedence (same as unary `-`).
+///   precedence (same as unary `-`);
+/// - MySQL `CHARSET(expr)` and `INTERVAL(N, …)` calls (both reserved words in
+///   sqlparser) and `CHAR(expr … USING charset)` parsed directly into function
+///   calls instead of pre-parse text renames.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
     mysql: MySqlDialect,
@@ -44,6 +52,145 @@ fn peek_unquoted_word_is(parser: &Parser, expected: &str) -> bool {
         Token::Word(word)
             if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected)
     )
+}
+
+/// Index (relative to the current token, which must be the `(`) of the token
+/// that closes the parenthesised group, or `None` at end of input.
+fn matching_paren_index(parser: &Parser, open_index: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut index = open_index;
+    loop {
+        match &parser.peek_nth_token_ref(index).token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            Token::EOF => return None,
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
+/// Whether the parenthesised group starting at `open_index` has an unquoted
+/// `expected` word at its top nesting level.
+fn paren_has_top_level_word(parser: &Parser, open_index: usize, expected: &str) -> bool {
+    let mut depth = 0usize;
+    let mut index = open_index;
+    loop {
+        match &parser.peek_nth_token_ref(index).token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return false;
+                }
+            }
+            Token::Word(word)
+                if depth == 1
+                    && word.quote_style.is_none()
+                    && word.value.eq_ignore_ascii_case(expected) =>
+            {
+                return true;
+            }
+            Token::EOF => return false,
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
+/// keywords that may follow a parenthesised `INTERVAL (expr)` value, making
+/// it an interval literal rather than the `INTERVAL(N, …)` function call.
+fn is_interval_unit_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "YEAR"
+            | "YEARS"
+            | "QUARTER"
+            | "QUARTERS"
+            | "MONTH"
+            | "MONTHS"
+            | "WEEK"
+            | "WEEKS"
+            | "DAY"
+            | "DAYS"
+            | "HOUR"
+            | "HOURS"
+            | "MINUTE"
+            | "MINUTES"
+            | "SECOND"
+            | "SECONDS"
+            | "MICROSECOND"
+            | "MICROSECONDS"
+            | "YEAR_MONTH"
+            | "DAY_HOUR"
+            | "DAY_MINUTE"
+            | "DAY_SECOND"
+            | "HOUR_MINUTE"
+            | "HOUR_SECOND"
+            | "MINUTE_SECOND"
+            | "DAY_MICROSECOND"
+            | "HOUR_MICROSECOND"
+            | "MINUTE_MICROSECOND"
+            | "SECOND_MICROSECOND"
+    )
+}
+
+fn parse_char_using(parser: &mut Parser) -> Result<Expr, ParserError> {
+    parser.next_token(); // CHAR
+    parser.expect_token(&Token::LParen)?;
+    let mut args: Vec<FunctionArg> = Vec::new();
+    loop {
+        let expr = parser.parse_expr()?;
+        args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)));
+        if matches!(parser.peek_token_ref().token, Token::Comma) {
+            parser.next_token();
+            continue;
+        }
+        break;
+    }
+    match &parser.peek_token_ref().token {
+        Token::Word(word)
+            if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("USING") =>
+        {
+            parser.next_token();
+        }
+        token => {
+            return Err(ParserError::ParserError(format!(
+                "expected USING in CHAR(...), found {token}"
+            )));
+        }
+    }
+    let charset = match parser.next_token().token {
+        Token::Word(word) if word.quote_style.is_none() => word.value.to_ascii_lowercase(),
+        token => {
+            return Err(ParserError::ParserError(format!(
+                "expected charset name after USING, found {token}"
+            )));
+        }
+    };
+    parser.expect_token(&Token::RParen)?;
+    args.push(FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Value(
+        Value::SingleQuotedString(charset).into(),
+    ))));
+    Ok(Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new(internal::CHAR_USING)]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args,
+            clauses: Vec::new(),
+        }),
+        within_group: Vec::new(),
+        filter: None,
+        null_treatment: None,
+        over: None,
+    }))
 }
 
 impl Dialect for TiDBDialect {
@@ -139,6 +286,39 @@ impl Dialect for TiDBDialect {
                 op: UnaryOperator::BangNot,
                 expr: Box::new(expr),
             }));
+        }
+        // MySQL `CHARSET(expr)`: a string function whose name is a reserved
+        // keyword in sqlparser.
+        if peek_unquoted_word_is(parser, "CHARSET")
+            && matches!(parser.peek_nth_token_ref(1).token, Token::LParen)
+        {
+            parser.next_token();
+            return Some(parser.parse_function(ObjectName::from(vec![Ident::new("charset")])));
+        }
+        // MySQL `INTERVAL(N, …)` function call; `INTERVAL (expr) DAY` stays an
+        // interval literal and falls through to sqlparser.
+        if peek_unquoted_word_is(parser, "INTERVAL")
+            && matches!(parser.peek_nth_token_ref(1).token, Token::LParen)
+        {
+            let followed_by_unit = matching_paren_index(parser, 1).is_some_and(|close| {
+                matches!(
+                    &parser.peek_nth_token_ref(close + 1).token,
+                    Token::Word(word)
+                        if word.quote_style.is_none() && is_interval_unit_word(&word.value)
+                )
+            });
+            if !followed_by_unit {
+                parser.next_token();
+                return Some(parser.parse_function(ObjectName::from(vec![Ident::new("interval")])));
+            }
+        }
+        // MySQL `CHAR(expr, … USING charset)`: sqlparser's function grammar has
+        // no `USING` clause.
+        if peek_unquoted_word_is(parser, "CHAR")
+            && matches!(parser.peek_nth_token_ref(1).token, Token::LParen)
+            && paren_has_top_level_word(parser, 1, "USING")
+        {
+            return Some(parse_char_using(parser));
         }
         self.mysql.parse_prefix(parser)
     }

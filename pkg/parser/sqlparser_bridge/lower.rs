@@ -892,13 +892,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_mysql_bit_literals(&rewritten);
     // MySQL column `CHARSET gbk`: sqlparser's column option is `CHARACTER SET`.
     let rewritten = rewrite_mysql_column_charset(&rewritten);
-    // `CHARSET(expr)` is a reserved keyword in sqlparser, so spell the function
-    // with an internal marker name.
-    let rewritten = rewrite_charset_function(&rewritten);
-    // MySQL `CHAR(expr USING cs)`: move the charset into a marker argument.
-    let rewritten = rewrite_char_using_charset(&rewritten);
-    // MySQL `INTERVAL(N, ...)` function: sqlparser read it as a keyword.
-    let rewritten = rewrite_interval_function(&rewritten);
     // Validate temporal function fractional precision arguments on the
     // original text so the TiDB parse-error column matches.
     validate_temporal_precision_calls(&rewritten)?;
@@ -2764,53 +2757,6 @@ fn rewrite_integer_type_aliases(sql: &str) -> String {
     out
 }
 
-/// Rename the `INTERVAL(N, ...)` function call so sqlparser does not treat
-/// `INTERVAL` as the interval-literal keyword.
-fn rewrite_interval_function(sql: &str) -> String {
-    if !sql.to_ascii_lowercase().contains("interval") {
-        return sql.to_string();
-    }
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && q != b'`' {
-                if let Some(ch) = sql[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, "INTERVAL") {
-            let next = skip_ws(bytes, i + "INTERVAL".len());
-            if next < bytes.len() && bytes[next] == b'(' {
-                out.push_str(internal::INTERVAL_FN);
-                i += "INTERVAL".len();
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 /// `CURRENT_TIME(-1)` / `NOW(2147483647)` etc: MySQL/TiDB reject a negative or
 /// oversized fractional-precision argument at parse time (1064 / 1426).
 fn validate_temporal_precision_calls(sql: &str) -> Result<()> {
@@ -2958,156 +2904,6 @@ fn rewrite_unsigned_int_type(sql: &str) -> String {
         i += ch.len_utf8();
     }
     out
-}
-
-/// MySQL `CHARSET(expr)` (a string function, not the `CHARACTER SET` column
-/// option): sqlparser only accepts an identifier before `(` and `CHARSET` is a
-/// reserved keyword, so rename the call to `internal::CHARSET_FN`.
-fn rewrite_charset_function(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && q != b'`' {
-                if let Some(ch) = sql[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, "CHARSET") {
-            let next = skip_ws(bytes, i + "CHARSET".len());
-            if next < bytes.len() && bytes[next] == b'(' {
-                out.push_str(internal::CHARSET_FN);
-                i += "CHARSET".len();
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// MySQL `CHAR(expr[, …] USING charset)`: sqlparser's function grammar has no
-/// `USING` clause, so move the charset into a trailing marker argument:
-/// `char(a using gbk)` → `__sealdb_char_using(a, 'gbk')`. Calls without `USING`
-/// (and the `CHAR(n)` column type) are left untouched.
-fn rewrite_char_using_charset(sql: &str) -> String {
-    let lower = sql.to_ascii_lowercase();
-    if !lower.contains("char") || !lower.contains("using") {
-        return sql.to_string();
-    }
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && q != b'`' {
-                if let Some(ch) = sql[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, "CHAR") {
-            let open = skip_ws(bytes, i + "CHAR".len());
-            if open < bytes.len()
-                && bytes[open] == b'('
-                && let Some(close) = matching_paren(bytes, open)
-            {
-                let inner = &sql[open + 1..close];
-                if let Some((expr, charset)) = split_char_using(inner) {
-                    out.push_str(internal::CHAR_USING_MARKER);
-                    out.push('(');
-                    out.push_str(expr.trim());
-                    out.push_str(", '");
-                    out.push_str(&charset);
-                    out.push_str("')");
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Split the argument list of a `CHAR(...)` call on a top-level `USING`.
-fn split_char_using(inner: &str) -> Option<(&str, String)> {
-    let bytes = inner.as_bytes();
-    let mut depth = 0i32;
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            i += 1;
-            if b == b'\\' && q != b'`' {
-                i += 1;
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            i += 1;
-            continue;
-        }
-        match b {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            _ => {}
-        }
-        if depth == 0 && keyword_at(bytes, i, "USING") {
-            let start = skip_ws(bytes, i + "USING".len());
-            let mut end = start;
-            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-                end += 1;
-            }
-            if end == start {
-                return None;
-            }
-            let charset = inner[start..end].to_ascii_lowercase();
-            return Some((&inner[..i], charset));
-        }
-        i += 1;
-    }
-    None
 }
 
 /// TiDB `REAL(M,D)` behaves like `DOUBLE(M,D)`, but sqlparser's `REAL` takes
@@ -16790,9 +16586,7 @@ fn parse_partition_by(bytes: &[u8], mut i: usize) -> Result<(PartitionOption, us
         }
         PartitionType::Range => {
             // TiDB RANGE INTERVAL (…) FIRST … LAST … [NULL] [MAXVALUE].
-            // `rewrite_interval_function` may already have renamed the
-            // `INTERVAL (` prefix to the placeholder function name.
-            if keyword_at(bytes, i, "INTERVAL") || keyword_at(bytes, i, internal::INTERVAL_FN) {
+            if keyword_at(bytes, i, "INTERVAL") {
                 let (opt, end) =
                     parse_range_interval(bytes, i, tp, column, columns, expr, range_columns)?;
                 return Ok((opt, end));
@@ -16941,12 +16735,7 @@ fn parse_range_interval(
     expr: Option<String>,
     range_columns: bool,
 ) -> Result<(PartitionOption, usize)> {
-    let interval_kw = if keyword_at(bytes, i, "INTERVAL") {
-        "INTERVAL"
-    } else {
-        internal::INTERVAL_FN
-    };
-    i = skip_ws(bytes, i + interval_kw.len());
+    i = skip_ws(bytes, i + "INTERVAL".len());
     if i >= bytes.len() || bytes[i] != b'(' {
         return Err(Error::unsupported("INTERVAL (expr)"));
     }
@@ -23650,7 +23439,11 @@ fn lower_function(func: &Function, ctx: &ParseContext) -> Result<ExprNode> {
     // markers are exempt here because the text rewrites inject them after the
     // pre-parse scan; they are converted to ordinary nodes below, or rejected
     // at the generic fallthrough if they were not produced by a rewrite.
-    if internal::is_lowering_internal_function(&raw_name) {
+    // `CHAR(... USING ...)` is built directly by `TiDBDialect::parse_prefix`
+    // and consumed by the dedicated branch below.
+    if internal::is_lowering_internal_function(&raw_name)
+        && !raw_name.eq_ignore_ascii_case(internal::CHAR_USING)
+    {
         return Err(unknown_function_error(&raw_name));
     }
     if let Some(over) = &func.over {
@@ -23771,14 +23564,6 @@ fn lower_function(func: &Function, ctx: &ParseContext) -> Result<ExprNode> {
             })
             .collect();
     }
-    // `CHARSET(expr)` marker from `rewrite_charset_function`.
-    let name = if name.eq_ignore_ascii_case(internal::CHARSET_FN) {
-        "charset".to_string()
-    } else if name.eq_ignore_ascii_case(internal::INTERVAL_FN) {
-        "interval".to_string()
-    } else {
-        name
-    };
     // `CAST(x AS CHAR CHARSET cs)` — sqlparser has no charset clause there, so
     // `rewrite_mysql_cast_charset` turns it into this marker call.
     if name.eq_ignore_ascii_case(internal::CAST_CHARSET) && args.len() == 2 {
@@ -23802,9 +23587,9 @@ fn lower_function(func: &Function, ctx: &ParseContext) -> Result<ExprNode> {
             json: false,
         }));
     }
-    // `CHAR(expr USING cs)` — `rewrite_char_using_charset` turns it into this
-    // marker call carrying the expression and the charset name.
-    if name.eq_ignore_ascii_case(internal::CHAR_USING_MARKER) && args.len() >= 2 {
+    // `CHAR(expr USING cs)` — `TiDBDialect::parse_prefix` builds this internal
+    // call directly with the charset as the trailing string argument.
+    if name.eq_ignore_ascii_case(internal::CHAR_USING) && args.len() >= 2 {
         let mut args = args;
         let charset = match args.pop() {
             Some(ExprNode::Value(v)) => match v.datum {
@@ -25931,11 +25716,11 @@ mod internal_function_namespace_tests {
     #[test]
     fn rejects_quoted_qualified_and_commented_calls() {
         for sql in [
-            "SELECT `__sealdb_charset`(1)",
+            "SELECT `__sealdb_cast_charset`(1)",
             "SELECT `__SEALDB_GETVAR`('@a')",
             "SELECT db.__like_escape('!', 'a', 'a', 0, 0)",
             "SELECT /*!50000 __collate('a', 'utf8mb4_bin') */",
-            "SELECT \"__sealdb_charset\"(1)",
+            "SELECT \"__sealdb_cast_charset\"(1)",
             "SELECT 1 WHERE __SEALDB_TRIM_BOTH /* x */ ('a', 'b') = 'a'",
         ] {
             let (code, msg) = parse_err(sql);
@@ -25952,6 +25737,54 @@ mod internal_function_namespace_tests {
         assert_eq!(
             parse_err("SELECT `__SEALDB_GETVAR`('@a')").1,
             "FUNCTION __sealdb_getvar does not exist"
+        );
+    }
+
+    #[test]
+    fn charset_interval_and_char_using_parse_structurally() {
+        // `CHARSET(expr)` is an ordinary function call.
+        let expr = parse_expr("CHARSET('a')").unwrap();
+        let ExprNode::Func(func) = expr else {
+            panic!("expected charset function");
+        };
+        assert_eq!(func.name, "charset");
+
+        // `INTERVAL(N, …)` is a function; `INTERVAL (expr) DAY` stays a literal.
+        let expr = parse_expr("INTERVAL(3, 1, 2)").unwrap();
+        let ExprNode::Func(func) = expr else {
+            panic!("expected interval function");
+        };
+        assert_eq!(func.name, "interval");
+        assert_eq!(func.args.len(), 3);
+        parse_sql("SELECT INTERVAL (1 + 2) DAY").unwrap();
+
+        // `CHAR(expr … USING cs)` builds the internal call directly.
+        let expr = parse_expr("CHAR(77, 78 USING UTF8MB4)").unwrap();
+        let ExprNode::Func(func) = expr else {
+            panic!("expected char using function");
+        };
+        assert_eq!(func.name, intr::CHAR_USING);
+        assert_eq!(func.args.len(), 3);
+        assert!(matches!(
+            &func.args[2],
+            ExprNode::Value(v) if matches!(&v.datum, Datum::Bytes(b) if b == b"utf8mb4")
+        ));
+
+        let stmts = parse_sql("SELECT CHAR(77 USING utf8mb4)").unwrap();
+        let mut ctx = crate::format::RestoreCtx::new();
+        stmts[0].restore(&mut ctx).unwrap();
+        let restored = ctx.into_string();
+        assert!(
+            restored.contains("char(77 using utf8mb4)"),
+            "unexpected restore: {restored}"
+        );
+        assert!(!restored.contains("__sealdb") && !restored.contains("__char_using"));
+
+        let err = parse_sql("SELECT CHAR(77 USING nope)").unwrap_err();
+        assert!(
+            err.message.contains("Unknown character set"),
+            "unexpected error: {}",
+            err.message
         );
     }
 
