@@ -416,3 +416,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `explain_format_normalizes_at_token_level` 覆盖 `brief` 覆盖格式、`json` 关键字规范化、`DESC FORMAT=…` 改名为 `EXPLAIN`、`ORDER BY … DESC` 不受影响、字符串字面量内关键字不被改写。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（146 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options`、`rewrite_show_grants` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 43. 修复记录（2027-01-01，AU-025 部分：`DROP GLOBAL TEMPORARY TABLE` token 级规范化）
+
+- **问题**：`rewrite_drop_global_temporary` 用字节扫描器在 SQL 文本中查找语句起始 `DROP [GLOBAL] TEMPORARY|TEMP TABLE`，手工跳过空白/注释后改写为 `DROP TEMPORARY TABLE`，并依赖 `ParseContext.pending_drop_global_temp` 可变槽位按顺序传递 GLOBAL 标志。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_drop_global_temporary_tokens`，在 token 流上按语句起始跟踪 `DROP [GLOBAL] TEMPORARY|TEMP TABLE`（`next_non_trivia_token` 跳过空白与注释），统一规范化为 `DROP TEMPORARY TABLE` 并按语句顺序返回 GLOBAL 标志列表；`ParsedStatements` 增加 `drop_global_temporary` 字段。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_drop_global_temporary`、`take_drop_global_temp_flag` 与流水线调用，移除 `ParseContext.pending_drop_global_temp` 槽位；lowering 顶层语句循环按 `Statement::DropTable` 临时表顺序消费 `parsed.drop_global_temporary` 设置 `global_temporary`。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `drop_global_temporary_normalizes_at_token_level` 覆盖 `DROP GLOBAL TEMPORARY TABLE`、`DROP TEMPORARY TABLE`、`DROP TEMP TABLE`、多语句标志对齐与普通 `DROP TABLE` 不受影响。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（147 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options`、`rewrite_show_grants` 等）、会话态线程局部广播与 34k 行单体仍 open。

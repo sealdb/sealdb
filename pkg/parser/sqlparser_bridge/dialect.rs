@@ -1827,6 +1827,69 @@ fn normalize_explain_format_tokens(
     (out, formats)
 }
 
+/// `DROP [GLOBAL] TEMPORARY|TEMP TABLE`: sqlparser has no `GLOBAL` modifier,
+/// so normalize both spellings to `DROP TEMPORARY TABLE` and report the
+/// per-statement GLOBAL flag for lowering.
+fn normalize_drop_global_temporary_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<bool>) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut flags = Vec::new();
+    let mut at_statement_start = true;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "DROP") {
+                let after_drop = next_non_trivia_token(&tokens, i + 1);
+                let (global, after_global) = if tokens
+                    .get(after_drop)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "GLOBAL"))
+                {
+                    (true, next_non_trivia_token(&tokens, after_drop + 1))
+                } else {
+                    (false, after_drop)
+                };
+                let temp_tok = tokens.get(after_global).filter(|t| {
+                    token_is_unquoted_word(&t.token, "TEMPORARY")
+                        || token_is_unquoted_word(&t.token, "TEMP")
+                });
+                if let Some(temp_tok) = temp_tok {
+                    let table_idx = next_non_trivia_token(&tokens, after_global + 1);
+                    if tokens
+                        .get(table_idx)
+                        .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+                    {
+                        flags.push(global);
+                        out.push(token.clone());
+                        out.push(space_token(temp_tok.span));
+                        out.push(replacement_word("TEMPORARY", temp_tok));
+                        out.push(space_token(tokens[table_idx].span));
+                        out.push(replacement_word("TABLE", &tokens[table_idx]));
+                        i = table_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    (out, flags)
+}
+
 /// MySQL `SELECT … INTO OUTFILE|DUMPFILE '<path>'`: sqlparser has no grammar
 /// for the clause, so drop `INTO OUTFILE <path>` from the token stream and
 /// report the flag for lowering. Only a statement starting with `SELECT` is
@@ -2118,6 +2181,7 @@ pub(crate) struct ParsedStatements {
     pub cte_materialize_hints: Vec<(String, CteMaterialize)>,
     pub into_outfile: bool,
     pub explain_formats: Vec<Option<ExplainFormat>>,
+    pub drop_global_temporary: Vec<bool>,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -2143,6 +2207,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let (tokens, into_outfile) = normalize_into_outfile_tokens(tokens);
     let (tokens, cte_materialize_hints) = normalize_cte_materialized_tokens(tokens);
     let (tokens, explain_formats) = normalize_explain_format_tokens(tokens);
+    let (tokens, drop_global_temporary) = normalize_drop_global_temporary_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;
@@ -2152,6 +2217,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         cte_materialize_hints,
         into_outfile,
         explain_formats,
+        drop_global_temporary,
     })
 }
 

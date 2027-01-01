@@ -123,7 +123,6 @@ pub struct ParseContext {
     pending_group_by_order: Cell<bool>,
     pending_admin_reload: Cell<Option<AdminReloadKind>>,
     pending_admin_op: RefCell<Option<AdminOp>>,
-    pending_drop_global_temp: RefCell<Vec<bool>>,
     projection_text_source: RefCell<Option<String>>,
     /// Number of `TableVersion::TimestampAsOf` clauses recorded by
     /// `rewrite_as_of_timestamp`. Lowering consumes one per table factor and
@@ -208,7 +207,6 @@ impl ParseContext {
         self.pending_as_of_count.set(0);
         self.pending_admin_reload.set(None);
         self.pending_admin_op.borrow_mut().take();
-        self.pending_drop_global_temp.borrow_mut().clear();
         self.derived_update_aliases.borrow_mut().clear();
         self.oracle_dup_derived.borrow_mut().clear();
         self.oracle_dup_counter.borrow_mut().clear();
@@ -679,8 +677,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_comment_double_quotes(&rewritten);
     // TiDB hypothetical index / hypothetical TiFlash replica DDL.
     let rewritten = rewrite_hypo_ddl(&rewritten);
-    // `DROP GLOBAL TEMPORARY TABLE` → `DROP TEMPORARY TABLE` + GLOBAL marker.
-    let rewritten = rewrite_drop_global_temporary(&rewritten, ctx);
     // Expand TiDB `/*T![auto_rand] AUTO_RANDOM … */` comments into bare column
     // options; `TiDBDialect::parse_column_option` parses them structurally.
     let rewritten = expand_tidb_auto_random_comments(&rewritten);
@@ -757,6 +753,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let group_by_order_seen = parsed.group_by_order_seen;
     let materialize_hints = parsed.cte_materialize_hints;
     let explain_formats = parsed.explain_formats;
+    let drop_global_temporary = parsed.drop_global_temporary;
     ctx.pending_group_by_order.set(group_by_order_seen);
     let mut ttls = ttls.into_iter();
     let mut create_affinities = create_affinities.into_iter();
@@ -775,6 +772,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let mut load_ops = load_ops.into_iter();
     let mut view_checks = view_checks.into_iter();
     let mut explain_formats = explain_formats.into_iter();
+    let mut drop_global_temporary = drop_global_temporary.into_iter();
     let mut begin_as_of = begin_as_of.into_iter();
     let mut materialize_hints = materialize_hints;
     let mut out = Vec::new();
@@ -798,6 +796,12 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             && let Some(Some(fmt)) = explain_formats.next()
         {
             explain.format = fmt;
+        }
+        if let Statement::DropTable(drop) = &mut lowered
+            && drop.temporary
+            && let Some(global) = drop_global_temporary.next()
+        {
+            drop.global_temporary = global;
         }
         if let Statement::CreateView(create) = &mut lowered
             && let Some(Some(opt)) = view_checks.next()
@@ -1862,19 +1866,16 @@ fn lower_statement(stmt: &SqlStatement, ctx: &ParseContext) -> Result<Statement>
                     name: object_name_last(name)?,
                 }))
             }
-            ObjectType::Table => {
-                let global_temporary = *temporary && take_drop_global_temp_flag(ctx);
-                Ok(Statement::DropTable(DropTableStmt {
-                    if_exists: *if_exists,
-                    tables: names
-                        .iter()
-                        .map(object_table_name)
-                        .collect::<Result<Vec<_>>>()?,
-                    is_view: false,
-                    temporary: *temporary,
-                    global_temporary,
-                }))
-            }
+            ObjectType::Table => Ok(Statement::DropTable(DropTableStmt {
+                if_exists: *if_exists,
+                tables: names
+                    .iter()
+                    .map(object_table_name)
+                    .collect::<Result<Vec<_>>>()?,
+                is_view: false,
+                temporary: *temporary,
+                global_temporary: false,
+            })),
             ObjectType::View => Ok(Statement::DropTable(DropTableStmt {
                 if_exists: *if_exists,
                 tables: names
@@ -3589,53 +3590,6 @@ fn validate_alter_index_primary(sql: &str) -> Result<()> {
         i += ch.len_utf8();
     }
     Ok(())
-}
-
-/// sqlparser has no `DROP GLOBAL TEMPORARY TABLE`. Rewrite it to
-/// `DROP TEMPORARY TABLE` and record, per temporary DROP statement, whether the
-/// original named GLOBAL (the `DropTableStmt` lowering consumes the flags).
-fn rewrite_drop_global_temporary(sql: &str, ctx: &ParseContext) -> String {
-    ctx.pending_drop_global_temp.borrow_mut().clear();
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "DROP") && at_statement_start(bytes, i) {
-            let after_drop = skip_ws(bytes, i + "DROP".len());
-            let (global, after_global) = if keyword_at(bytes, after_drop, "GLOBAL") {
-                (true, skip_ws(bytes, after_drop + "GLOBAL".len()))
-            } else {
-                (false, after_drop)
-            };
-            let (after_temp, is_temp) = if keyword_at(bytes, after_global, "TEMPORARY") {
-                (skip_ws(bytes, after_global + "TEMPORARY".len()), true)
-            } else if keyword_at(bytes, after_global, "TEMP") {
-                (skip_ws(bytes, after_global + "TEMP".len()), true)
-            } else {
-                (after_global, false)
-            };
-            if is_temp && keyword_at(bytes, after_temp, "TABLE") {
-                ctx.pending_drop_global_temp.borrow_mut().push(global);
-                // Both spellings lowered to `DROP TEMPORARY TABLE`; sqlparser
-                // accepts TABLES too, but the lowering reads `temporary`.
-                out.push_str("DROP TEMPORARY TABLE");
-                i = after_temp + "TABLE".len();
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
-/// Take the GLOBAL flag recorded for the next temporary DROP statement.
-fn take_drop_global_temp_flag(ctx: &ParseContext) -> bool {
-    let mut flags = ctx.pending_drop_global_temp.borrow_mut();
-    if flags.is_empty() {
-        false
-    } else {
-        flags.remove(0)
-    }
 }
 
 fn split_rename_index_marker(encoded: &str) -> Result<(String, String)> {
@@ -23678,6 +23632,49 @@ mod token_normalization_tests {
             value.datum,
             Datum::Bytes(b"EXPLAIN FORMAT='brief' SELECT 1".to_vec())
         );
+    }
+
+    #[test]
+    fn drop_global_temporary_normalizes_at_token_level() {
+        let stmts = parse_sql("DROP GLOBAL TEMPORARY TABLE t").unwrap();
+        let Statement::DropTable(drop) = &stmts[0] else {
+            panic!("expected DROP TABLE");
+        };
+        assert!(drop.temporary);
+        assert!(drop.global_temporary);
+
+        let stmts = parse_sql("DROP TEMPORARY TABLE t").unwrap();
+        let Statement::DropTable(drop) = &stmts[0] else {
+            panic!("expected DROP TABLE");
+        };
+        assert!(drop.temporary);
+        assert!(!drop.global_temporary);
+
+        let stmts = parse_sql("DROP TEMP TABLE t").unwrap();
+        let Statement::DropTable(drop) = &stmts[0] else {
+            panic!("expected DROP TABLE");
+        };
+        assert!(drop.temporary);
+        assert!(!drop.global_temporary);
+
+        // Flags stay aligned across multiple statements.
+        let stmts = parse_sql("DROP GLOBAL TEMPORARY TABLE a; DROP TEMPORARY TABLE b").unwrap();
+        let Statement::DropTable(first) = &stmts[0] else {
+            panic!("expected DROP TABLE");
+        };
+        let Statement::DropTable(second) = &stmts[1] else {
+            panic!("expected DROP TABLE");
+        };
+        assert!(first.global_temporary);
+        assert!(!second.global_temporary);
+
+        // A non-temporary DROP is untouched.
+        let stmts = parse_sql("DROP TABLE t").unwrap();
+        let Statement::DropTable(drop) = &stmts[0] else {
+            panic!("expected DROP TABLE");
+        };
+        assert!(!drop.temporary);
+        assert!(!drop.global_temporary);
     }
 
     #[test]
