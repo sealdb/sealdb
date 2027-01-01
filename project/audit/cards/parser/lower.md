@@ -506,3 +506,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `qualified_column_names_normalize_at_token_level` 覆盖 `CREATE TABLE t (db.tbl.a bigint, b int)`、点两侧空白与反引号部件、`ALTER TABLE … MODIFY COLUMN db.t.c`、`CHANGE a.b c.d`、表级约束起始不被误判、字符串字面量中的点分文本不受影响。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（156 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 52. 修复记录（2027-01-02，AU-025 部分：`FOREIGN KEY` 表达式列 token 级规范化）
+
+- **问题**：`rewrite_foreign_key_expression_columns` 以 `find_word` 在全文小写文本中查找 `foreign`/`key`（可能命中字符串字面量或注释），手写 `skip_ident_or_quoted`/括号配对与顶层逗号拆分，再把内层清单拼回 `", "` 文本；未命名外键回退名依赖字节偏移 `search`。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_foreign_key_expression_columns_tokens`，在 token 流上匹配未加引号 `FOREIGN`+`KEY`（字符串/注释由 tokenizer 区分），读取可选约束名 token（`Word`/双引号/单引号按原样保留引号语义）、定位 `(` 与其匹配 `)`；`rewrite_foreign_key_inner_tokens` 按顶层逗号切分键列区间，仅当存在非标识符键部时重建内层清单：标识符（单 token 的 `Word`/`Number` 且值仅含字母数字/`_`/`$`，保留原 token 与 Span）保持原样，表达式键部替换为单个 `_V$_<fk>_<pos>` 标识符 token（Span 取该键部首 token），逗号/空格分隔保留；全部为标识符时返回 `None` 不改动原 token；未命名外键回退 `fk_<token 索引>`。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_foreign_key_expression_columns` 与流水线调用；`find_word` 不再被使用，一并删除。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `foreign_key_expression_columns_normalize_at_token_level` 覆盖表达式键列 `((cast(doc->'$[*]' as signed array)))` → `_V$_fk_user_id_0`、纯标识符/反引号混合清单保持原样、标识符与表达式混合清单、未命名外键回退名、字符串字面量中的 `FOREIGN KEY` 不受影响。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（157 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。

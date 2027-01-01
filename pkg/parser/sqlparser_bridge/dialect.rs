@@ -2699,6 +2699,157 @@ fn collect_alter_table_column_edits(
     }
 }
 
+/// TiDB allows expressions in a `FOREIGN KEY` column list (`FOREIGN KEY fk
+/// ((cast(doc->'$[*]' as signed array)))`). sqlparser's grammar only accepts
+/// identifiers there; replace each non-identifier item with the hidden column
+/// name TiDB generates (`_V$_<constraint>_<pos>`) so DDL reports the same
+/// missing-column error. Strings and comments are distinct tokens here, so a
+/// literal `FOREIGN KEY` is never rewritten.
+fn normalize_foreign_key_expression_columns_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if token_is_unquoted_word(&tokens[i].token, "FOREIGN") {
+            let key = next_non_trivia_token(&tokens, i + 1);
+            if key < tokens.len() && token_is_unquoted_word(&tokens[key].token, "KEY") {
+                let mut open = next_non_trivia_token(&tokens, key + 1);
+                let mut fk_name = None;
+                if open < tokens.len()
+                    && !matches!(tokens[open].token, Token::LParen)
+                    && let Some(name) = foreign_key_name_token(&tokens[open].token)
+                {
+                    fk_name = Some(name);
+                    open = next_non_trivia_token(&tokens, open + 1);
+                }
+                if open < tokens.len()
+                    && matches!(tokens[open].token, Token::LParen)
+                    && let Some(close) = matching_token_paren(&tokens, open)
+                {
+                    let name = fk_name.unwrap_or_else(|| format!("fk_{i}"));
+                    if let Some(inner) = rewrite_foreign_key_inner_tokens(
+                        &tokens[open + 1..close],
+                        &name,
+                        tokens[open].span,
+                    ) {
+                        out.extend_from_slice(&tokens[i..=open]);
+                        out.extend(inner);
+                        out.push(tokens[close].clone());
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Constraint name on a `FOREIGN KEY <name> (…)` clause (unquoted, backtick or
+/// double-quoted). A single-quoted name keeps its quotes, matching the previous
+/// text scan (`trim_matches('`')` / `trim_matches('"')` only).
+fn foreign_key_name_token(token: &Token) -> Option<String> {
+    match token {
+        Token::Word(word) => Some(word.value.clone()),
+        Token::DoubleQuotedString(value) => Some(value.clone()),
+        Token::SingleQuotedString(value) => Some(format!("'{value}'")),
+        _ => None,
+    }
+}
+
+/// True when a `FOREIGN KEY` key part is a plain identifier (one word, number
+/// or quoted identifier whose value is all ASCII alphanumerics, `_` or `$`
+/// with no whitespace or expression syntax). Anything else is replaced by the
+/// hidden `_V$_<name>_<pos>` column.
+fn foreign_key_item_is_identifier(item: &[TokenWithSpan]) -> bool {
+    let mut code = item
+        .iter()
+        .filter(|token| !matches!(token.token, Token::Whitespace(_)));
+    let Some(token) = code.next() else {
+        return false;
+    };
+    if code.next().is_some() {
+        return false;
+    }
+    let value = match &token.token {
+        Token::Word(word) => word.value.as_str(),
+        Token::Number(value, _) => value.as_str(),
+        Token::SingleQuotedString(_) | Token::DoubleQuotedString(_) => return false,
+        _ => return false,
+    };
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+}
+
+/// Rebuild the token slice inside a `FOREIGN KEY (…)` list when at least one
+/// key part is an expression. Returns `None` when every part is already an
+/// identifier (leaving the original tokens and their spacing untouched).
+fn rewrite_foreign_key_inner_tokens(
+    inner: &[TokenWithSpan],
+    fk_name: &str,
+    open_span: sqlparser::tokenizer::Span,
+) -> Option<Vec<TokenWithSpan>> {
+    let mut items: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0i32;
+    for (idx, token) in inner.iter().enumerate() {
+        match token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Comma if depth == 0 => {
+                items.push((start, idx));
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    items.push((start, inner.len()));
+    let changed = items
+        .iter()
+        .any(|&(begin, end)| !foreign_key_item_is_identifier(&inner[begin..end]));
+    if !changed {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (part_idx, &(begin, end)) in items.iter().enumerate() {
+        if part_idx > 0 {
+            out.push(TokenWithSpan {
+                token: Token::Comma,
+                span: open_span,
+            });
+            out.push(space_token(open_span));
+        }
+        if foreign_key_item_is_identifier(&inner[begin..end]) {
+            let first = inner[begin..end]
+                .iter()
+                .position(|token| !matches!(token.token, Token::Whitespace(_)))
+                .map(|rel| begin + rel)
+                .unwrap_or(begin);
+            let last = inner[begin..end]
+                .iter()
+                .rposition(|token| !matches!(token.token, Token::Whitespace(_)))
+                .map(|rel| begin + rel)
+                .unwrap_or(first);
+            out.extend_from_slice(&inner[first..=last]);
+        } else {
+            let span = inner[begin..end]
+                .first()
+                .map(|token| token.span)
+                .unwrap_or(open_span);
+            out.push(TokenWithSpan {
+                token: Token::make_word(&format!("_V$_{fk_name}_{part_idx}"), None),
+                span,
+            });
+        }
+    }
+    Some(out)
+}
+
 /// Marker comment for TiDB hypothetical indexes (`CREATE INDEX … TYPE HYPO`).
 pub(crate) const HYPO_INDEX_MARKER: &str = "sealdb_hypo_index";
 
@@ -3554,6 +3705,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_insert_partition_columns_tokens(tokens);
     let tokens = normalize_create_database_placement_tokens(tokens);
     let tokens = normalize_qualified_column_names_tokens(tokens);
+    let tokens = normalize_foreign_key_expression_columns_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;

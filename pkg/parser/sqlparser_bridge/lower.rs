@@ -672,10 +672,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // TiDB `CREATE TABLE (... PRIMARY KEY (c) CLUSTERED) pre_split_regions=2`:
     // drop index-option/table-option clauses sqlparser rejects.
     let rewritten = strip_tidb_create_table_options(&rewritten, ctx)?;
-    // TiDB accepts expression columns in FOREIGN KEY; sqlparser only parses
-    // identifiers, so replace an expression key column with the hidden name
-    // TiDB assigns (`_V$_<fk>_<pos>`).
-    let rewritten = rewrite_foreign_key_expression_columns(&rewritten);
     // sqlparser rejects `((SELECT…) UNION ALL (SELECT…)) alias`; unwrap arm parens
     // before paren-from (which would otherwise strip the outer derived parens).
     let rewritten = rewrite_mysql_union_derived_parens(&rewritten);
@@ -12263,124 +12259,6 @@ fn matching_paren(bytes: &[u8], open: usize) -> Option<usize> {
     None
 }
 
-/// TiDB allows expressions in a `FOREIGN KEY` column list (`FOREIGN KEY fk
-/// ((cast(doc->'$[*]' as signed array)))`). sqlparser's grammar only accepts
-/// identifiers there; replace each non-identifier item with the hidden column
-/// name TiDB generates (`_V$_<constraint>_<pos>`) so DDL reports the same
-/// missing-column error.
-fn rewrite_foreign_key_expression_columns(sql: &str) -> String {
-    let lower = sql.to_ascii_lowercase();
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut cursor = 0usize;
-    let mut search = 0usize;
-    while let Some(pos) = find_word(&lower, "foreign", search) {
-        let key_pos = skip_ws(bytes, pos + "foreign".len());
-        if !keyword_at(bytes, key_pos, "key") {
-            search = pos + "foreign".len();
-            continue;
-        }
-        let i = skip_ws(bytes, key_pos + "key".len());
-        // Optional index/constraint name.
-        let (fk_name, open) = if i < bytes.len() && bytes[i] != b'(' {
-            let end = skip_ident_or_quoted(bytes, i);
-            let name = sql[i..end]
-                .trim()
-                .trim_matches('`')
-                .trim_matches('"')
-                .to_string();
-            (name, skip_ws(bytes, end))
-        } else {
-            (format!("fk_{}", search), i)
-        };
-        if open >= bytes.len() || bytes[open] != b'(' {
-            search = pos + "foreign".len();
-            continue;
-        }
-        let Some(close) = matching_paren(bytes, open) else {
-            break;
-        };
-        let inner = &sql[open + 1..close];
-        // Split on top-level commas.
-        let ib = inner.as_bytes();
-        let mut items = Vec::new();
-        let mut depth = 0i32;
-        let mut start = 0usize;
-        let mut j = 0usize;
-        while j < ib.len() {
-            match ib[j] {
-                b'\'' | b'"' | b'`' => {
-                    let q = ib[j];
-                    j += 1;
-                    while j < ib.len() && ib[j] != q {
-                        if ib[j] == b'\\' && q != b'`' {
-                            j += 1;
-                        }
-                        j += 1;
-                    }
-                }
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                b',' if depth == 0 => {
-                    items.push(inner[start..j].trim().to_string());
-                    start = j + 1;
-                }
-                _ => {}
-            }
-            j += 1;
-        }
-        items.push(inner[start..].trim().to_string());
-        let mut changed = false;
-        let mut rendered = Vec::new();
-        for (part_idx, item) in items.iter().enumerate() {
-            let ident = item
-                .strip_prefix('`')
-                .and_then(|rest| rest.strip_suffix('`'))
-                .or_else(|| {
-                    item.strip_prefix('"')
-                        .and_then(|rest| rest.strip_suffix('"'))
-                })
-                .unwrap_or(item);
-            let simple = !ident.is_empty()
-                && ident
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$'));
-            if simple {
-                rendered.push(item.clone());
-            } else {
-                changed = true;
-                rendered.push(format!("_V$_{fk_name}_{part_idx}"));
-            }
-        }
-        if changed {
-            out.push_str(&sql[cursor..open + 1]);
-            out.push_str(&rendered.join(", "));
-            out.push(')');
-            cursor = close + 1;
-        }
-        search = close + 1;
-    }
-    out.push_str(&sql[cursor..]);
-    out
-}
-
-/// First `word` occurrence at a word boundary at or after `from`.
-fn find_word(haystack: &str, word: &str, from: usize) -> Option<usize> {
-    let bytes = haystack.as_bytes();
-    let mut i = from;
-    while let Some(pos) = haystack[i..].find(word) {
-        let start = i + pos;
-        let end = start + word.len();
-        let before_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-        let after_ok = end >= bytes.len() || !is_ident_byte(bytes[end]);
-        if before_ok && after_ok {
-            return Some(start);
-        }
-        i = end;
-    }
-    None
-}
-
 /// TiDB-shaped 1064 for a syntax error in the original statement bytes.
 ///
 /// `near_start` is where the `near "…"` snippet begins (usually right after the
@@ -22745,6 +22623,70 @@ mod token_normalization_tests {
             panic!("expected CREATE TABLE");
         };
         assert_eq!(create.cols[0].name, "a");
+    }
+
+    #[test]
+    fn foreign_key_expression_columns_normalize_at_token_level() {
+        let stmts = parse_sql(
+            "CREATE TABLE t (id INT PRIMARY KEY, doc JSON, \
+             FOREIGN KEY fk_user_id ((cast(doc->'$[*]' as signed array))) REFERENCES users(id))",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.foreign_keys.len(), 1);
+        assert_eq!(create.foreign_keys[0].name, "fk_user_id");
+        assert_eq!(create.foreign_keys[0].columns, vec!["_V$_fk_user_id_0"]);
+
+        // Plain and quoted identifiers are left untouched (mixed lists keep
+        // the identifier spelling).
+        let stmts =
+            parse_sql("CREATE TABLE t (a INT, b INT, FOREIGN KEY (`a`, b) REFERENCES p(id))")
+                .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.foreign_keys[0].columns, vec!["a", "b"]);
+
+        // Mixed identifier + expression key list.
+        let stmts = parse_sql(
+            "CREATE TABLE t (a INT, doc JSON, \
+             FOREIGN KEY fk_m (a, (cast(doc->'$[*]' as signed array))) REFERENCES p(id))",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.foreign_keys[0].columns, vec!["a", "_V$_fk_m_1"]);
+
+        // An unnamed foreign key still produces a hidden column name.
+        let stmts = parse_sql(
+            "CREATE TABLE t (doc JSON, \
+             FOREIGN KEY ((cast(doc->'$[*]' as signed array))) REFERENCES p(id))",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert!(
+            create.foreign_keys[0].columns[0].starts_with("_V$_fk_"),
+            "{:?}",
+            create.foreign_keys[0].columns
+        );
+
+        // A `FOREIGN KEY` string literal is not rewritten.
+        let stmts = parse_sql("SELECT 'FOREIGN KEY fk ((cast(doc)))'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"FOREIGN KEY fk ((cast(doc)))".to_vec())
+        );
     }
 
     #[test]
