@@ -386,3 +386,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `alter_table_comment_normalizes_at_token_level` 覆盖 `'hello'`、限定名 + `=` + 转义引号、小写写法、多条语句互不影响、字符串字面量不被改写，以及混写 `ADD COLUMN` 仍报错。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（143 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_explain_format`、`rewrite_cte_materialized`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 40. 修复记录（2027-01-01，AU-025 部分：CTE `AS [NOT] MATERIALIZED` token 级规范化）
+
+- **问题**：`rewrite_cte_materialized` 用字节扫描器在 SQL 文本中查找 `AS MATERIALIZED|(NOT) MATERIALIZED (` 并删除修饰词，同时用 `cte_name_before` 反向扫描还原 CTE 名称列表；不区分字符串/注释、需手工处理反引号/引号/列清单与括号配对，且改写与 lowering 之间仅靠名称队列匹配。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_cte_materialized_tokens`，在 token 流中识别 `AS` 后随 `MATERIALIZED` 或 `NOT MATERIALIZED` 再接 `(`，删除修饰词 token 与中间空白并通过 `prev_non_trivia_token`/`cte_name_before_token` 提取 CTE 名称（支持列清单 `cte(col, …)` 与带引号名），按出现顺序返回提示列表；`parse_sql_statements` 改为返回 `ParsedStatements { statements, group_by_order_seen, cte_materialize_hints }` 结构体。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_cte_materialized`、`cte_materialize_at`、`cte_name_before` 与流水线调用，lowering 从 `ParsedStatements.cte_materialize_hints` 取得提示并继续通过 `apply_cte_materialize` 应用；导入 `CteMaterialize` 保持 AST 不变。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `cte_materialized_normalizes_at_token_level` 覆盖 `AS MATERIALIZED`、`AS NOT MATERIALIZED`、列清单与多 CTE 混合、`EXPLAIN` 包裹与字符串字面量不被改写。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（144 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_explain_format`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。

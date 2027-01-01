@@ -12,6 +12,7 @@ use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
 
+use crate::ast::dml::CteMaterialize;
 use crate::ast::internal;
 
 /// TiDB-facing dialect. sqlparser's MySQL dialect is the starting point;
@@ -1613,6 +1614,95 @@ fn push_marked_rename_column(
 /// `SET (sealdb_table_comment = '<text>')` option form the lowering step
 /// turns back into `AlterTableSpec::TableComment`. Only a statement whose
 /// whole spec list is a single `COMMENT` clause is rewritten.
+/// Index of the last non-whitespace token before `index`, if any.
+fn prev_non_trivia_token(tokens: &[TokenWithSpan], index: usize) -> Option<usize> {
+    let mut j = index;
+    while j > 0 {
+        j -= 1;
+        if !matches!(tokens[j].token, Token::Whitespace(_)) {
+            return Some(j);
+        }
+    }
+    None
+}
+
+/// Name of the CTE introduced just before an `AS` token: the identifier
+/// before it, skipping a column list `cte(col, ...)`.
+fn cte_name_before_token(tokens: &[TokenWithSpan], as_index: usize) -> Option<String> {
+    let mut j = prev_non_trivia_token(tokens, as_index)?;
+    if matches!(tokens[j].token, Token::RParen) {
+        let mut depth = 0usize;
+        loop {
+            match tokens[j].token {
+                Token::RParen => depth += 1,
+                Token::LParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j = prev_non_trivia_token(tokens, j)?;
+        }
+        j = prev_non_trivia_token(tokens, j)?;
+    }
+    let name = token_ident_value(&tokens[j].token)?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// sqlparser's MySQL dialect rejects CTE `AS MATERIALIZED|NOT MATERIALIZED`
+/// hints; drop the modifier tokens and return the hints for lowering.
+fn normalize_cte_materialized_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<(String, CteMaterialize)>) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut hints = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if token_is_unquoted_word(&tokens[i].token, "AS") {
+            let modifier = next_non_trivia_token(&tokens, i + 1);
+            let hint = if tokens
+                .get(modifier)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "MATERIALIZED"))
+            {
+                Some((CteMaterialize::Materialized, modifier))
+            } else if tokens
+                .get(modifier)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "NOT"))
+            {
+                let mat = next_non_trivia_token(&tokens, modifier + 1);
+                tokens
+                    .get(mat)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "MATERIALIZED"))
+                    .then_some((CteMaterialize::NotMaterialized, mat))
+            } else {
+                None
+            };
+            if let Some((hint, last_modifier)) = hint {
+                let paren = next_non_trivia_token(&tokens, last_modifier + 1);
+                if matches!(tokens.get(paren).map(|t| &t.token), Some(Token::LParen)) {
+                    if let Some(name) = cte_name_before_token(&tokens, i) {
+                        hints.push((name, hint));
+                    }
+                    out.push(tokens[i].clone());
+                    out.push(space_token(tokens[i].span));
+                    i = paren;
+                    continue;
+                }
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    (out, hints)
+}
+
+/// `ALTER TABLE <table> COMMENT [=] '<text>'`: sqlparser has no pure table
+/// comment spec, so rewrite the statement into the internal
+/// `SET (sealdb_table_comment = '<text>')` option form the lowering step
+/// turns back into `AlterTableSpec::TableComment`. Only a statement whose
+/// whole spec list is a single `COMMENT` clause is rewritten.
 fn normalize_alter_table_comment_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0usize;
@@ -1847,7 +1937,15 @@ fn normalize_alter_spec_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan>
 
 /// Parse SQL with the TiDB dialect after normalizing type aliases and
 /// token-level syntax extensions on the token stream.
-pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), ParserError> {
+/// Output of the tokenized parse pass: the sqlparser statements plus the
+/// side-channel flags collected by token normalization.
+pub(crate) struct ParsedStatements {
+    pub statements: Vec<Statement>,
+    pub group_by_order_seen: bool,
+    pub cte_materialize_hints: Vec<(String, CteMaterialize)>,
+}
+
+pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
     let dialect = TiDBDialect::new();
     let tokens = Tokenizer::new(&dialect, sql)
         .with_unescape(true)
@@ -1867,10 +1965,15 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), 
     let tokens = normalize_alter_table_comment_tokens(tokens);
     let tokens = normalize_alter_spec_tokens(tokens);
     let tokens = normalize_table_statement_tokens(tokens);
+    let (tokens, cte_materialize_hints) = normalize_cte_materialized_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;
-    Ok((statements, group_by_order_seen))
+    Ok(ParsedStatements {
+        statements,
+        group_by_order_seen,
+        cte_materialize_hints,
+    })
 }
 
 /// Marker optimizer hint carrying MySQL `UPDATE IGNORE` / `DELETE IGNORE` to

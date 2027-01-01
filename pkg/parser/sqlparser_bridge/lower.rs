@@ -711,7 +711,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let (rewritten, into_outfile) = rewrite_into_outfile(&rewritten);
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
     let (rewritten, explain_formats) = rewrite_explain_format(&rewritten);
-    let (rewritten, materialize_hints) = rewrite_cte_materialized(&rewritten);
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
     let (rewritten, create_checks) = extract_create_table_checks(&rewritten)?;
     let (rewritten, create_placement) = extract_create_table_placement(&rewritten)?;
@@ -755,8 +754,10 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // TiDB `FROM t AS OF TIMESTAMP <expr>` stale read (no sqlparser grammar):
     // spell it as sqlparser's `TIMESTAMP AS OF <expr>` table version.
     let rewritten = rewrite_as_of_timestamp(&rewritten, ctx);
-    let (stmts, group_by_order_seen) =
-        parse_sql_statements(&rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
+    let parsed = parse_sql_statements(&rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
+    let stmts = parsed.statements;
+    let group_by_order_seen = parsed.group_by_order_seen;
+    let materialize_hints = parsed.cte_materialize_hints;
     ctx.pending_group_by_order.set(group_by_order_seen);
     let mut ttls = ttls.into_iter();
     let mut create_affinities = create_affinities.into_iter();
@@ -5335,99 +5336,8 @@ fn lower_grantees(grantees: &[sqlparser::ast::Grantee]) -> Result<Vec<UserIdenti
     Ok(users)
 }
 
-/// sqlparser MySQL dialect does not accept `LOCK IN SHARE MODE`; rewrite
-/// it to `FOR SHARE` (same InnoDB shared lock) before parse.
-/// sqlparser's MySQL dialect rejects `AS MATERIALIZED`; strip it like
-/// PostgreSQL CTE hints and reattach the hint after lowering.
-fn rewrite_cte_materialized(sql: &str) -> (String, Vec<(String, CteMaterialize)>) {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut hints = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "AS") {
-            let after_as = skip_ws(bytes, i + 2);
-            if let Some((hint, paren)) = cte_materialize_at(bytes, after_as) {
-                if let Some(name) = cte_name_before(bytes, i) {
-                    hints.push((name, hint));
-                }
-                out.push_str("AS ");
-                i = paren;
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    (out, hints)
-}
-
-fn cte_materialize_at(bytes: &[u8], i: usize) -> Option<(CteMaterialize, usize)> {
-    if keyword_at(bytes, i, "NOT") {
-        let after_not = skip_ws(bytes, i + 3);
-        if keyword_at(bytes, after_not, "MATERIALIZED") {
-            let paren = skip_ws(bytes, after_not + "MATERIALIZED".len());
-            if paren < bytes.len() && bytes[paren] == b'(' {
-                return Some((CteMaterialize::NotMaterialized, paren));
-            }
-        }
-        return None;
-    }
-    if keyword_at(bytes, i, "MATERIALIZED") {
-        let paren = skip_ws(bytes, i + "MATERIALIZED".len());
-        if paren < bytes.len() && bytes[paren] == b'(' {
-            return Some((CteMaterialize::Materialized, paren));
-        }
-    }
-    None
-}
-
-fn cte_name_before(bytes: &[u8], mut i: usize) -> Option<String> {
-    while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-        i -= 1;
-    }
-    if i == 0 {
-        return None;
-    }
-    if bytes[i - 1] == b')' {
-        let mut depth = 0;
-        while i > 0 {
-            i -= 1;
-            match bytes[i] {
-                b')' => depth += 1,
-                b'(' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        while i > 0 && bytes[i - 1].is_ascii_whitespace() {
-            i -= 1;
-        }
-    }
-    if i == 0 {
-        return None;
-    }
-    if matches!(bytes[i - 1], b'`' | b'"' | b'\'') {
-        let q = bytes[i - 1];
-        i -= 1;
-        let end = i;
-        while i > 0 && bytes[i - 1] != q {
-            i -= 1;
-        }
-        let start = i;
-        return Some(String::from_utf8_lossy(&bytes[start..end]).into_owned());
-    }
-    let end = i;
-    while i > 0 && is_ident_byte(bytes[i - 1]) {
-        i -= 1;
-    }
-    let name = String::from_utf8_lossy(&bytes[i..end]).into_owned();
-    if name.is_empty() { None } else { Some(name) }
-}
-
+/// sqlparser's MySQL dialect rejects CTE `AS MATERIALIZED` hints; the token
+/// pass records them and they are reattached after lowering.
 fn apply_cte_materialize(stmt: &mut Statement, hints: &mut Vec<(String, CteMaterialize)>) {
     match stmt {
         Statement::Select(select) => apply_with_materialize(&mut select.with, hints),
@@ -23886,6 +23796,59 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"SHOW ENGINES".to_vec()));
+    }
+
+    #[test]
+    fn cte_materialized_normalizes_at_token_level() {
+        let stmts = parse_sql("WITH c AS MATERIALIZED (SELECT 1) SELECT * FROM c").unwrap();
+        let select = stmts[0].as_select().unwrap();
+        assert_eq!(
+            select.with.as_ref().unwrap().ctes[0].materialize,
+            CteMaterialize::Materialized
+        );
+
+        let stmts = parse_sql("WITH c AS NOT MATERIALIZED (SELECT 1) SELECT * FROM c").unwrap();
+        let select = stmts[0].as_select().unwrap();
+        assert_eq!(
+            select.with.as_ref().unwrap().ctes[0].materialize,
+            CteMaterialize::NotMaterialized
+        );
+
+        // Column list and multiple CTEs keep their respective hints.
+        let stmts = parse_sql(
+            "WITH a(x) AS MATERIALIZED (SELECT 1), b AS NOT MATERIALIZED (SELECT 2) SELECT * FROM a, b",
+        )
+        .unwrap();
+        let with = stmts[0].as_select().unwrap().with.as_ref().unwrap();
+        assert_eq!(with.ctes[0].name, "a");
+        assert_eq!(with.ctes[0].materialize, CteMaterialize::Materialized);
+        assert_eq!(with.ctes[1].name, "b");
+        assert_eq!(with.ctes[1].materialize, CteMaterialize::NotMaterialized);
+
+        // EXPLAIN carries the hint into the inner query.
+        let stmts = parse_sql("EXPLAIN WITH c AS MATERIALIZED (SELECT 1) SELECT * FROM c").unwrap();
+        let Statement::Explain(explain) = &stmts[0] else {
+            panic!("expected EXPLAIN");
+        };
+        let Statement::Select(select) = explain.stmt.as_ref() else {
+            panic!("expected EXPLAIN SELECT");
+        };
+        assert_eq!(
+            select.with.as_ref().unwrap().ctes[0].materialize,
+            CteMaterialize::Materialized
+        );
+
+        // A string literal is untouched.
+        let stmts = parse_sql("SELECT 'WITH c AS MATERIALIZED (SELECT 1)'").unwrap();
+        let select = stmts[0].as_select().unwrap();
+        assert!(select.with.is_none());
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"WITH c AS MATERIALIZED (SELECT 1)".to_vec())
+        );
     }
 
     #[test]
