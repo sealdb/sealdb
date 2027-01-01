@@ -5936,7 +5936,7 @@ fn eval_json_memberof(func: &FuncCallExpr, schema: &[String], row: &[Datum]) -> 
         return Ok(Datum::Null);
     }
     let array = json_document(func, &func.args[1], &array_datum, 2)?;
-    // `'1' MEMBER OF (…)`: the rewrite wraps the needle in
+    // `'1' MEMBER OF (…)`: lowering wraps the needle in
     // `cast('1' as json)`, which keeps a SQL string literal a JSON *string*.
     // Parsing it as a JSON document would turn it into the number 1 and match
     // a numeric array element.

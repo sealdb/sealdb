@@ -1024,8 +1024,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // TiDB `FROM t AS OF TIMESTAMP <expr>` stale read (no sqlparser grammar):
     // spell it as sqlparser's `TIMESTAMP AS OF <expr>` table version.
     let rewritten = rewrite_as_of_timestamp(&rewritten, ctx);
-    // MySQL 8 / TiDB `x MEMBER OF (json_array)` — no sqlparser grammar.
-    let rewritten = rewrite_member_of(&rewritten);
     // TiDB `TABLESAMPLE REGIONS()` has no sqlparser grammar.
     let rewritten = rewrite_tablesample(&rewritten);
     // `TRIM([BOTH|LEADING|TRAILING] FROM str)` omits the trim pattern;
@@ -8446,107 +8444,6 @@ fn scan_comment_end(sql: &str, start: usize) -> usize {
         .find('\n')
         .map(|p| start + p + 1)
         .unwrap_or(bytes.len())
-}
-
-/// Rewrite `expr MEMBER OF (json_expr)` to `json_memberof(cast(expr AS json), json_expr)`
-/// so sqlparser can lower it; EXPLAIN prints TiDB's `json_memberof(…)` shape.
-fn rewrite_member_of(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == b'`' {
-            let end = scan_quoted_end(bytes, i);
-            out.push_str(&sql[i..end]);
-            i = end;
-            continue;
-        }
-        if keyword_at(bytes, i, "MEMBER") {
-            let of = skip_ws(bytes, i + "MEMBER".len());
-            if keyword_at(bytes, of, "OF") {
-                let open = skip_ws(bytes, of + "OF".len());
-                if bytes.get(open) == Some(&b'(')
-                    && let Some(close) = matching_paren(bytes, open)
-                {
-                    // Walk back over the left operand (skip trailing ws on `out`).
-                    let left = {
-                        let trimmed = out.trim_end();
-                        let cut = trimmed.len();
-                        // Drop a wrapping `(` that opened just before MEMBER.
-                        let left_expr = if trimmed.ends_with('(') {
-                            // Keep the paren on out; left is empty sentinel —
-                            // fall through to non-rewrite.
-                            String::new()
-                        } else {
-                            // Find start of left primary: number, ident, quoted
-                            // literal, or `)`.
-                            let b = trimmed.as_bytes();
-                            let mut s = b.len();
-                            if s > 0 && b[s - 1] == b')' {
-                                // Balanced call / paren expr.
-                                let mut depth = 0i32;
-                                while s > 0 {
-                                    s -= 1;
-                                    match b[s] {
-                                        b')' => depth += 1,
-                                        b'(' => {
-                                            depth -= 1;
-                                            if depth == 0 {
-                                                break;
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                trimmed[s..].to_string()
-                            } else if s > 0 && matches!(b[s - 1], b'\'' | b'"' | b'`') {
-                                // Quoted literal / identifier: walk back to its
-                                // opening quote, honouring backslash escapes.
-                                let quote = b[s - 1];
-                                s -= 1;
-                                while s > 0 {
-                                    if b[s - 1] == quote {
-                                        let mut escapes = 0;
-                                        let mut k = s - 1;
-                                        while k > 0 && b[k - 1] == b'\\' {
-                                            escapes += 1;
-                                            k -= 1;
-                                        }
-                                        if escapes % 2 == 0 {
-                                            s -= 1;
-                                            break;
-                                        }
-                                    }
-                                    s -= 1;
-                                }
-                                trimmed[s..].to_string()
-                            } else {
-                                while s > 0 && (is_ident_byte(b[s - 1]) || b[s - 1] == b'.') {
-                                    s -= 1;
-                                }
-                                trimmed[s..].to_string()
-                            }
-                        };
-                        (cut, left_expr)
-                    };
-                    if !left.1.is_empty() {
-                        let keep_len = left.0 - left.1.len();
-                        out.truncate(keep_len);
-                        let rhs = sql[open + 1..close].trim();
-                        out.push_str("json_memberof(cast(");
-                        out.push_str(&left.1);
-                        out.push_str(" as json), ");
-                        out.push_str(rhs);
-                        out.push(')');
-                        i = close + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
 }
 
 /// Strip `AS OF TIMESTAMP <expr>` from `SET TRANSACTION …` so sqlparser can
@@ -22535,6 +22432,22 @@ fn lower_expr(expr: &Expr, ctx: &ParseContext) -> Result<ExprNode> {
                 separator: None,
             }))
         }
+        // MySQL 8 / TiDB `x MEMBER OF (json_array)`: EXPLAIN and the evaluator
+        // see TiDB's `json_memberof(cast(x AS json), array)` shape.
+        Expr::MemberOf(member_of) => Ok(ExprNode::Func(FuncCallExpr {
+            name: "json_memberof".to_string(),
+            args: vec![
+                ExprNode::Cast(FuncCastExpr {
+                    expr: Box::new(lower_expr(&member_of.value, ctx)?),
+                    target: "JSON".to_string(),
+                    json: false,
+                }),
+                lower_expr(&member_of.array, ctx)?,
+            ],
+            distinct: false,
+            order_by: Vec::new(),
+            separator: None,
+        })),
         Expr::Function(func) => lower_function(func, ctx),
         // `EXTRACT(<field> FROM <expr>)`: TiDB `builtinExtractSig`, kept as a
         // two-argument builtin so the unit survives into the evaluator.
@@ -25231,6 +25144,42 @@ mod clustered_suffix_tests {
                 if set.assignments.len() == 1
                     && set.assignments[0].name == "__sealdb_character_set__"
         ));
+    }
+}
+
+#[cfg(test)]
+mod member_of_tests {
+    use super::*;
+    use crate::ast::expressions::ExprNode;
+
+    #[test]
+    fn member_of_lowers_to_json_memberof() {
+        let stmts = parse_sql("SELECT '{\"a\":1}' MEMBER OF('{\"a\":1}')").unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("select expected")
+        };
+        let ExprNode::Func(func) = &sel.fields[0].expr else {
+            panic!("expected function, got {:?}", sel.fields[0].expr);
+        };
+        assert_eq!(func.name, "json_memberof");
+        assert_eq!(func.args.len(), 2);
+        let ExprNode::Cast(cast) = &func.args[0] else {
+            panic!("expected needle cast, got {:?}", func.args[0]);
+        };
+        assert_eq!(cast.target, "JSON");
+    }
+
+    #[test]
+    fn member_of_accepts_compound_operands() {
+        let stmts = parse_sql(
+            "SELECT a + 1 MEMBER OF (JSON_ARRAY(a, b)) FROM t WHERE NOT (a MEMBER OF (b))",
+        )
+        .unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("select expected")
+        };
+        assert!(matches!(sel.fields[0].expr, ExprNode::Func(_)));
+        assert!(sel.selection.is_some());
     }
 }
 

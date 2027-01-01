@@ -184,3 +184,13 @@
   - 扩展 `cast_charset_round_trips` 单测，断言 `CHARACTER SET`/`CHARSET` 两种写法的 `cast.target`、多值索引 `CHAR(10) CHARSET gbk ARRAY` 目标串及普通 `CAST(a AS CHAR(10))` 仍解析；内部函数命名空间拒绝用例改用仍在使用的 `__sealdb_interval`/`__sealdb_trim_both`。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -t new_character_set -s memory`（`PASS: memory=1`）及全量 `-s memory`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 19. 修复记录（2027-01-01，AU-025 部分：`MEMBER OF` 结构化解析）
+
+- **问题**：`expr MEMBER OF (json)` 在 sqlparser 0.63 已有原生文法（`Expr::MemberOf`，`Like` 优先级），但桥接仍通过 `rewrite_member_of` 全文字符扫描器手工回退左操作数并改写为 `json_memberof(cast(left AS json), rhs)`；该扫描只支持数字/标识符/引号字面量/括号调用等主表达式，`a + 1 MEMBER OF (...)` 等复合左操作数无法识别，且每条 SQL 多一次全文扫描与分配。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_member_of` 及 `parse_sql` 流水线调用；`lower_expr` 新增 `Expr::MemberOf` 分支，直接降级为 `json_memberof(cast(value AS json), array)` 函数调用（目标串 `JSON` 与既有 `cast(x AS json)` 一致），EXPLAIN 与求值器继续沿用既有 `json_memberof` 路径。
+  - `pkg/expression/evaluator.rs`：更新 `eval_json_memberof` 注释中“rewrite”措辞为 lowering。
+  - 新增 parser 单测 `member_of_lowers_to_json_memberof` 与 `member_of_accepts_compound_operands`，覆盖字符串字面量针脚/`cast` 目标串、复合左操作数、`NOT (a MEMBER OF (b))` 谓词与 `JSON_ARRAY` 右操作数。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets`；`cargo test -p sealdb-parser --lib`（111 passed）；`./tests/integrationtest/run-tests.sh -t expression/json -s memory`、`-t planner/core/casetest/pushdown/push_down -s memory`；全量 `-s memory` 与 `audit_gate.py` 见提交前验证。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
