@@ -864,8 +864,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_show_engines(&rewritten);
     let rewritten = rewrite_show_master_status(&rewritten);
     let rewritten = rewrite_show_privileges(&rewritten);
-    // MySQL/TiDB `DROP TABLES …` (plural object keyword).
-    let rewritten = rewrite_drop_tables(&rewritten);
     let rewritten = rewrite_alter_add_columns_paren(&rewritten);
     let rewritten = rewrite_rename_index(&rewritten);
     let (rewritten, explain_formats) = rewrite_explain_format(&rewritten);
@@ -4725,27 +4723,6 @@ fn decode_show_bindings(show: &mut ShowStmt) {
         show.kind = ShowStmtKind::Bindings;
         show.db_name = None;
     }
-}
-
-/// sqlparser has no `SHOW WARNINGS`; rewrite to SHOW TABLES FROM a marker schema.
-/// `DROP TABLES …` — MySQL/TiDB accept the plural object keyword.
-fn rewrite_drop_tables(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "DROP") {
-            let after = skip_ws_and_comments(bytes, i + 4);
-            if keyword_at(bytes, after, "TABLES") {
-                out.push_str(&sql[i..after]);
-                out.push_str("TABLE");
-                i = after + 6;
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
 }
 
 /// Marker put in front of a column name expanded from
@@ -25280,5 +25257,24 @@ mod next_value_for_tests {
     fn next_identifier_is_not_rewritten() {
         assert!(parse_sql("SELECT next FROM t").is_ok());
         assert!(parse_sql("SELECT next value FROM t").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod drop_tables_tests {
+    use super::*;
+
+    #[test]
+    fn plural_drop_tables_parses_as_drop_table() {
+        let tidb = parse_sql("DROP TABLES IF EXISTS t1, t2").unwrap();
+        let canonical = parse_sql("DROP TABLE IF EXISTS t1, t2").unwrap();
+        assert_eq!(format!("{tidb:?}"), format!("{canonical:?}"));
+        let tidb = parse_sql("drop tables t").unwrap();
+        let canonical = parse_sql("drop table t").unwrap();
+        assert_eq!(format!("{tidb:?}"), format!("{canonical:?}"));
+        // A statement joining the plural keyword with a name is still handled.
+        let stmts = parse_sql("SELECT 1; DROP TABLES t; SELECT 2").unwrap();
+        assert_eq!(stmts.len(), 3);
+        assert!(matches!(stmts[1], Statement::DropTable(_)));
     }
 }

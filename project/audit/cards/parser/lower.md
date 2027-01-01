@@ -263,3 +263,13 @@
   - 新增 parser 单测 `next_value_for_tests`，对比 `SELECT`/`INSERT`/`CREATE TABLE ... DEFAULT` 中 `NEXT VALUE FOR` 与 `nextval(...)` 的 lowering 结果一致（忽略投影 `orig_text`），并验证普通 `next` 标识符不被误改。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（123 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 27. 修复记录（2027-01-01，AU-025 部分：复数 `DROP TABLES` 结构化解析）
+
+- **问题**：MySQL/TiDB 接受复数对象关键字 `DROP TABLES …`，而 sqlparser 的 `parse_drop` 只认 `TABLE`；桥接通过 `rewrite_drop_tables` 逐字符扫描把 `DROP TABLES` 替换为 `DROP TABLE`，每条 SQL 多一次全文扫描与分配。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect::parse_statement` 在语句起始 token 为 `DROP` + `TABLES` 时，直接消费两个关键字并解析 `IF EXISTS`、逗号表名、`CASCADE`/`RESTRICT`/`PURGE` 与可选 `ON`，构造 `Statement::Drop { object_type: ObjectType::Table, .. }`（与 `parse_drop` 的 `DROP TABLE` 结果一致，`CASCADE`+`RESTRICT` 并存报错）。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_drop_tables` 全文扫描改写器与 `parse_sql` 流水线调用。
+  - 新增 parser 单测 `drop_tables_tests`，覆盖 `DROP TABLES IF EXISTS t1, t2` / `drop tables t` 与 `DROP TABLE` lowering 完全一致，以及多语句场景下的识别。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（124 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。

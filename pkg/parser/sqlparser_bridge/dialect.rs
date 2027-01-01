@@ -3,8 +3,8 @@ use std::any::TypeId;
 use sqlparser::ast::{
     BeginTransactionKind, BinaryOperator, CastKind, ColumnOption, ContextModifier, DataType,
     DateTimeField, Expr, ExtractSyntax, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, Interval, ObjectName, Set, SetAssignment,
-    Statement, TransactionModifier, UnaryOperator, Value,
+    FunctionArgumentList, FunctionArguments, Ident, Interval, ObjectName, ObjectType, Set,
+    SetAssignment, Statement, TransactionModifier, UnaryOperator, Value,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
@@ -48,7 +48,8 @@ use crate::ast::internal;
 ///   `ColumnOption::CharacterSet` (the spelling sqlparser only accepts as
 ///   `CHARACTER SET`);
 /// - TiDB `NEXT VALUE FOR <sequence>` parsed as the equivalent `nextval`
-///   function call.
+///   function call;
+/// - MySQL/TiDB plural `DROP TABLES …` parsed as `Statement::Drop` of tables.
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
@@ -124,6 +125,48 @@ fn parse_tidb_transaction(parser: &mut Parser) -> Option<Result<Statement, Parse
         statements: Vec::new(),
         exception: None,
         has_end_keyword: pessimistic,
+    }))
+}
+
+/// MySQL/TiDB accept the plural object keyword `DROP TABLES …`. Parse it as
+/// the equivalent `DROP TABLE` statement.
+fn parse_tidb_drop_tables(parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
+    if !(peek_unquoted_word_is(parser, "DROP") && peek_nth_unquoted_word_is(parser, 1, "TABLES")) {
+        return None;
+    }
+    parser.next_token(); // DROP
+    parser.next_token(); // TABLES
+    let if_exists = parser.parse_keywords(&[Keyword::IF, Keyword::EXISTS]);
+    let names = match parser.parse_comma_separated(|p| p.parse_object_name(false)) {
+        Ok(names) => names,
+        Err(err) => return Some(Err(err)),
+    };
+    let loc = parser.peek_token_ref().span.start;
+    let cascade = parser.parse_keyword(Keyword::CASCADE);
+    let restrict = parser.parse_keyword(Keyword::RESTRICT);
+    let purge = parser.parse_keyword(Keyword::PURGE);
+    if cascade && restrict {
+        return Some(Err(ParserError::ParserError(format!(
+            "Cannot specify both CASCADE and RESTRICT in DROP at {loc}"
+        ))));
+    }
+    let table = if parser.parse_keyword(Keyword::ON) {
+        match parser.parse_object_name(false) {
+            Ok(name) => Some(name),
+            Err(err) => return Some(Err(err)),
+        }
+    } else {
+        None
+    };
+    Some(Ok(Statement::Drop {
+        object_type: ObjectType::Table,
+        if_exists,
+        names,
+        cascade,
+        restrict,
+        purge,
+        temporary: false,
+        table,
     }))
 }
 
@@ -790,6 +833,9 @@ impl Dialect for TiDBDialect {
             return Some(statement);
         }
         if let Some(statement) = parse_tidb_set(parser) {
+            return Some(statement);
+        }
+        if let Some(statement) = parse_tidb_drop_tables(parser) {
             return Some(statement);
         }
         self.mysql.parse_statement(parser)
