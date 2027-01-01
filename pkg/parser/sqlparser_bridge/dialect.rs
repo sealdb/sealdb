@@ -54,8 +54,9 @@ use crate::ast::internal;
 /// - MySQL `UPDATE IGNORE` / `DELETE IGNORE` parsed structurally with a
 ///   marker optimizer hint carrying the ignore flag to lowering;
 /// - MySQL type aliases (`int1`…`int4`, `SERIAL`, `NATIONAL CHAR*`,
-///   `UNSIGNED|SIGNED INT` and `REAL(M,D)`) normalized at the token level
-///   after tokenization, before parsing.
+///   `UNSIGNED|SIGNED INT` and `REAL(M,D)`), `DELETE t.* FROM`, `LOCK IN
+///   SHARE MODE`, `GROUP BY … ASC|DESC`, `TABLESAMPLE …` and `\N` normalized
+///   at the token level after tokenization, before parsing.
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
@@ -296,17 +297,333 @@ fn normalize_type_alias_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan>
     out
 }
 
-/// Parse SQL with the TiDB dialect after normalizing type aliases on the
-/// token stream.
-pub(crate) fn parse_sql_statements(sql: &str) -> Result<Vec<Statement>, ParserError> {
+fn next_non_trivia_token(tokens: &[TokenWithSpan], mut index: usize) -> usize {
+    while tokens
+        .get(index)
+        .is_some_and(|token| matches!(token.token, Token::Whitespace(_)))
+    {
+        index += 1;
+    }
+    index
+}
+
+fn space_token(span: sqlparser::tokenizer::Span) -> TokenWithSpan {
+    TokenWithSpan {
+        token: Token::Whitespace(Whitespace::Space),
+        span,
+    }
+}
+
+/// MySQL `DELETE t1.*, t2.* FROM …`: sqlparser's delete target list only
+/// accepts table names, so strip the wildcard suffix from the target list.
+fn strip_delete_star_targets_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    let mut delete_targets = false;
+    let mut depth = 0i32;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            delete_targets = false;
+            depth = 0;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "DELETE") {
+                delete_targets = true;
+                depth = 0;
+            }
+        }
+        if delete_targets {
+            match &token.token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = (depth - 1).max(0),
+                _ => {}
+            }
+            if depth == 0 && token_is_unquoted_word(&token.token, "FROM") {
+                delete_targets = false;
+            } else if depth == 0
+                && matches!(token.token, Token::Period)
+                && tokens
+                    .get(i + 1)
+                    .is_some_and(|next| matches!(next.token, Token::Mul))
+            {
+                i += 2;
+                continue;
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
+/// MySQL `LOCK IN SHARE MODE` is the same shared lock as `FOR SHARE`.
+fn normalize_lock_in_share_mode_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if token_is_unquoted_word(&tokens[i].token, "LOCK") {
+            let in_index = next_non_trivia_token(&tokens, i + 1);
+            if tokens
+                .get(in_index)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "IN"))
+            {
+                let share_index = next_non_trivia_token(&tokens, in_index + 1);
+                if tokens
+                    .get(share_index)
+                    .is_some_and(|token| token_is_unquoted_word(&token.token, "SHARE"))
+                {
+                    let mode_index = next_non_trivia_token(&tokens, share_index + 1);
+                    if tokens
+                        .get(mode_index)
+                        .is_some_and(|token| token_is_unquoted_word(&token.token, "MODE"))
+                    {
+                        let span = tokens[i].span;
+                        out.push(replacement_word("FOR", &tokens[i]));
+                        out.push(space_token(span));
+                        out.push(replacement_word("SHARE", &tokens[i]));
+                        i = mode_index + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// TiDB `GROUP BY expr ASC|DESC` is a no-op; drop the ordering keyword from
+/// each group item and report whether any was seen.
+fn normalize_group_by_order_tokens(tokens: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, bool) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut depth = 0usize;
+    let mut group_by: Option<usize> = None;
+    let mut saw_group = false;
+    let mut seen = false;
+    for token in tokens {
+        match &token.token {
+            Token::LParen => {
+                depth += 1;
+                out.push(token);
+                continue;
+            }
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                if group_by.is_some_and(|start| depth < start) {
+                    group_by = None;
+                }
+                out.push(token);
+                continue;
+            }
+            Token::Whitespace(_) => {
+                out.push(token);
+                continue;
+            }
+            _ => {}
+        }
+        let mut drop_token = false;
+        if let Token::Word(word) = &token.token
+            && word.quote_style.is_none()
+        {
+            let upper = word.value.to_ascii_uppercase();
+            if let Some(start_depth) = group_by
+                && depth == start_depth
+            {
+                if upper == "ASC" || upper == "DESC" {
+                    seen = true;
+                    drop_token = true;
+                } else if matches!(
+                    upper.as_str(),
+                    "ORDER"
+                        | "HAVING"
+                        | "LIMIT"
+                        | "WINDOW"
+                        | "UNION"
+                        | "FOR"
+                        | "LOCK"
+                        | "INTO"
+                        | "PROCEDURE"
+                        | "WITH"
+                        | "GROUP"
+                ) {
+                    group_by = None;
+                }
+            }
+            if !drop_token {
+                if upper == "GROUP" {
+                    saw_group = true;
+                } else if upper == "BY" && saw_group {
+                    saw_group = false;
+                    group_by = Some(depth);
+                } else {
+                    saw_group = false;
+                }
+            }
+        }
+        if !drop_token {
+            out.push(token);
+        }
+    }
+    (out, seen)
+}
+
+/// TiDB `TABLESAMPLE`: canonicalize every form to `TABLESAMPLE ROW(<marker>
+/// ROWS)` where `0` marks `REGIONS()` and `1` marks any other method.
+fn normalize_tablesample_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len() + 8);
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if token_is_unquoted_word(&tokens[i].token, "TABLESAMPLE") {
+            let after = next_non_trivia_token(&tokens, i + 1);
+            let mut regions = false;
+            let mut end = i + 1;
+            if tokens
+                .get(after)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "REGIONS"))
+            {
+                let open = next_non_trivia_token(&tokens, after + 1);
+                if matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen)) {
+                    let close = next_non_trivia_token(&tokens, open + 1);
+                    if matches!(tokens.get(close).map(|t| &t.token), Some(Token::RParen)) {
+                        regions = true;
+                        end = close + 1;
+                    }
+                }
+            }
+            if !regions {
+                let mut k = after;
+                if matches!(
+                    tokens.get(k).map(|t| &t.token),
+                    Some(Token::Word(word))
+                        if word.quote_style.is_none()
+                            && word
+                                .value
+                                .starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                ) {
+                    k = next_non_trivia_token(&tokens, k + 1);
+                }
+                if matches!(tokens.get(k).map(|t| &t.token), Some(Token::LParen)) {
+                    let mut depth = 0i32;
+                    let mut pos = k;
+                    let mut closed = false;
+                    while pos < tokens.len() {
+                        match &tokens[pos].token {
+                            Token::LParen => depth += 1,
+                            Token::RParen => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    pos += 1;
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            Token::SemiColon => break,
+                            _ => {}
+                        }
+                        pos += 1;
+                    }
+                    end = if closed { pos } else { k };
+                } else {
+                    end = k;
+                }
+            }
+            let span = tokens[i].span;
+            out.push(replacement_word("TABLESAMPLE", &tokens[i]));
+            out.push(space_token(span));
+            out.push(replacement_word("ROW", &tokens[i]));
+            out.push(TokenWithSpan {
+                token: Token::LParen,
+                span,
+            });
+            out.push(TokenWithSpan {
+                token: Token::Number(if regions { "0" } else { "1" }.to_string(), false),
+                span,
+            });
+            out.push(space_token(span));
+            out.push(replacement_word("ROWS", &tokens[i]));
+            out.push(TokenWithSpan {
+                token: Token::RParen,
+                span,
+            });
+            i = end;
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn ident_tail_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_' || !ch.is_ascii()
+}
+
+/// MySQL `\N` (outside strings) is the NULL literal; sqlparser rejects it.
+fn normalize_backslash_null_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if matches!(tokens[i].token, Token::Backslash) {
+            let next_is_null = matches!(
+                tokens.get(i + 1).map(|t| &t.token),
+                Some(Token::Word(word))
+                    if word.quote_style.is_none()
+                        && (word.value == "N" || word.value == "n")
+            );
+            let prev_ident = i
+                .checked_sub(1)
+                .and_then(|prev| tokens.get(prev))
+                .is_some_and(|prev| match &prev.token {
+                    Token::Whitespace(_) => false,
+                    Token::Word(word) => {
+                        word.quote_style.is_none()
+                            && word.value.chars().last().is_some_and(ident_tail_char)
+                    }
+                    Token::Number(number, _) => number.chars().last().is_some_and(ident_tail_char),
+                    _ => false,
+                });
+            if next_is_null && !prev_ident {
+                out.push(replacement_word("NULL", &tokens[i]));
+                i += 2;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Parse SQL with the TiDB dialect after normalizing type aliases and
+/// token-level syntax extensions on the token stream.
+pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), ParserError> {
     let dialect = TiDBDialect::new();
     let tokens = Tokenizer::new(&dialect, sql)
         .with_unescape(true)
         .tokenize_with_location()?;
     let tokens = normalize_type_alias_tokens(tokens);
-    Parser::new(&dialect)
+    let tokens = strip_delete_star_targets_tokens(tokens);
+    let tokens = normalize_lock_in_share_mode_tokens(tokens);
+    let (tokens, group_by_order_seen) = normalize_group_by_order_tokens(tokens);
+    let tokens = normalize_tablesample_tokens(tokens);
+    let tokens = normalize_backslash_null_tokens(tokens);
+    let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
-        .parse_statements()
+        .parse_statements()?;
+    Ok((statements, group_by_order_seen))
 }
 
 /// Marker optimizer hint carrying MySQL `UPDATE IGNORE` / `DELETE IGNORE` to

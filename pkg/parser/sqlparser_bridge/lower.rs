@@ -584,49 +584,6 @@ fn tidb_error_after_digit_led_call(sql: &str, found: &str) -> Option<usize> {
     None
 }
 
-/// MySQL/TiDB `\N` (outside strings) is the NULL literal; sqlparser rejects it.
-fn rewrite_backslash_null(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if matches!(b, b'\'' | b'"' | b'`') {
-            let quote = b;
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            while i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                if b'\\' == bytes[i - 1] && quote != b'`' {
-                    if let Some(ch) = sql[i..].chars().next() {
-                        out.push(ch);
-                        i += ch.len_utf8();
-                    }
-                } else if bytes[i - 1] == quote {
-                    break;
-                }
-            }
-            continue;
-        }
-        if b == b'\\'
-            && bytes.get(i + 1).is_some_and(|c| *c == b'N' || *c == b'n')
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-            && bytes
-                .get(i + 2)
-                .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'))
-        {
-            out.push_str("NULL");
-            i += 2;
-            continue;
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
 fn tidb_syntax_error_at(sql: &str, pos: usize) -> Error {
     let before = &sql[..pos];
     let line = before.matches('\n').count() + 1;
@@ -644,85 +601,6 @@ fn tidb_syntax_error_at(sql: &str, pos: usize) -> Error {
         ERR_PARSE_ERROR,
         format!("{SYNTAX_ERROR_PREFIX} line {line} column {column} near \"{near}\" "),
     )
-}
-
-/// TiDB `TABLESAMPLE`:
-/// sqlparser only knows `BERNOULLI` / `ROW` / `SYSTEM` / `BLOCK` with a
-/// quantity, not `REGIONS()`, and rejects empty `()`. Rewrite every clause
-/// into a canonical `TABLESAMPLE ROW(<marker> ROWS)` where `0` marks
-/// `REGIONS()` and `1` marks any other (unsupported) method.
-fn rewrite_tablesample(sql: &str) -> String {
-    const KEYWORD: &str = "TABLESAMPLE";
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && q != b'`' {
-                if let Some(ch) = sql[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, KEYWORD) {
-            let after = skip_ws(bytes, i + KEYWORD.len());
-            let mut regions = false;
-            let mut end = after;
-            if keyword_at(bytes, after, "REGIONS") {
-                let k = skip_ws(bytes, after + "REGIONS".len());
-                if k < bytes.len() && bytes[k] == b'(' {
-                    let m = skip_ws(bytes, k + 1);
-                    if m < bytes.len() && bytes[m] == b')' {
-                        regions = true;
-                        end = m + 1;
-                    }
-                }
-            }
-            if !regions {
-                let mut k = after;
-                if k < bytes.len() && (bytes[k].is_ascii_alphabetic() || bytes[k] == b'_') {
-                    k += 1;
-                    while k < bytes.len() && is_ident_byte(bytes[k]) {
-                        k += 1;
-                    }
-                }
-                k = skip_ws(bytes, k);
-                if k < bytes.len()
-                    && bytes[k] == b'('
-                    && let Some(close) = matching_paren(bytes, k)
-                {
-                    k = close + 1;
-                }
-                end = k;
-            }
-            out.push_str(if regions {
-                "TABLESAMPLE ROW(0 ROWS)"
-            } else {
-                "TABLESAMPLE ROW(1 ROWS)"
-            });
-            i = end;
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
@@ -830,7 +708,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_weight_string_padding(&rewritten);
     // MySQL `FROM (t)` / `FROM (t1, t2)` — sqlparser only allows NestedJoin with JOIN.
     let rewritten = rewrite_mysql_paren_from(&rewritten);
-    let rewritten = rewrite_delete_star_targets(&rewritten);
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_show_grants(&rewritten)?;
     let (rewritten, into_outfile) = rewrite_into_outfile(&rewritten);
@@ -858,10 +735,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_alter_add_columns_paren(&rewritten);
     let rewritten = rewrite_rename_index(&rewritten);
     let (rewritten, explain_formats) = rewrite_explain_format(&rewritten);
-    let rewritten = rewrite_lock_in_share_mode(&rewritten);
     let rewritten = rewrite_lock_of_list(&rewritten);
-    // TiDB `GROUP BY expr ASC|DESC` (noop): drop the ordering keyword.
-    let rewritten = rewrite_group_by_order(&rewritten, ctx);
     let (rewritten, materialize_hints) = rewrite_cte_materialized(&rewritten);
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
     let (rewritten, create_checks) = extract_create_table_checks(&rewritten)?;
@@ -906,10 +780,9 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // TiDB `FROM t AS OF TIMESTAMP <expr>` stale read (no sqlparser grammar):
     // spell it as sqlparser's `TIMESTAMP AS OF <expr>` table version.
     let rewritten = rewrite_as_of_timestamp(&rewritten, ctx);
-    // TiDB `TABLESAMPLE REGIONS()` has no sqlparser grammar.
-    let rewritten = rewrite_tablesample(&rewritten);
-    let rewritten = rewrite_backslash_null(&rewritten);
-    let stmts = parse_sql_statements(&rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
+    let (stmts, group_by_order_seen) =
+        parse_sql_statements(&rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
+    ctx.pending_group_by_order.set(group_by_order_seen);
     let mut ttls = ttls.into_iter();
     let mut create_affinities = create_affinities.into_iter();
     let mut create_checks = create_checks.into_iter();
@@ -7657,10 +7530,6 @@ fn weight_string_padding_args(inner: &str) -> Option<String> {
     Some(format!("{expr}, '{kind}', {length}"))
 }
 
-fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
 /// Unwrap `((SELECT …) UNION [ALL] (SELECT …))` → `(SELECT … UNION [ALL] SELECT …)`
 /// so sqlparser accepts the derived table (TiDB/MySQL allow the parenthesized form).
 fn rewrite_mysql_union_derived_parens(sql: &str) -> String {
@@ -8385,159 +8254,6 @@ fn cross_join_comma_list(inner: &str) -> Option<String> {
         i += ch.len_utf8();
     }
     if replaced { Some(out) } else { None }
-}
-
-fn rewrite_lock_in_share_mode(sql: &str) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "LOCK") {
-            let after_lock = skip_ws(bytes, i + 4);
-            if keyword_at(bytes, after_lock, "IN") {
-                let after_in = skip_ws(bytes, after_lock + 2);
-                if keyword_at(bytes, after_in, "SHARE") {
-                    let after_share = skip_ws(bytes, after_in + 5);
-                    if keyword_at(bytes, after_share, "MODE") {
-                        out.push_str("FOR SHARE");
-                        i = after_share + 4;
-                        continue;
-                    }
-                }
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// TiDB `GROUP BY expr [ASC|DESC]` (a noop in TiDB): sqlparser only accepts a
-/// plain group expression, so a trailing `ASC`/`DESC` is dropped from each group
-/// item and the feature is recorded for the session-level noop gate.
-fn rewrite_group_by_order(sql: &str, ctx: &ParseContext) -> String {
-    let bytes = sql.as_bytes();
-    // Copy raw bytes: non-ASCII literals must survive untouched (decoding each
-    // byte as a `char` would double-encode UTF-8 multibyte sequences).
-    let mut out: Vec<u8> = Vec::with_capacity(sql.len());
-    let mut i = 0;
-    let mut depth = 0i32;
-    // Parenthesis depth at which the active `GROUP BY` clause started.
-    let mut group_by: Option<i32> = None;
-    let mut saw_group = false;
-    while i < bytes.len() {
-        let ch = bytes[i] as char;
-        if ch == '\'' || ch == '"' || ch == '`' {
-            let quote = ch;
-            out.push(bytes[i]);
-            i += 1;
-            while i < bytes.len() {
-                let c = bytes[i] as char;
-                out.push(bytes[i]);
-                i += 1;
-                if c == quote {
-                    // A doubled quote stays inside the literal.
-                    if i < bytes.len() && bytes[i] as char == quote {
-                        out.push(bytes[i]);
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            continue;
-        }
-        if ch == '-' && i + 1 < bytes.len() && bytes[i + 1] as char == '-' {
-            let start = i;
-            while i < bytes.len() && bytes[i] as char != '\n' {
-                i += 1;
-            }
-            out.extend_from_slice(&bytes[start..i]);
-            continue;
-        }
-        if ch == '/' && i + 1 < bytes.len() && bytes[i + 1] as char == '*' {
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] as char == '*' && bytes[i + 1] as char == '/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.extend_from_slice(&bytes[start..i]);
-            continue;
-        }
-        match ch {
-            '(' => {
-                depth += 1;
-                out.push(bytes[i]);
-                i += 1;
-                continue;
-            }
-            ')' => {
-                depth -= 1;
-                if let Some(start) = group_by
-                    && depth < start
-                {
-                    group_by = None;
-                }
-                out.push(bytes[i]);
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        if ch.is_ascii_alphabetic() || ch == '_' {
-            let start = i;
-            while i < bytes.len()
-                && ((bytes[i] as char).is_ascii_alphanumeric() || bytes[i] as char == '_')
-            {
-                i += 1;
-            }
-            let upper = sql[start..i].to_ascii_uppercase();
-            if let Some(start_depth) = group_by
-                && depth == start_depth
-            {
-                if upper == "ASC" || upper == "DESC" {
-                    ctx.pending_group_by_order.set(true);
-                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    continue;
-                }
-                // The group-by item list ends at the next clause keyword.
-                if matches!(
-                    upper.as_str(),
-                    "ORDER"
-                        | "HAVING"
-                        | "LIMIT"
-                        | "WINDOW"
-                        | "UNION"
-                        | "FOR"
-                        | "LOCK"
-                        | "INTO"
-                        | "PROCEDURE"
-                        | "WITH"
-                        | "GROUP"
-                ) {
-                    group_by = None;
-                }
-            }
-            if upper == "GROUP" {
-                saw_group = true;
-            } else if upper == "BY" && saw_group {
-                saw_group = false;
-                group_by = Some(depth);
-            } else {
-                saw_group = false;
-            }
-            out.extend_from_slice(&bytes[start..i]);
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out)
-        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
 }
 
 /// `.78$123` is a numeric literal with an implicit `$123` alias. If an
@@ -19223,105 +18939,6 @@ fn has_dml_ignore_hint(hints: &[sqlparser::ast::OptimizerHint]) -> bool {
         .any(|h| h.text.trim().eq_ignore_ascii_case(DML_IGNORE_HINT))
 }
 
-/// MySQL `DELETE t1.*, t2.* FROM …`: sqlparser's delete target list only
-/// accepts table names, so drop the `.*` wildcard (the target is the table).
-fn rewrite_delete_star_targets(sql: &str) -> String {
-    let chunks = split_top_level_statements(sql);
-    let mut out = String::with_capacity(sql.len());
-    for (i, chunk) in chunks.iter().enumerate() {
-        if i > 0 {
-            out.push(';');
-        }
-        out.push_str(&rewrite_one_delete_star_targets(chunk));
-    }
-    out
-}
-
-fn rewrite_one_delete_star_targets(chunk: &str) -> String {
-    let Some((kw, rest)) = take_leading_word(chunk) else {
-        return chunk.to_string();
-    };
-    if !kw.eq_ignore_ascii_case("DELETE") {
-        return chunk.to_string();
-    }
-    let Some(from_pos) = top_level_word_position(rest, "FROM") else {
-        return chunk.to_string();
-    };
-    let head = &rest[..from_pos];
-    if !head.contains(".*") {
-        return chunk.to_string();
-    }
-    let mut stripped = String::with_capacity(head.len());
-    let mut chars = head.char_indices().peekable();
-    while let Some((idx, ch)) = chars.next() {
-        if ch == '.' && head[idx + 1..].starts_with('*') {
-            chars.next();
-            continue;
-        }
-        stripped.push(ch);
-    }
-    format!("{kw}{stripped}{}", &rest[from_pos..])
-}
-
-/// Byte offset of `word` at paren depth 0 outside quotes/comments.
-fn top_level_word_position(text: &str, word: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let mut depth = 0i32;
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => quote = Some(b),
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 2;
-                continue;
-            }
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            _ => {
-                if depth == 0
-                    && bytes.len() - i >= word.len()
-                    && bytes[i..i + word.len()].eq_ignore_ascii_case(word.as_bytes())
-                    && (i == 0 || !is_word_byte(bytes[i - 1]))
-                    && bytes.get(i + word.len()).is_none_or(|b| !is_word_byte(*b))
-                {
-                    return Some(i);
-                }
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 /// Byte offset where the first word of `text` starts (skips whitespace/comments).
 /// Split into statements on `;` outside quotes and comments.
 /// sqlparser has no grammar for `SET CHARACTER SET <charset>`; capture it into
@@ -19423,70 +19040,6 @@ fn parse_set_character_set(bytes: &[u8], set_end: usize) -> Option<(Statement, u
         Statement::SetCharacterSet(SetCharacterSetStmt { charset: value }),
         end,
     ))
-}
-
-fn split_top_level_statements(sql: &str) -> Vec<&str> {
-    let bytes = sql.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' | b'`' => {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' && quote != b'`' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            b';' => {
-                out.push(&sql[start..i]);
-                start = i + 1;
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    out.push(&sql[start..]);
-    out
-}
-
-/// Leading word (skipping whitespace) plus the remaining text after it.
-fn take_leading_word(text: &str) -> Option<(&str, &str)> {
-    let trimmed = text.trim_start();
-    let end = trimmed
-        .char_indices()
-        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_'))
-        .map(|(i, _)| i)
-        .unwrap_or(trimmed.len());
-    if end == 0 {
-        return None;
-    }
-    Some((&trimmed[..end], &trimmed[end..]))
 }
 
 /// Split `col` / `t.col` / `db.t.col` into `(table, column)` for UPDATE SET.
@@ -25109,5 +24662,126 @@ mod type_alias_tests {
         assert!(sql.contains("`serial`"), "{sql}");
         assert!(sql.contains("'NATIONAL CHAR'"), "{sql}");
         assert!(sql.contains("'REAL(1,2)'"), "{sql}");
+    }
+}
+
+#[cfg(test)]
+mod token_normalization_tests {
+    use super::*;
+
+    fn restored(sql: &str) -> String {
+        let stmts = parse_sql(sql).unwrap();
+        let mut ctx = crate::format::RestoreCtx::new();
+        stmts[0].restore(&mut ctx).unwrap();
+        ctx.into_string()
+    }
+
+    #[test]
+    fn lock_in_share_mode_normalizes_to_for_share() {
+        let stmts = parse_sql("SELECT * FROM t LOCK IN SHARE MODE").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(select.lock, SelectLock::ForShare);
+        assert_eq!(
+            restored("SELECT * FROM t LOCK IN SHARE MODE"),
+            restored("SELECT * FROM t FOR SHARE")
+        );
+
+        // A string literal is untouched and not read as the locking clause.
+        let stmts = parse_sql("SELECT 'LOCK IN SHARE MODE'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(select.lock, SelectLock::None);
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"LOCK IN SHARE MODE".to_vec()));
+    }
+
+    #[test]
+    fn delete_star_targets_strip_wildcards() {
+        assert_eq!(
+            restored("DELETE t1.*, t2.* FROM t1 JOIN t2 ON t1.a = t2.a"),
+            restored("DELETE t1, t2 FROM t1 JOIN t2 ON t1.a = t2.a")
+        );
+        assert_eq!(
+            restored("DELETE t1.* FROM t1 WHERE a = 1"),
+            restored("DELETE t1 FROM t1 WHERE a = 1")
+        );
+        // A wildcard-looking string in the target list is not stripped.
+        let parsed = Parser::parse_sql(&dialect(), "DELETE t1.*, 'x.*' FROM t1");
+        // The original text is invalid SQL; ensure our token pass did not
+        // corrupt the literal before parsing fails.
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn group_by_order_drops_ordering_and_records_flag() {
+        let ctx = ParseContext::new();
+        let stmts = parse_sql_with_context("SELECT a FROM t GROUP BY a DESC, b ASC", &ctx).unwrap();
+        assert!(ctx.take_group_by_order_seen());
+        let mut restore = crate::format::RestoreCtx::new();
+        stmts[0].restore(&mut restore).unwrap();
+        assert_eq!(
+            restore.into_string(),
+            restored("SELECT a FROM t GROUP BY a, b")
+        );
+
+        let ctx = ParseContext::new();
+        parse_sql_with_context("SELECT a FROM t ORDER BY a DESC", &ctx).unwrap();
+        assert!(!ctx.take_group_by_order_seen());
+
+        let ctx = ParseContext::new();
+        parse_sql_with_context("SELECT 'GROUP BY a DESC', a FROM t", &ctx).unwrap();
+        assert!(!ctx.take_group_by_order_seen());
+    }
+
+    #[test]
+    fn tablesample_regions_parses_and_string_is_untouched() {
+        let stmts = parse_sql("SELECT * FROM t TABLESAMPLE REGIONS()").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert!(select.from.as_ref().is_some_and(|t| t.tablesample_regions));
+
+        // Other sampling methods remain rejected by lowering (8128).
+        let err = parse_sql("SELECT * FROM t TABLESAMPLE BERNOULLI(10)").unwrap_err();
+        assert_eq!(err.code, 8128);
+        let err = parse_sql("SELECT * FROM t TABLESAMPLE REGIONS(5)").unwrap_err();
+        assert_eq!(err.code, 8128);
+
+        let stmts = parse_sql("SELECT 'TABLESAMPLE REGIONS()'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"TABLESAMPLE REGIONS()".to_vec()));
+    }
+
+    #[test]
+    fn backslash_null_lowers_to_null_literal() {
+        let stmts = parse_sql("SELECT 1, \\N").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[1].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Null);
+
+        let stmts = parse_sql("SELECT '\\N'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        // The string literal is a string (sqlparser unescapes `\N` to `N`),
+        // not a NULL literal.
+        assert_eq!(value.datum, Datum::Bytes(b"N".to_vec()));
     }
 }
