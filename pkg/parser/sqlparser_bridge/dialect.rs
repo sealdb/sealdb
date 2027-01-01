@@ -4349,6 +4349,188 @@ fn rewrite_definer_separate_account(
     None
 }
 
+/// Strip MySQL parenthesized table refs that are not subqueries.
+/// `FROM (t)`, `FROM (t a, t2 b)`, `FROM (t JOIN t2)` → unwrapped for
+/// sqlparser, which only accepts parens around a join expression.
+fn normalize_mysql_paren_from_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if token_is_unquoted_word(&tokens[i].token, "FROM") {
+            out.push(tokens[i].clone());
+            i += 1;
+            loop {
+                let open = next_non_trivia_token(&tokens, i);
+                if !matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen)) {
+                    break;
+                }
+                let Some(close) = matching_token_paren(&tokens, open) else {
+                    break;
+                };
+                let inner = &tokens[open + 1..close];
+                // Derived table / subquery — leave parentheses alone.
+                if paren_inner_is_derived(inner) {
+                    break;
+                }
+                // A parenthesized join expression keeps its grouping: the
+                // alias/join operands inside are rewritten by the normal scan.
+                if paren_inner_has_top_level_join(inner) {
+                    out.extend_from_slice(&tokens[i..=open]);
+                    i = open + 1;
+                    break;
+                }
+                out.extend_from_slice(&tokens[i..open]);
+                // A parenthesized table list that is a JOIN operand keeps its
+                // grouping: `(t3, t4) LEFT JOIN (t1, t2)` is not the same as
+                // `t3, t4 LEFT JOIN t1, t2`. Nest it as CROSS JOINs instead.
+                // A single table needs no grouping, and sqlparser's NestedJoin
+                // requires a join inside the parens, so unwrap it.
+                if follows_join_keyword_tokens(&tokens, close + 1) {
+                    match cross_join_comma_list_tokens(inner) {
+                        Some(body) => {
+                            out.push(tokens[open].clone());
+                            out.extend(body);
+                            out.push(tokens[close].clone());
+                        }
+                        None => out.extend(inner.iter().cloned()),
+                    }
+                } else {
+                    out.extend(inner.iter().cloned());
+                }
+                i = close + 1;
+                // Continue unwrapping `((t))`.
+            }
+            continue;
+        }
+        if token_is_unquoted_word(&tokens[i].token, "JOIN") {
+            let prev = tokens[..i]
+                .iter()
+                .rev()
+                .find(|t| !matches!(t.token, Token::Whitespace(_)));
+            let is_for = prev.is_some_and(|t| token_is_unquoted_word(&t.token, "FOR"));
+            out.push(tokens[i].clone());
+            i += 1;
+            if is_for {
+                continue;
+            }
+            let open = next_non_trivia_token(&tokens, i);
+            if matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen))
+                && let Some(close) = matching_token_paren(&tokens, open)
+            {
+                let inner = &tokens[open + 1..close];
+                if !paren_inner_is_derived(inner) {
+                    // MySQL allows a table alias inside the parens
+                    // (`JOIN (t0 AS ref_1) ON …`); sqlparser only takes
+                    // the alias after the closing paren.
+                    if paren_inner_has_top_level_join(inner) {
+                        out.extend_from_slice(&tokens[i..=open]);
+                        i = open + 1;
+                        continue;
+                    }
+                    out.extend_from_slice(&tokens[i..open]);
+                    if let Some(body) = cross_join_comma_list_tokens(inner) {
+                        out.push(tokens[open].clone());
+                        out.extend(body);
+                        out.push(tokens[close].clone());
+                    } else {
+                        out.extend(inner.iter().cloned());
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+fn paren_inner_is_derived(inner: &[TokenWithSpan]) -> bool {
+    let first = next_non_trivia_token(inner, 0);
+    if inner.get(first).is_some_and(|t| {
+        ["SELECT", "WITH", "VALUES", "TABLE"]
+            .iter()
+            .any(|kw| token_is_unquoted_word(&t.token, kw))
+    }) {
+        return true;
+    }
+    top_level_keyword_tokens(inner, &["UNION"])
+}
+
+fn paren_inner_has_top_level_join(inner: &[TokenWithSpan]) -> bool {
+    top_level_keyword_tokens(inner, &["JOIN", "STRAIGHT_JOIN"])
+}
+
+fn top_level_keyword_tokens(inner: &[TokenWithSpan], keywords: &[&str]) -> bool {
+    let mut depth = 0i32;
+    for token in inner {
+        match token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            _ => {
+                if depth == 0
+                    && keywords
+                        .iter()
+                        .any(|kw| token_is_unquoted_word(&token.token, kw))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when the next token after a parenthesized table group starts a JOIN.
+fn follows_join_keyword_tokens(tokens: &[TokenWithSpan], pos: usize) -> bool {
+    let after = next_non_trivia_token(tokens, pos);
+    tokens.get(after).is_some_and(|t| {
+        [
+            "JOIN",
+            "LEFT",
+            "RIGHT",
+            "INNER",
+            "OUTER",
+            "CROSS",
+            "NATURAL",
+            "STRAIGHT_JOIN",
+        ]
+        .iter()
+        .any(|kw| token_is_unquoted_word(&t.token, kw))
+    })
+}
+
+/// Rewrite a top-level comma table list into explicit CROSS JOINs so it can be
+/// nested in parentheses: `t1, t2` → `t1 CROSS JOIN t2`. Returns `None` when
+/// the tokens have no top-level comma (single table).
+fn cross_join_comma_list_tokens(inner: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
+    let mut out = Vec::with_capacity(inner.len());
+    let mut depth = 0i32;
+    let mut replaced = false;
+    for token in inner {
+        match token.token {
+            Token::LParen => {
+                depth += 1;
+                out.push(token.clone());
+            }
+            Token::RParen => {
+                depth -= 1;
+                out.push(token.clone());
+            }
+            Token::Comma if depth == 0 => {
+                out.push(replacement_word("CROSS", token));
+                out.push(space_token(token.span));
+                out.push(replacement_word("JOIN", token));
+                replaced = true;
+            }
+            _ => out.push(token.clone()),
+        }
+    }
+    replaced.then_some(out)
+}
+
 /// Unwrap `((SELECT …) UNION [ALL] (SELECT …))` → `(SELECT … UNION [ALL] SELECT …)`
 /// so sqlparser accepts the derived table (TiDB/MySQL allow the parenthesized
 /// form). Comments/spacing between the arm parentheses and the set operator are
@@ -4609,6 +4791,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let (tokens, as_of_count) = normalize_as_of_timestamp_tokens(tokens);
     let tokens = normalize_definer_accounts_tokens(tokens);
     let tokens = normalize_mysql_union_derived_parens_tokens(tokens);
+    let tokens = normalize_mysql_paren_from_tokens(tokens);
     let (tokens, view_check_options) = normalize_view_check_option_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)

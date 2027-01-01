@@ -674,8 +674,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // Extract TiDB `TTL = expr` before the composite-interval rewrite below so
     // the stored TTL expression keeps its original unit spelling.
     let (rewritten, ttls, create_affinities) = extract_create_table_ttl(&rewritten)?;
-    // MySQL `FROM (t)` / `FROM (t1, t2)` — sqlparser only allows NestedJoin with JOIN.
-    let rewritten = rewrite_mysql_paren_from(&rewritten);
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
@@ -5248,343 +5246,6 @@ fn scan_as_of_primary(bytes: &[u8], start: usize) -> usize {
         return close + 1;
     }
     i
-}
-
-/// Strip MySQL parenthesized table refs that are not subqueries.
-/// `FROM (t)`, `FROM (t a, t2 b)`, `FROM (t JOIN t2)` → unwrapped for sqlparser.
-fn rewrite_mysql_paren_from(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut in_bt = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_sq {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            if c == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    out.push('\'');
-                    i += 2;
-                    continue;
-                }
-                in_sq = false;
-            } else if c == b'\\' && i + 1 < bytes.len() {
-                let esc = sql[i + 1..].chars().next().unwrap();
-                out.push(esc);
-                i += 1 + esc.len_utf8();
-                continue;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        if in_dq {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            if c == b'"' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                    out.push('"');
-                    i += 2;
-                    continue;
-                }
-                in_dq = false;
-            } else if c == b'\\' && i + 1 < bytes.len() {
-                let esc = sql[i + 1..].chars().next().unwrap();
-                out.push(esc);
-                i += 1 + esc.len_utf8();
-                continue;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        if in_bt {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            if c == b'`' {
-                in_bt = false;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        if c == b'\'' {
-            in_sq = true;
-            out.push('\'');
-            i += 1;
-            continue;
-        }
-        if c == b'"' {
-            in_dq = true;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if c == b'`' {
-            in_bt = true;
-            out.push('`');
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, "FROM") {
-            out.push_str(&sql[i..i + 4]);
-            i += 4;
-            // Unwrap one or more `(table-ref)` groups after FROM (not subqueries).
-            loop {
-                let after = skip_ws_and_comments(bytes, i);
-                if after >= bytes.len() || bytes[after] != b'(' {
-                    break;
-                }
-                let close = skip_balanced(bytes, after);
-                if close <= after + 1 {
-                    break;
-                }
-                let inner = sql[after + 1..close - 1].trim();
-                let inner_bytes = inner.as_bytes();
-                let start = skip_ws_and_comments(inner_bytes, 0);
-                // Derived table / subquery — leave parentheses alone.
-                if keyword_at(inner_bytes, start, "SELECT")
-                    || keyword_at(inner_bytes, start, "WITH")
-                    || keyword_at(inner_bytes, start, "VALUES")
-                    || keyword_at(inner_bytes, start, "TABLE")
-                    || top_level_union_keyword(inner)
-                {
-                    break;
-                }
-                // A parenthesized join expression keeps its grouping: the
-                // alias/join operands inside (`(t1 AS ref_0 JOIN …)`) are
-                // rewritten by the normal scan instead.
-                if top_level_join_keyword(inner) {
-                    out.push_str(&sql[i..after + 1]);
-                    i = after + 1;
-                    break;
-                }
-                // A parenthesized table list that is a JOIN operand keeps its
-                // grouping: `(t3, t4) LEFT JOIN (t1, t2)` is not the same as
-                // `t3, t4 LEFT JOIN t1, t2`. Nest it as CROSS JOINs instead.
-                // A single table needs no grouping, and sqlparser's NestedJoin
-                // requires a join inside the parens, so unwrap it.
-                if follows_join_keyword(bytes, close) {
-                    out.push_str(&sql[i..after]);
-                    match cross_join_comma_list(inner) {
-                        Some(body) => {
-                            out.push('(');
-                            out.push_str(&body);
-                            out.push(')');
-                        }
-                        None => {
-                            out.push(' ');
-                            out.push_str(inner);
-                        }
-                    }
-                    i = close;
-                    continue;
-                }
-                // Emit whitespace between FROM and unwrapped body, then body.
-                out.push_str(&sql[i..after]);
-                out.push(' ');
-                out.push_str(inner);
-                i = close;
-                // Continue unwrapping `((t))`.
-            }
-            continue;
-        }
-        if keyword_at(bytes, i, "JOIN") {
-            out.push_str(&sql[i..i + 4]);
-            i += 4;
-            if previous_word_is_for(bytes, i - 4) {
-                continue;
-            }
-            let after = skip_ws_and_comments(bytes, i);
-            if after < bytes.len() && bytes[after] == b'(' {
-                let close = skip_balanced(bytes, after);
-                if close > after + 1 {
-                    let inner = sql[after + 1..close - 1].trim();
-                    let inner_bytes = inner.as_bytes();
-                    let start = skip_ws_and_comments(inner_bytes, 0);
-                    let derived = keyword_at(inner_bytes, start, "SELECT")
-                        || keyword_at(inner_bytes, start, "WITH")
-                        || keyword_at(inner_bytes, start, "VALUES")
-                        || keyword_at(inner_bytes, start, "TABLE")
-                        || top_level_union_keyword(inner);
-                    if !derived {
-                        // MySQL allows a table alias inside the parens
-                        // (`JOIN (t0 AS ref_1) ON …`); sqlparser only takes
-                        // the alias after the closing paren.
-                        if top_level_join_keyword(inner) {
-                            out.push_str(&sql[i..after + 1]);
-                            i = after + 1;
-                            continue;
-                        }
-                        if let Some(body) = cross_join_comma_list(inner) {
-                            out.push_str(&sql[i..after]);
-                            out.push('(');
-                            out.push_str(&body);
-                            out.push(')');
-                            i = close;
-                            continue;
-                        }
-                        out.push_str(&sql[i..after]);
-                        out.push(' ');
-                        out.push_str(inner);
-                        i = close;
-                        continue;
-                    }
-                }
-            }
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// True when the identifier word immediately before `pos` (skipping whitespace)
-/// is FOR (e.g. `USE INDEX FOR JOIN (...)`).
-fn previous_word_is_for(bytes: &[u8], pos: usize) -> bool {
-    let mut end = pos;
-    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    let start = end.saturating_sub(3);
-    end >= 3 && bytes[start..end].eq_ignore_ascii_case(b"FOR")
-}
-
-/// True when the next token after a parenthesized table group starts a JOIN.
-fn follows_join_keyword(bytes: &[u8], close: usize) -> bool {
-    let after = skip_ws_and_comments(bytes, close);
-    [
-        "JOIN",
-        "LEFT",
-        "RIGHT",
-        "INNER",
-        "OUTER",
-        "CROSS",
-        "NATURAL",
-        "STRAIGHT_JOIN",
-    ]
-    .iter()
-    .any(|kw| keyword_at(bytes, after, kw))
-}
-
-/// Rewrite a top-level comma table list into explicit CROSS JOINs so it can be
-/// nested in parentheses: `t1, t2` → `t1 CROSS JOIN t2`. Returns `None` when
-/// the text has no top-level comma (single table).
-/// True when the parenthesized table group contains one of `keywords` at its
-/// top level (outside quotes, comments and nested parentheses).
-fn top_level_keyword(inner: &str, keywords: &[&str]) -> bool {
-    let bytes = inner.as_bytes();
-    let mut depth = 0i32;
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match c {
-            b'\'' | b'"' | b'`' => {
-                let quote = c;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' && quote != b'`' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        if i + 1 < bytes.len() && bytes[i + 1] == quote {
-                            i += 2;
-                            continue;
-                        }
-                        break;
-                    }
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 2;
-                continue;
-            }
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            _ => {}
-        }
-        if depth == 0 && keywords.iter().any(|kw| keyword_at(bytes, i, kw)) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-/// True when the parenthesized table group contains a JOIN at its top level,
-/// i.e. it is a join expression whose parentheses must be preserved.
-fn top_level_join_keyword(inner: &str) -> bool {
-    top_level_keyword(inner, &["JOIN", "STRAIGHT_JOIN"])
-}
-
-/// True when the parenthesized table group is a parenthesized union query
-/// expression (`((SELECT …) UNION [ALL] (SELECT …))`): its outer parentheses
-/// must stay so the token pass can unwrap the arm parentheses.
-fn top_level_union_keyword(inner: &str) -> bool {
-    top_level_keyword(inner, &["UNION"])
-}
-
-fn cross_join_comma_list(inner: &str) -> Option<String> {
-    let bytes = inner.as_bytes();
-    let mut out = String::with_capacity(inner.len() + 16);
-    let mut depth = 0i32;
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut in_bt = false;
-    let mut replaced = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        let ch = inner[i..].chars().next().unwrap();
-        if in_sq || in_dq || in_bt {
-            out.push(ch);
-            let quote = match (in_sq, in_dq, in_bt) {
-                (true, _, _) => b'\'',
-                (_, true, _) => b'"',
-                _ => b'`',
-            };
-            if c == b'\\' && !in_bt && i + 1 < bytes.len() {
-                let esc = inner[i + 1..].chars().next().unwrap();
-                out.push(esc);
-                i += 1 + esc.len_utf8();
-                continue;
-            }
-            if c == quote {
-                in_sq = false;
-                in_dq = false;
-                in_bt = false;
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        match c {
-            b'\'' => in_sq = true,
-            b'"' => in_dq = true,
-            b'`' => in_bt = true,
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            b',' if depth == 0 => {
-                out.push_str(" CROSS JOIN ");
-                replaced = true;
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    if replaced { Some(out) } else { None }
 }
 
 /// `.78$123` is a numeric literal with an implicit `$123` alias. If an
@@ -14972,7 +14633,8 @@ fn table_factor(
             let (left, joins, ctes) = lower_table_with_joins(table_with_joins, ctx)?;
             if !joins.is_empty() {
                 // Fold into a derived CTE so callers that only take one TableName
-                // still see a cross/inner product. Prefer rewrite_mysql_paren_from.
+                // still see a cross/inner product. Prefer the token-level
+                // `normalize_mysql_paren_from_tokens` pass.
                 return Err(Error::unsupported(
                     "nested join with multiple tables (use paren-from rewrite)",
                 ));
@@ -22112,6 +21774,29 @@ mod token_normalization_tests {
             panic!("expected CREATE TABLE");
         };
         assert!(create.indices.iter().all(|idx| !idx.invisible));
+    }
+
+    #[test]
+    fn mysql_paren_from_normalizes_at_token_level() {
+        for sql in [
+            "select * from (t)",
+            "select * from (t as a, t2 as b)",
+            "select * from (t as a cross join t2 as b)",
+            "select * from (t0) join t49 where true",
+            "select * from (t0) left outer join t1 on ('x')",
+            "select * from (t3, t4) left join (t1, t2) on t3.a = t1.a",
+            "select * from t1 join (t2) on t1.a = t2.a",
+            "select * from t1 use index for join (idx) join (t2) on t1.a = t2.a",
+            "select extract(year from (d)) from t",
+            "select * from ((select 4 as a) union all (select 33 as a)) tmp",
+        ] {
+            parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+        // Derived subquery parens are preserved, and strings are untouched.
+        if let Err(e) = parse_sql("select * from (select 1) x") {
+            assert!(!e.to_string().contains("joined table"), "{e}");
+        }
+        parse_sql("select 'from (t)'").unwrap();
     }
 
     #[test]
