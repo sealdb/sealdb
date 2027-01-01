@@ -128,3 +128,13 @@
   - 新增 parser 单测 `auto_random_is_structured_and_keeps_column_comment`，覆盖裸 `AUTO_RANDOM`（默认 5 bit）、`AUTO_RANDOM(3)`、`AUTO_RANDOM(4, 64)`、`/*T![auto_rand] AUTO_RANDOM(2) */`、显式 `COMMENT` 保留、restore 无 `__sealdb` 标记，以及 `ALTER TABLE MODIFY/CHANGE COLUMN` 的结构化降级。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 14. 修复记录（2027-01-01，AU-025 部分：`MOD` 中缀运算符结构化解析）
+
+- **问题**：MySQL/TiDB 的 `expr MOD expr` 中缀运算符不在 sqlparser MySQL 文法内，桥接通过 `rewrite_mod_operator` 做全文逐字符扫描把 `MOD` 改写成 `%`（还需自行维护引号状态并跳过函数形式 `MOD(a, b)`）；该扫描会把 `SELECT a AS mod` 之类别名场景误改写，且每条 SQL 多一次全文扫描与分配。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect` 覆盖 `get_next_precedence` 与 `parse_infix`，遇到未加引号的 `MOD` 时以 `Precedence::MulDivModOp`（与 `*`/`/`/`%` 同级）消费并返回 `Expr::BinaryOp { op: BinaryOperator::Modulo }`；前缀位置的 `MOD(a, b)` 仍走普通函数调用，`DIV` 等 MySQL 既有中缀行为保持委派 `MySqlDialect`。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_mod_operator` 全文改写器及 `parse_sql` 流水线调用；中缀 `MOD` 直接由 sqlparser 解析成既有的 `BinaryOperator::Modulo` → `Op::Mod`，无需额外 lowering 分支。
+  - 新增 parser 单测 `mod_operator_parse`，覆盖 `13 MOD 12`、小写/小数 `2.4 mod 1.30`、函数形式 `MOD(13, 12)`、`1 + 3 MOD 2` 优先级（低优先级加法左操作数下 `MOD` 先算）、`-13 MOD 2` 一元负号绑定、`CAST(1 AS UNSIGNED) MOD (5)` 括号右操作数。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。

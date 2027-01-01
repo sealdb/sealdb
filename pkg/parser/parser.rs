@@ -2707,3 +2707,71 @@ mod stale_read_as_of {
         );
     }
 }
+
+#[cfg(test)]
+mod mod_operator_parse {
+    use super::*;
+    use crate::ast::ExprNode;
+    use crate::opcode::Op;
+
+    fn first_expr(sql: &str) -> ExprNode {
+        let stmt = Parser::new().parse_one_stmt(sql).unwrap();
+        stmt.as_select().unwrap().fields[0].expr.clone()
+    }
+
+    #[test]
+    fn infix_mod_is_binary_modulo_operator() {
+        assert!(matches!(
+            &first_expr("SELECT 13 MOD 12"),
+            ExprNode::Binary(bin) if bin.op == Op::Mod
+        ));
+        assert!(matches!(
+            &first_expr("SELECT 2.4 mod 1.30"),
+            ExprNode::Binary(bin) if bin.op == Op::Mod
+        ));
+        // `MOD` stays an ordinary function when it starts the expression.
+        match first_expr("SELECT MOD(13, 12)") {
+            ExprNode::Func(func) => {
+                assert_eq!(func.name, "MOD");
+                assert_eq!(func.args.len(), 2);
+            }
+            other => panic!("expected MOD function, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mod_precedence_and_unary_operands() {
+        // `1 + 3 MOD 2` parses as `1 + (3 MOD 2)` (same precedence as `*`, `/`, `%`).
+        let expr = first_expr("SELECT 1 + 3 MOD 2");
+        let ExprNode::Binary(add) = &expr else {
+            panic!("expected +, got {expr:?}");
+        };
+        assert_eq!(add.op, Op::Plus);
+        assert!(matches!(
+            add.right.as_ref(),
+            ExprNode::Binary(modulo) if modulo.op == Op::Mod
+        ));
+        // `-13 MOD 2` is `(-13) MOD 2`, matching TiDB's `-13 MOD 2`.
+        let expr = first_expr("SELECT -13 MOD 2");
+        let ExprNode::Binary(modulo) = &expr else {
+            panic!("expected MOD, got {expr:?}");
+        };
+        assert_eq!(modulo.op, Op::Mod);
+        assert!(matches!(modulo.left.as_ref(), ExprNode::Unary(_)));
+        // Parenthesized right operand and a CAST on the left.
+        assert!(matches!(
+            &first_expr("SELECT CAST(1 AS UNSIGNED) MOD (5)"),
+            ExprNode::Binary(bin) if bin.op == Op::Mod
+        ));
+    }
+
+    #[test]
+    fn mod_keyword_can_still_be_a_projection_alias() {
+        let stmt = Parser::new()
+            .parse_one_stmt("SELECT a AS mod FROM t")
+            .unwrap();
+        let field = &stmt.as_select().unwrap().fields[0];
+        assert_eq!(field.as_name.as_deref(), Some("mod"));
+        assert!(matches!(&field.expr, ExprNode::Column(_)));
+    }
+}

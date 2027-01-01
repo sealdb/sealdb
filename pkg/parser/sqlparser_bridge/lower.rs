@@ -897,8 +897,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_charset_function(&rewritten);
     // MySQL `CHAR(expr USING cs)`: move the charset into a marker argument.
     let rewritten = rewrite_char_using_charset(&rewritten);
-    // MySQL `expr MOD expr` operator (sqlparser only knows the function form).
-    let rewritten = rewrite_mod_operator(&rewritten);
     // MySQL `INTERVAL(N, ...)` function: sqlparser read it as a keyword.
     let rewritten = rewrite_interval_function(&rewritten);
     // Validate temporal function fractional precision arguments on the
@@ -2760,57 +2758,6 @@ fn rewrite_integer_type_aliases(sql: &str) -> String {
             out.push_str(canonical);
             i += alias.len();
             continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Rewrite the infix `MOD` operator to `%`. The function form `MOD(a, b)`
-/// (keyword followed by `(`) is left untouched.
-fn rewrite_mod_operator(sql: &str) -> String {
-    if !sql.to_ascii_lowercase().contains("mod") {
-        return sql.to_string();
-    }
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && q != b'`' {
-                if let Some(ch) = sql[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, "MOD") {
-            let next = skip_ws(bytes, i + "MOD".len());
-            let prev_is_dot_or_ident = i > 0
-                && (bytes[i - 1].is_ascii_alphanumeric()
-                    || bytes[i - 1] == b'_'
-                    || bytes[i - 1] == b'.');
-            if !prev_is_dot_or_ident && next < bytes.len() && bytes[next] != b'(' {
-                out.push('%');
-                i += "MOD".len();
-                continue;
-            }
         }
         let ch = sql[i..].chars().next().unwrap();
         out.push(ch);

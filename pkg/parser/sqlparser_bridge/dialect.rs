@@ -1,7 +1,7 @@
 use std::any::TypeId;
 
-use sqlparser::ast::{ColumnOption, Expr, Statement};
-use sqlparser::dialect::{Dialect, MySqlDialect};
+use sqlparser::ast::{BinaryOperator, ColumnOption, Expr, Statement};
+use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
@@ -16,7 +16,9 @@ use sqlparser::tokenizer::Token;
 ///   rewrite recorded one);
 /// - TiDB column attributes `ZEROFILL`, `BINARY`, and
 ///   `AUTO_RANDOM[(shard[, range])]`, carried as structured
-///   `ColumnOption::DialectSpecific` tokens instead of comment markers.
+///   `ColumnOption::DialectSpecific` tokens instead of comment markers;
+/// - MySQL/TiDB `expr MOD expr` as the `%` `BinaryOperator::Modulo` infix
+///   operator (`MOD(a, b)` stays an ordinary function call).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
     mysql: MySqlDialect,
@@ -93,12 +95,34 @@ impl Dialect for TiDBDialect {
         self.mysql.supports_multiline_comment_hints()
     }
 
+    fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
+        // MySQL `expr MOD expr`: sqlparser only knows the `MOD(a, b)` function
+        // form and the `%` operator, so recognize the infix keyword here at the
+        // same precedence as `*`, `/` and `%`.
+        if peek_unquoted_word_is(parser, "MOD") {
+            return Some(Ok(self.prec_value(Precedence::MulDivModOp)));
+        }
+        self.mysql.get_next_precedence(parser)
+    }
+
     fn parse_infix(
         &self,
         parser: &mut Parser,
         expr: &Expr,
         precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
+        if peek_unquoted_word_is(parser, "MOD") {
+            parser.next_token();
+            let right = match parser.parse_subexpr(precedence) {
+                Ok(right) => right,
+                Err(err) => return Some(Err(err)),
+            };
+            return Some(Ok(Expr::BinaryOp {
+                left: Box::new(expr.clone()),
+                op: BinaryOperator::Modulo,
+                right: Box::new(right),
+            }));
+        }
         self.mysql.parse_infix(parser, expr, precedence)
     }
 
