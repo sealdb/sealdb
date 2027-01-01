@@ -396,3 +396,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `cte_materialized_normalizes_at_token_level` 覆盖 `AS MATERIALIZED`、`AS NOT MATERIALIZED`、列清单与多 CTE 混合、`EXPLAIN` 包裹与字符串字面量不被改写。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（144 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_explain_format`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 41. 修复记录（2027-01-01，AU-025 部分：`SELECT … INTO OUTFILE|DUMPFILE` token 级规范化）
+
+- **问题**：`rewrite_into_outfile` 用字节扫描器（含引号/注释状态机）在 SQL 文本中查找首语句 `SELECT` 后的 `INTO OUTFILE|DUMPFILE '<path>'`，截取前后文本再拼接并返回布尔标志；不区分字符串/注释、不限制括号深度与语句边界，且返回的标志与语句队列的消费顺序松散耦合。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_into_outfile_tokens`，仅当首个有效 token 为未加引号 `SELECT` 时，在括号深度 0 且首语句 `;` 之前识别 `INTO` + `OUTFILE|DUMPFILE` + 字符串字面量 token，删除该子句 token 并返回标志；`ParsedStatements` 增加 `into_outfile` 字段，由 `parse_sql_statements` 一并返回。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_into_outfile` 与流水线调用，lowering 改用 `parsed.into_outfile`；`SelectStmt` / `SetOpr` 首臂的标志赋值逻辑不变。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `into_outfile_normalizes_at_token_level` 覆盖尾随子句、`INTO` 位于 `FROM` 之前并保留 `WHERE`、块注释内关键字不计入、字符串字面量不被改写。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（145 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_explain_format`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。

@@ -708,7 +708,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_mysql_paren_from(&rewritten);
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_show_grants(&rewritten)?;
-    let (rewritten, into_outfile) = rewrite_into_outfile(&rewritten);
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
     let (rewritten, explain_formats) = rewrite_explain_format(&rewritten);
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
@@ -779,7 +778,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let mut begin_as_of = begin_as_of.into_iter();
     let mut materialize_hints = materialize_hints;
     let mut out = Vec::new();
-    let mut into_outfile = into_outfile;
+    let mut into_outfile = parsed.into_outfile;
     for stmt in &stmts {
         let mut lowered = lower_statement(stmt, ctx)?;
         if into_outfile {
@@ -4872,63 +4871,6 @@ fn decode_show_index(show: &mut ShowStmt) {
 /// sqlparser rejects MySQL `SELECT … INTO OUTFILE|DUMPFILE 'path'`. Strip the
 /// clause so parsing succeeds and report whether the lowered statement must
 /// require the `FILE` privilege before executing anything.
-fn rewrite_into_outfile(sql: &str) -> (String, bool) {
-    let bytes = sql.as_bytes();
-    let first = skip_ws_and_comments(bytes, 0);
-    if !keyword_at(bytes, first, "SELECT") {
-        return (sql.to_string(), false);
-    }
-    let mut i = first;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' | b'`' => {
-                i = skip_quoted(bytes, i);
-                continue;
-            }
-            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-                continue;
-            }
-            _ => {}
-        }
-        if keyword_at(bytes, i, "INTO") {
-            let after_into = skip_ws(bytes, i + "INTO".len());
-            let kw_len = if keyword_at(bytes, after_into, "OUTFILE") {
-                "OUTFILE".len()
-            } else if keyword_at(bytes, after_into, "DUMPFILE") {
-                "DUMPFILE".len()
-            } else {
-                0
-            };
-            if kw_len > 0 {
-                let after_kw = skip_ws(bytes, after_into + kw_len);
-                if after_kw < bytes.len() && (bytes[after_kw] == b'\'' || bytes[after_kw] == b'"') {
-                    let end = skip_quoted(bytes, after_kw);
-                    let head = sql[..i].trim_end();
-                    let tail = sql[end..].trim_start();
-                    let tail = tail.strip_prefix(';').unwrap_or(tail).trim_start();
-                    if tail.is_empty() {
-                        return (head.to_string(), true);
-                    }
-                    return (format!("{head} {tail}"), true);
-                }
-            }
-        }
-        i += 1;
-    }
-    (sql.to_string(), false)
-}
-
 fn rewrite_show_grants(sql: &str) -> Result<String> {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len());
@@ -23796,6 +23738,43 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"SHOW ENGINES".to_vec()));
+    }
+
+    #[test]
+    fn into_outfile_normalizes_at_token_level() {
+        let stmts = parse_sql("SELECT * FROM t INTO OUTFILE '/tmp/out'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert!(select.into_outfile);
+        assert!(select.from.is_some());
+
+        // The clause may precede `FROM` and keep trailing tokens.
+        let stmts = parse_sql("SELECT * INTO DUMPFILE 'f' FROM t WHERE a = 1").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert!(select.into_outfile);
+        assert!(select.from.is_some());
+        assert!(select.selection.is_some());
+
+        // Comments and a second statement's outfile are not confused.
+        let stmts = parse_sql("SELECT 1 /* INTO OUTFILE 'x' */").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert!(!select.into_outfile);
+
+        // A quoted occurrence is an ordinary string, not the outfile clause.
+        let stmts = parse_sql("SELECT 'INTO OUTFILE ''x'''").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert!(!select.into_outfile);
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"INTO OUTFILE 'x'".to_vec()));
     }
 
     #[test]

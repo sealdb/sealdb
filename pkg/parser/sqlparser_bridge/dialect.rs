@@ -1609,11 +1609,6 @@ fn push_marked_rename_column(
     out.push(word(new, Some('`')));
 }
 
-/// `ALTER TABLE <table> COMMENT [=] '<text>'`: sqlparser has no pure table
-/// comment spec, so rewrite the statement into the internal
-/// `SET (sealdb_table_comment = '<text>')` option form the lowering step
-/// turns back into `AlterTableSpec::TableComment`. Only a statement whose
-/// whole spec list is a single `COMMENT` clause is rewritten.
 /// Index of the last non-whitespace token before `index`, if any.
 fn prev_non_trivia_token(tokens: &[TokenWithSpan], index: usize) -> Option<usize> {
     let mut j = index;
@@ -1696,6 +1691,50 @@ fn normalize_cte_materialized_tokens(
         i += 1;
     }
     (out, hints)
+}
+
+/// MySQL `SELECT … INTO OUTFILE|DUMPFILE '<path>'`: sqlparser has no grammar
+/// for the clause, so drop `INTO OUTFILE <path>` from the token stream and
+/// report the flag for lowering. Only a statement starting with `SELECT` is
+/// considered.
+fn normalize_into_outfile_tokens(tokens: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, bool) {
+    let first = next_non_trivia_token(&tokens, 0);
+    if !tokens
+        .get(first)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "SELECT"))
+    {
+        return (tokens, false);
+    }
+    let mut depth = 0i32;
+    let mut i = first + 1;
+    while i < tokens.len() {
+        match &tokens[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::SemiColon if depth == 0 => break,
+            _ => {}
+        }
+        if depth == 0
+            && token_is_unquoted_word(&tokens[i].token, "INTO")
+            && let kw = next_non_trivia_token(&tokens, i + 1)
+            && tokens.get(kw).is_some_and(|t| {
+                token_is_unquoted_word(&t.token, "OUTFILE")
+                    || token_is_unquoted_word(&t.token, "DUMPFILE")
+            })
+            && let path = next_non_trivia_token(&tokens, kw + 1)
+            && matches!(
+                tokens.get(path).map(|t| &t.token),
+                Some(Token::SingleQuotedString(_) | Token::DoubleQuotedString(_))
+            )
+        {
+            let mut out = Vec::with_capacity(tokens.len());
+            out.extend_from_slice(&tokens[..i]);
+            out.extend_from_slice(&tokens[path + 1..]);
+            return (out, true);
+        }
+        i += 1;
+    }
+    (tokens, false)
 }
 
 /// `ALTER TABLE <table> COMMENT [=] '<text>'`: sqlparser has no pure table
@@ -1943,6 +1982,7 @@ pub(crate) struct ParsedStatements {
     pub statements: Vec<Statement>,
     pub group_by_order_seen: bool,
     pub cte_materialize_hints: Vec<(String, CteMaterialize)>,
+    pub into_outfile: bool,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -1965,6 +2005,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_alter_table_comment_tokens(tokens);
     let tokens = normalize_alter_spec_tokens(tokens);
     let tokens = normalize_table_statement_tokens(tokens);
+    let (tokens, into_outfile) = normalize_into_outfile_tokens(tokens);
     let (tokens, cte_materialize_hints) = normalize_cte_materialized_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
@@ -1973,6 +2014,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         statements,
         group_by_order_seen,
         cte_materialize_hints,
+        into_outfile,
     })
 }
 
