@@ -212,3 +212,13 @@
   - 将 `clustered_suffix_tests::temp_index_hint_for` 改为 `index_hint_for_clause_parses_natively`，校验 `USE INDEX FOR JOIN`、`FORCE INDEX FOR ORDER BY`、`IGNORE INDEX FOR GROUP BY` 的索引列表/标志、`SelectStmt.text` 保留 `FOR ...` 子句，以及空列表、`KEY` 形式与 JOIN 两侧提示均可解析。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（115 passed）；`./tests/integrationtest/run-tests.sh -t executor/executor -s memory`；全量 `-s memory` 与 `audit_gate.py` 见提交前验证。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 22. 修复记录（2027-01-01，AU-025 部分：MySQL 二进制字面量结构化解析）
+
+- **问题**：MySQL/TiDB 二进制字面量 `0b101` 不在 sqlparser 词法/值文法内；MySQL 方言开启 `supports_numeric_prefix` 后 tokenizer 会把它折叠成数字开头的 `Word`（按列名处理），桥接因此通过 `rewrite_mysql_bit_literals` 全文扫描把所有 `0b…`/`0B…` 改写成左补齐后的 `X'05'`，每条 SQL 多一次全文扫描与分配，且 `parse_expr` 直接调用 sqlparser 时无法使用该改写。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect::parse_prefix` 识别未加引号的 `Word` 形态 `0b[01]+`/`0B[01]+`（1–128 位），消费 token 并直接返回等值字节对齐的 `Expr::Value(Value::HexStringLiteral(hex))`（与 `X'05'` 的 `Datum::Bit` 字节语义一致）；位数/字符不合法时回退原路径；`parse_expr` 与表达式上下文（SET/INSERT 等）自动生效。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_mysql_bit_literals`、`bit_string_hex` 及 `parse_sql` 流水线调用；`ENUM`/`SET` 成员内的 `0b…` 继续由 `rewrite_enum_set_bit_members` 独立处理且字节结果等价。
+  - 新增 parser 单测 `mysql_bit_literal_tests::binary_literals_parse_structurally_as_bits` 与 `binary_literal_expressions_lower_and_other_uses`，覆盖 `0b`/`0B`、1 位、字节对齐、128 位上界、`SELECT` 表达式降级、字符串内不误改、SET/INSERT 路径。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（116 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。

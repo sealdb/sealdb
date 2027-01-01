@@ -35,7 +35,9 @@ use crate::ast::internal;
 /// - MySQL `CAST(expr AS CHAR[(_)] [CHARSET|CHARACTER SET] cs [ARRAY])` as an
 ///   `Expr::Cast` whose `DataType::Custom` carries the target charset;
 /// - MySQL `TRIM([BOTH|LEADING|TRAILING] FROM <expr>)` with the default
-///   single-space trim pattern filled in as `Expr::Trim`.
+///   single-space trim pattern filled in as `Expr::Trim`;
+/// - MySQL binary literals (`0b101`) parsed as the equivalent byte-aligned
+///   `Value::HexStringLiteral` instead of being treated as identifiers.
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
@@ -60,6 +62,31 @@ fn peek_unquoted_word_is(parser: &Parser, expected: &str) -> bool {
         Token::Word(word)
             if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(expected)
     )
+}
+
+/// Convert a MySQL binary literal word (`0b101`) to the hex digits of its
+/// byte-aligned value (`"05"`), matching the raw bytes of `X'05'`.
+fn mysql_bit_literal_hex(word: &str) -> Option<String> {
+    let bits = word
+        .strip_prefix("0b")
+        .or_else(|| word.strip_prefix("0B"))?;
+    if bits.is_empty() || bits.len() > 128 || !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
+        return None;
+    }
+    let pad = (8 - bits.len() % 8) % 8;
+    let mut hex = String::with_capacity((bits.len() + pad) / 4);
+    let mut nibble = 0u8;
+    let mut count = 0;
+    for bit in std::iter::repeat_n('0', pad).chain(bits.chars()) {
+        nibble = (nibble << 1) | u8::from(bit == '1');
+        count += 1;
+        if count == 4 {
+            hex.push(char::from_digit(u32::from(nibble), 16)?);
+            nibble = 0;
+            count = 0;
+        }
+    }
+    Some(hex)
 }
 
 /// Index (relative to the current token, which must be the `(`) of the token
@@ -553,6 +580,19 @@ impl Dialect for TiDBDialect {
             && trim_missing_pattern_ahead(parser)
         {
             return Some(parse_trim_missing_pattern(parser));
+        }
+        // MySQL binary literal `0b101`: sqlparser's tokenizer folds it into a
+        // digit-prefixed Word (MySQL identifiers may start with digits).
+        let bit_literal = match &parser.peek_token_ref().token {
+            Token::Word(word) if word.quote_style.is_none() => mysql_bit_literal_hex(&word.value),
+            _ => None,
+        };
+        if let Some(hex) = bit_literal {
+            let span = parser.peek_token_ref().span;
+            parser.next_token();
+            return Some(Ok(Expr::Value(
+                Value::HexStringLiteral(hex).with_span(span),
+            )));
         }
         self.mysql.parse_prefix(parser)
     }

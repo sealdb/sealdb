@@ -789,9 +789,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_national_types(&rewritten);
     // TiDB `REAL(M,D)` is `DOUBLE(M,D)`; sqlparser's `REAL` takes no precision.
     let rewritten = rewrite_real_type_precision(&rewritten);
-    // MySQL binary literal `0b101`: sqlparser only knows `0x…`, so spell the
-    // bit string as the equivalent hex byte literal.
-    let rewritten = rewrite_mysql_bit_literals(&rewritten);
     // MySQL column `CHARSET gbk`: sqlparser's column option is `CHARACTER SET`.
     let rewritten = rewrite_mysql_column_charset(&rewritten);
     // Validate temporal function fractional precision arguments on the
@@ -2847,76 +2844,6 @@ fn rewrite_real_type_precision(sql: &str) -> String {
 /// Identifier byte, used to tell a type keyword from part of a longer word.
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
-/// MySQL binary literal `0b101` → `X'05'`: the bit string is a binary string
-/// left-padded to whole bytes, which the hex literal spells exactly. sqlparser
-/// only tokenizes `0x…` numerics, so `0b101` would otherwise reach the planner
-/// as a column name.
-fn rewrite_mysql_bit_literals(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            let quote = bytes[i];
-            out.push(quote as char);
-            i += 1;
-            while i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                if ch == quote as char {
-                    break;
-                }
-            }
-            continue;
-        }
-        let ident_before = i > 0 && is_ident_char(bytes[i - 1]);
-        if !ident_before && bytes[i] == b'0' && matches!(bytes.get(i + 1), Some(b'b') | Some(b'B'))
-        {
-            let start = i + 2;
-            let mut end = start;
-            while end < bytes.len() && matches!(bytes[end], b'0' | b'1') {
-                end += 1;
-            }
-            if end > start && !is_ident_char(bytes.get(end).copied().unwrap_or(b' ')) {
-                let bits = &sql[start..end];
-                if let Some(hex) = bit_string_hex(bits) {
-                    out.push_str("X'");
-                    out.push_str(&hex);
-                    out.push('\'');
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// `0100` → `"04"` (left-pad to whole bytes, then one hex pair per byte).
-fn bit_string_hex(bits: &str) -> Option<String> {
-    if bits.len() > 128 {
-        return None;
-    }
-    let pad = (8 - bits.len() % 8) % 8;
-    let mut hex = String::with_capacity((bits.len() + pad) / 4);
-    let mut nibble = 0u8;
-    let mut count = 0;
-    for bit in std::iter::repeat_n('0', pad).chain(bits.chars()) {
-        nibble = (nibble << 1) | u8::from(bit == '1');
-        count += 1;
-        if count == 4 {
-            hex.push(char::from_digit(u32::from(nibble), 16)?);
-            nibble = 0;
-            count = 0;
-        }
-    }
-    Some(hex)
 }
 
 /// Rewrite `enum(b'10101')` / `set(0b101)` members: TiDB treats the bit
@@ -24626,6 +24553,55 @@ mod hex_literal_tests {
             ExprNode::Value(v) => assert_eq!(v.datum, Datum::Bit(vec![0x80])),
             other => panic!("unexpected {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod mysql_bit_literal_tests {
+    use super::*;
+    use crate::ast::expressions::ExprNode;
+
+    #[test]
+    fn binary_literals_parse_structurally_as_bits() {
+        for (sql, expected) in [
+            ("0b101", vec![0x05]),
+            ("0B01000001", vec![0x41]),
+            ("0b1", vec![0x01]),
+            ("0b00000001", vec![0x01]),
+        ] {
+            let expr = parse_expr(sql).unwrap();
+            let ExprNode::Value(v) = expr else {
+                panic!("{sql}: expected value, got {expr:?}");
+            };
+            assert_eq!(v.datum, Datum::Bit(expected), "{sql}");
+        }
+        let max = format!("0b{}", "1".repeat(128));
+        let expr = parse_expr(&max).unwrap();
+        let ExprNode::Value(v) = expr else {
+            panic!("expected value, got {expr:?}");
+        };
+        assert_eq!(v.datum, Datum::Bit(vec![0xff; 16]));
+    }
+
+    #[test]
+    fn binary_literal_expressions_lower_and_other_uses() {
+        let stmts = parse_sql("SELECT 0b01 + 1, 0b01000001 = \"A\"").unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("select expected");
+        };
+        assert_eq!(sel.fields.len(), 2);
+        assert!(matches!(sel.fields[0].expr, ExprNode::Binary(_)));
+        assert!(sel.text.contains("X'01' + 1"), "{}", sel.text);
+
+        // The literal stays untouched inside a string.
+        let ExprNode::Value(v) = parse_expr("'0b101'").unwrap() else {
+            panic!("expected value");
+        };
+        assert_eq!(v.datum, Datum::Bytes(b"0b101".to_vec()));
+
+        // Variable assignment and INSERT value paths parse through expressions.
+        parse_sql("SET @a = 0b11000100110101").unwrap();
+        parse_sql("INSERT INTO t VALUES (0b10)").unwrap();
     }
 }
 
