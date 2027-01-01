@@ -623,6 +623,10 @@ pub(crate) const SHOW_CREATE_DB_SCHEMA: &str = "__sealdb_db__";
 pub(crate) const SHOW_INDEX_SCHEMA: &str = "__sealdb_index__";
 pub(crate) const SHOW_BINDINGS_SCHEMA: &str = "__sealdb_bindings__";
 pub(crate) const DESC_COL_MARKER: &str = "__sealdb_desc_col__";
+/// Marker put in front of a column name expanded from
+/// `ADD COLUMN IF NOT EXISTS …`: sqlparser's MySQL dialect drops the clause, so
+/// the rewrite carries it to `lower_alter_spec` through the name.
+pub(crate) const ADD_COLUMN_IF_NOT_EXISTS_MARKER: &str = "__sealdb_add_if_not_exists__";
 
 pub(crate) const SHOW_WARNINGS_SCHEMA: &str = "__sealdb_warnings__";
 pub(crate) const SHOW_ERRORS_SCHEMA: &str = "__sealdb_errors__";
@@ -1037,6 +1041,230 @@ fn normalize_describe_column_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWith
     out
 }
 
+/// Prefix `ADD COLUMN IF NOT EXISTS`'s marker onto the column name token,
+/// preserving its quoting style. Returns `None` when the token is not an
+/// identifier-like token.
+fn mark_add_column_name(token: &TokenWithSpan, marker: &str) -> Option<TokenWithSpan> {
+    match &token.token {
+        Token::Word(word) => {
+            let value = format!("{marker}{}", word.value);
+            Some(TokenWithSpan {
+                token: Token::make_word(&value, word.quote_style),
+                span: token.span,
+            })
+        }
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => {
+            let value = format!("{marker}{value}");
+            Some(TokenWithSpan {
+                token: Token::make_word(&value, Some('`')),
+                span: token.span,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Emit one expanded `ADD [COLUMN] <definition>` part of a parenthesized
+/// `ALTER TABLE … ADD COLUMN (…)` list.
+fn push_add_column_part(
+    out: &mut Vec<TokenWithSpan>,
+    part: &[TokenWithSpan],
+    add_token: &TokenWithSpan,
+    column_token: &TokenWithSpan,
+    index_def: bool,
+    if_not_exists: bool,
+) {
+    out.push(replacement_word("ADD", add_token));
+    out.push(space_token(add_token.span));
+    if !index_def {
+        out.push(replacement_word("COLUMN", column_token));
+        out.push(space_token(add_token.span));
+    }
+    let Some(first) = part
+        .iter()
+        .position(|t| !matches!(t.token, Token::Whitespace(_)))
+    else {
+        out.extend(part.iter().cloned());
+        return;
+    };
+    out.extend(part[..first].iter().cloned());
+    if if_not_exists
+        && !index_def
+        && let Some(marked) = mark_add_column_name(&part[first], ADD_COLUMN_IF_NOT_EXISTS_MARKER)
+    {
+        out.push(marked);
+        out.extend(part[first + 1..].iter().cloned());
+        return;
+    }
+    out.extend(part[first..].iter().cloned());
+}
+
+/// MySQL `ALTER TABLE t ADD COLUMN (c1 def, c2 def)` and `ADD COLUMN IF NOT
+/// EXISTS …`: sqlparser only knows the single-column form and its MySQL dialect
+/// drops `IF NOT EXISTS`. Normalize both on the token stream:
+/// - expand a parenthesized definition list into one `ADD COLUMN`/`ADD` per
+///   definition, marking each column name when `IF NOT EXISTS` was present;
+/// - drop `IF NOT EXISTS` from `ADD COLUMN IF NOT EXISTS <def>` and mark the
+///   column name so `lower_alter_spec` restores the flag.
+fn normalize_alter_add_columns_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    const INDEX_DEFS: &[&str] = &[
+        "INDEX",
+        "KEY",
+        "UNIQUE",
+        "PRIMARY",
+        "FULLTEXT",
+        "SPATIAL",
+        "CONSTRAINT",
+        "FOREIGN",
+        "CHECK",
+    ];
+    let mut out = Vec::with_capacity(tokens.len() + 16);
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    let mut in_alter = false;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            in_alter = false;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            in_alter = token_is_unquoted_word(&token.token, "ALTER");
+        }
+        if !in_alter || !token_is_unquoted_word(&token.token, "ADD") {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        let after_add = next_non_trivia_token(&tokens, i + 1);
+        if !tokens
+            .get(after_add)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "COLUMN"))
+        {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        let mut open = next_non_trivia_token(&tokens, after_add + 1);
+        let mut if_not_exists = false;
+        if tokens
+            .get(open)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "IF"))
+        {
+            let not = next_non_trivia_token(&tokens, open + 1);
+            if tokens
+                .get(not)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "NOT"))
+            {
+                let exists = next_non_trivia_token(&tokens, not + 1);
+                if tokens
+                    .get(exists)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "EXISTS"))
+                {
+                    if_not_exists = true;
+                    open = next_non_trivia_token(&tokens, exists + 1);
+                }
+            }
+        }
+        if tokens
+            .get(open)
+            .is_some_and(|t| matches!(t.token, Token::LParen))
+        {
+            let mut depth = 0usize;
+            let mut close = None;
+            let mut j = open;
+            while j < tokens.len() {
+                match tokens[j].token {
+                    Token::LParen => depth += 1,
+                    Token::RParen => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            close = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            let Some(close) = close else {
+                out.push(token.clone());
+                i += 1;
+                continue;
+            };
+            let body = &tokens[open + 1..close];
+            let mut parts: Vec<&[TokenWithSpan]> = Vec::new();
+            let mut start = 0usize;
+            depth = 0;
+            for (k, part_token) in body.iter().enumerate() {
+                match part_token.token {
+                    Token::LParen => depth += 1,
+                    Token::RParen => depth = depth.saturating_sub(1),
+                    Token::Comma if depth == 0 => {
+                        parts.push(&body[start..k]);
+                        start = k + 1;
+                    }
+                    _ => {}
+                }
+            }
+            parts.push(&body[start..]);
+            for (pos, part) in parts.iter().enumerate() {
+                if pos > 0 {
+                    out.push(TokenWithSpan {
+                        token: Token::Comma,
+                        span: token.span,
+                    });
+                    out.push(space_token(token.span));
+                }
+                let first = part
+                    .iter()
+                    .position(|t| !matches!(t.token, Token::Whitespace(_)));
+                let index_def = first.is_some_and(|idx| match &part[idx].token {
+                    Token::Word(word) if word.quote_style.is_none() => INDEX_DEFS
+                        .iter()
+                        .any(|kw| word.value.eq_ignore_ascii_case(kw)),
+                    _ => false,
+                });
+                push_add_column_part(
+                    &mut out,
+                    part,
+                    token,
+                    &tokens[after_add],
+                    index_def,
+                    if_not_exists,
+                );
+            }
+            i = close + 1;
+            continue;
+        }
+        if if_not_exists
+            && tokens.get(open).is_some()
+            && let Some(marked) =
+                mark_add_column_name(&tokens[open], ADD_COLUMN_IF_NOT_EXISTS_MARKER)
+        {
+            out.push(replacement_word("ADD", token));
+            out.push(space_token(token.span));
+            out.push(replacement_word("COLUMN", &tokens[after_add]));
+            out.push(space_token(token.span));
+            out.push(marked);
+            i = open + 1;
+            continue;
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
 /// `FOR UPDATE|SHARE OF t1, t2`: sqlparser only accepts a single object name
 /// after `OF`. Encode a comma-separated target list into one quoted identifier
 /// marker that lowering expands back. A single target is left untouched (it
@@ -1311,6 +1539,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), 
     let tokens = normalize_show_catalog_tokens(tokens);
     let tokens = normalize_show_extended_tokens(tokens);
     let tokens = normalize_describe_column_tokens(tokens);
+    let tokens = normalize_alter_add_columns_tokens(tokens);
     let tokens = normalize_lock_of_list_tokens(tokens);
     let tokens = normalize_alter_spec_tokens(tokens);
     let statements = Parser::new(&dialect)

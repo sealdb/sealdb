@@ -346,3 +346,13 @@
   - 扩展 parser 单测：`show_catalog_statements_decode_kinds` 增加 `SHOW BINDINGS` 及 `WHERE` 过滤；新增 `show_extended_and_describe_normalize_at_token_level` 覆盖 `SHOW CREATE DATABASE|SCHEMA`、四种 `SHOW INDEX|INDEXES|KEYS` 目标（含限定名）、三种 `DESC|DESCRIBE|EXPLAIN tbl col`（含限定名与反引号）、`DESC TABLE t` 仍为 EXPLAIN 以及字符串字面量不被改写。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（139 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_table_statements`、`rewrite_alter_add_columns_paren` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 36. 修复记录（2027-01-01，AU-025 部分：`ADD COLUMN (…)` 与 `IF NOT EXISTS` token 级规范化）
+
+- **问题**：`rewrite_alter_add_columns_paren` 用字节扫描器 + `matching_paren`/`split_top_level_commas` 在 SQL 文本中查找 `ADD COLUMN`，展开 `ADD COLUMN (c1 def, c2 def)` 列表并把 `ADD COLUMN IF NOT EXISTS` 的 `IF NOT EXISTS` 子句改写为列名前缀标记；不区分字符串/注释、未限制 `ALTER` 语句上下文，且标记直接拼在文本列名前（带引号列名会被错误拆分）。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_alter_add_columns_tokens`，仅在语句起始为 `ALTER` 的 token 流中识别 `ADD COLUMN [IF NOT EXISTS]`：括号定义列表按顶层逗号（含 `Token::LParen`/`RParen` 深度）拆分为逐个 `ADD COLUMN`/`ADD`（索引/约束定义保留 `ADD`），每个列定义若带 `IF NOT EXISTS` 则在首个标识符 token 上附加 `ADD_COLUMN_IF_NOT_EXISTS_MARKER`（保留原引号风格与 Span）；非括号形式删除 `IF NOT EXISTS` 并同样标记列名（修复带引号列名场景）。`ADD_COLUMN_IF_NOT_EXISTS_MARKER` 常量迁入 `dialect.rs` 以 `pub(crate)` 共享。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_alter_add_columns_paren`、`split_top_level_commas` 及流水线调用，改为共享常量；`lower_alter_spec` 的列名标记解码保持不变。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `alter_add_columns_normalize_at_token_level` 覆盖括号混合列/索引/主键定义列表、`ADD COLUMN IF NOT EXISTS` 单列（含反引号列名）与括号列表、以及字符串字面量不被改写。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（140 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_table_statements`、`rewrite_explain_format` 等）、会话态线程局部广播与 34k 行单体仍 open。

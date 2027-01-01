@@ -1,10 +1,11 @@
 use super::dialect::{
-    ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, DESC_COL_MARKER, DML_IGNORE_HINT, LOCK_OF_MARKER,
-    LOCK_OF_SEP, RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA,
-    SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA, SHOW_INDEX_SCHEMA,
-    SHOW_MASTER_STATUS_SCHEMA, SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA,
-    SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA,
-    SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect, parse_sql_statements, starts_statement,
+    ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, DESC_COL_MARKER,
+    DML_IGNORE_HINT, LOCK_OF_MARKER, LOCK_OF_SEP, RENAME_INDEX_MARKER, RENAME_INDEX_SEP,
+    SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA,
+    SHOW_ERRORS_SCHEMA, SHOW_INDEX_SCHEMA, SHOW_MASTER_STATUS_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
+    SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA,
+    SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect,
+    parse_sql_statements, starts_statement,
 };
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
@@ -719,7 +720,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
     let rewritten = rewrite_show_open_tables(&rewritten, ctx);
     let rewritten = rewrite_show_next_row_id(&rewritten, ctx);
-    let rewritten = rewrite_alter_add_columns_paren(&rewritten);
     let (rewritten, explain_formats) = rewrite_explain_format(&rewritten);
     let (rewritten, materialize_hints) = rewrite_cte_materialized(&rewritten);
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
@@ -4119,128 +4119,6 @@ fn decode_show_bindings(show: &mut ShowStmt) {
         show.kind = ShowStmtKind::Bindings;
         show.db_name = None;
     }
-}
-
-/// Marker put in front of a column name expanded from
-/// `ADD COLUMN IF NOT EXISTS …`: sqlparser's MySQL dialect drops the clause, so
-/// the rewrite carries it to `lower_alter_spec` through the name.
-const ADD_COLUMN_IF_NOT_EXISTS_MARKER: &str = "__sealdb_add_if_not_exists__";
-
-/// MySQL `ALTER TABLE t ADD COLUMN (c1 def, c2 def)` (TiDB accepts a
-/// parenthesized column list). sqlparser only knows the single-column form, so
-/// expand it into one `ADD COLUMN` per definition.
-fn rewrite_alter_add_columns_paren(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "ADD") {
-            let after_add = skip_ws(bytes, i + "ADD".len());
-            if keyword_at(bytes, after_add, "COLUMN") {
-                let mut open = skip_ws(bytes, after_add + "COLUMN".len());
-                // `ADD COLUMN IF NOT EXISTS (…)` keeps the clause on every
-                // expanded definition.
-                let mut if_not_exists = false;
-                if keyword_at(bytes, open, "IF") {
-                    let not = skip_ws(bytes, open + "IF".len());
-                    if keyword_at(bytes, not, "NOT") {
-                        let exists = skip_ws(bytes, not + "NOT".len());
-                        if keyword_at(bytes, exists, "EXISTS") {
-                            if_not_exists = true;
-                            open = skip_ws(bytes, exists + "EXISTS".len());
-                        }
-                    }
-                }
-                if open < bytes.len()
-                    && bytes[open] == b'('
-                    && let Some(close) = matching_paren(bytes, open)
-                {
-                    let parts = split_top_level_commas(&sql[open + 1..close]);
-                    for (pos, part) in parts.iter().enumerate() {
-                        if pos > 0 {
-                            out.push_str(", ");
-                        }
-                        let trimmed = part.trim();
-                        // TiDB's parenthesized list mixes column and index
-                        // definitions; only column definitions get `ADD COLUMN`.
-                        let bytes = trimmed.as_bytes();
-                        let index_def = [
-                            "INDEX",
-                            "KEY",
-                            "UNIQUE",
-                            "PRIMARY",
-                            "FULLTEXT",
-                            "SPATIAL",
-                            "CONSTRAINT",
-                            "FOREIGN",
-                            "CHECK",
-                        ]
-                        .iter()
-                        .any(|keyword| keyword_at(bytes, 0, keyword));
-                        out.push_str(if index_def { "ADD " } else { "ADD COLUMN " });
-                        if if_not_exists && !index_def {
-                            out.push_str(ADD_COLUMN_IF_NOT_EXISTS_MARKER);
-                        }
-                        out.push_str(trimmed);
-                    }
-                    i = close + 1;
-                    continue;
-                }
-                if if_not_exists {
-                    out.push_str("ADD COLUMN ");
-                    out.push_str(ADD_COLUMN_IF_NOT_EXISTS_MARKER);
-                    i = open;
-                    continue;
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
-/// Split on commas that are not nested in parens or quotes.
-fn split_top_level_commas(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut depth = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' | b'`' => {
-                let quote = bytes[i];
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                current.push_str(&text[start..i]);
-                continue;
-            }
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                parts.push(std::mem::take(&mut current));
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-        let ch = text[i..].chars().next().unwrap();
-        current.push(ch);
-        i += ch.len_utf8();
-    }
-    parts.push(current);
-    parts
 }
 
 fn decode_show_stats_buckets(show: &mut ShowStmt) {
@@ -24228,6 +24106,93 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"SHOW ENGINES".to_vec()));
+    }
+
+    #[test]
+    fn alter_add_columns_normalize_at_token_level() {
+        // Parenthesized column + index definition list expands per entry.
+        let stmts =
+            parse_sql("ALTER TABLE t ADD COLUMN (b INT DEFAULT 2, INDEX i(a), PRIMARY KEY (a))")
+                .unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert_eq!(alter.specs.len(), 3);
+        assert!(matches!(
+            &alter.specs[0],
+            AlterTableSpec::AddColumn {
+                if_not_exists: false,
+                column,
+                ..
+            } if column.name == "b"
+        ));
+        assert!(matches!(
+            &alter.specs[1],
+            AlterTableSpec::AddIndex(index) if index.name == "i" && !index.primary
+        ));
+        assert!(matches!(
+            &alter.specs[2],
+            AlterTableSpec::AddIndex(index) if index.primary
+        ));
+
+        // `ADD COLUMN IF NOT EXISTS` carries the flag through both forms,
+        // including quoted column names.
+        for sql in [
+            "ALTER TABLE t ADD COLUMN IF NOT EXISTS c INT",
+            "ALTER TABLE t ADD COLUMN IF NOT EXISTS `c` INT",
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::AlterTable(alter) = &stmts[0] else {
+                panic!("expected ALTER TABLE for {sql}");
+            };
+            assert!(matches!(
+                alter.specs.as_slice(),
+                [AlterTableSpec::AddColumn { if_not_exists: true, column, .. }]
+                    if column.name == "c"
+            ));
+        }
+
+        let stmts = parse_sql(
+            "ALTER TABLE t ADD COLUMN IF NOT EXISTS (b INT DEFAULT 2, INDEX i(a), c INT)",
+        )
+        .unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert_eq!(alter.specs.len(), 3);
+        assert!(matches!(
+            &alter.specs[0],
+            AlterTableSpec::AddColumn {
+                if_not_exists: true,
+                column,
+                ..
+            } if column.name == "b"
+        ));
+        assert!(matches!(
+            &alter.specs[1],
+            AlterTableSpec::AddIndex(index) if index.name == "i"
+        ));
+        assert!(matches!(
+            &alter.specs[2],
+            AlterTableSpec::AddColumn {
+                if_not_exists: true,
+                column,
+                ..
+            } if column.name == "c"
+        ));
+
+        // The marker text inside a string literal is untouched.
+        let stmts = parse_sql("SELECT 'ALTER TABLE t ADD COLUMN IF NOT EXISTS c INT'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"ALTER TABLE t ADD COLUMN IF NOT EXISTS c INT".to_vec())
+        );
     }
 
     #[test]
