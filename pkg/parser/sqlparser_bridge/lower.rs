@@ -885,12 +885,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_unsigned_int_type(&rewritten);
     // MySQL `NATIONAL CHAR` / `NATIONAL VARCHAR`: no such type in sqlparser.
     let rewritten = rewrite_national_types(&rewritten);
-    // MySQL `ZEROFILL` is not in sqlparser; rewrite to UNSIGNED + marker comment
-    // so DDL can set the zerofill flag (EXCHANGE 1736).
-    let rewritten = rewrite_zerofill(&rewritten);
-    // MySQL `VARCHAR(10) BINARY`: the column attribute sets the charset's
-    // `_bin` collation; sqlparser has no such option, so carry it in a marker.
-    let rewritten = rewrite_binary_column_attribute(&rewritten);
     // TiDB `REAL(M,D)` is `DOUBLE(M,D)`; sqlparser's `REAL` takes no precision.
     let rewritten = rewrite_real_type_precision(&rewritten);
     // MySQL binary literal `0b101`: sqlparser only knows `0x…`, so spell the
@@ -935,8 +929,9 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_alter_drop_key(&rewritten);
     // `DROP GLOBAL TEMPORARY TABLE` → `DROP TEMPORARY TABLE` + GLOBAL marker.
     let rewritten = rewrite_drop_global_temporary(&rewritten, ctx);
+    // Expand TiDB `/*T![auto_rand] AUTO_RANDOM … */` comments into bare column
+    // options; `TiDBDialect::parse_column_option` parses them structurally.
     let rewritten = expand_tidb_auto_random_comments(&rewritten);
-    let rewritten = rewrite_auto_random_option(&rewritten);
     let rewritten = rewrite_primary_key_nonclustered(&rewritten);
     // TiDB `CREATE TABLE (... PRIMARY KEY (c) CLUSTERED) pre_split_regions=2`:
     // drop index-option/table-option clauses sqlparser rejects.
@@ -3020,12 +3015,6 @@ fn rewrite_unsigned_int_type(sql: &str) -> String {
     out
 }
 
-/// Marker comment carrying ZEROFILL through sqlparser (stripped in DDL).
-const ZEROFILL_COMMENT_MARKER: &str = "__sealdb_zerofill__";
-
-/// `INT ZEROFILL` → `INT UNSIGNED COMMENT '__sealdb_zerofill__'` (ZEROFILL
-/// implies UNSIGNED in MySQL). When UNSIGNED is already present, only the
-/// marker comment is injected.
 /// MySQL `CHARSET(expr)` (a string function, not the `CHARACTER SET` column
 /// option): sqlparser only accepts an identifier before `(` and `CHARSET` is a
 /// reserved keyword, so rename the call to `internal::CHARSET_FN`.
@@ -3170,149 +3159,6 @@ fn split_char_using(inner: &str) -> Option<(&str, String)> {
             }
             let charset = inner[start..end].to_ascii_lowercase();
             return Some((&inner[..i], charset));
-        }
-        i += 1;
-    }
-    None
-}
-
-fn rewrite_zerofill(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && q != b'`' {
-                if let Some(ch) = sql[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, "ZEROFILL") {
-            // Scan the preceding column fragment (back to `,` / `(`) for UNSIGNED.
-            let frag_start = out.rfind([',', '(']).map(|p| p + 1).unwrap_or(0);
-            let has_unsigned = out[frag_start..]
-                .to_ascii_uppercase()
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .any(|w| w == "UNSIGNED");
-            if has_unsigned {
-                out.push_str(&format!("COMMENT '{ZEROFILL_COMMENT_MARKER}'"));
-            } else {
-                out.push_str(&format!("UNSIGNED COMMENT '{ZEROFILL_COMMENT_MARKER}'"));
-            }
-            i += "ZEROFILL".len();
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Marker comment carrying the MySQL `BINARY` column attribute through
-/// sqlparser (stripped in DDL).
-const BINARY_ATTR_COMMENT_MARKER: &str = "__sealdb_binary_attr__";
-
-/// `VARCHAR(10) BINARY`: the MySQL `BINARY` column attribute is not in
-/// sqlparser's column grammar. Rewrite it into the marker comment; lowering
-/// records it as `ColumnDef::binary_attr` so DDL switches the column to the
-/// `_bin` collation of its charset (TiDB `OverwriteCollationWithBinaryFlag`).
-/// Applies to `CREATE TABLE` and `ALTER TABLE` column definitions. Only the
-/// attribute spelling is touched: `BINARY` as a type (`BINARY(1)`), `CHARSET
-/// binary`, `COLLATE binary`, `CAST(… AS BINARY)` and the unary operator all
-/// stay.
-fn rewrite_binary_column_attribute(sql: &str) -> String {
-    let trimmed = sql.trim_start();
-    let bytes_all = trimmed.as_bytes();
-    if !keyword_at(bytes_all, 0, "CREATE") && !keyword_at(bytes_all, 0, "ALTER") {
-        return sql.to_string();
-    }
-    if find_keyword(trimmed, "TABLE").is_none() {
-        return sql.to_string();
-    }
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && q != b'`' {
-                if let Some(ch) = sql[i..].chars().next() {
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            out.push(b as char);
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, "BINARY") {
-            let prev = out.trim_end().as_bytes().last().copied();
-            let next = skip_ws(bytes, i + "BINARY".len());
-            let next_byte = bytes.get(next).copied();
-            // `varchar(10) binary` is the attribute; `a binary(1)` is a type.
-            if prev == Some(b')') && next_byte != Some(b'(') {
-                out.push_str(&format!("COMMENT '{BINARY_ATTR_COMMENT_MARKER}'"));
-                i += "BINARY".len();
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Find `keyword` outside quotes, returning its byte offset.
-fn find_keyword(sql: &str, keyword: &str) -> Option<usize> {
-    let bytes = sql.as_bytes();
-    let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && q != b'`' {
-                i += 1;
-            } else if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if matches!(b, b'\'' | b'"' | b'`') {
-            quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if keyword_at(bytes, i, keyword) {
-            return Some(i);
         }
         i += 1;
     }
@@ -4493,14 +4339,11 @@ fn rewrite_rename_index(sql: &str) -> String {
 
 const NONCLUSTERED_MARKER: &str = "__sealdb_nonclustered__";
 const CLUSTERED_MARKER: &str = "__sealdb_clustered__";
-/// `AUTO_RANDOM[(shard_bits…)]` column option, rewritten to a `COMMENT`
-/// marker because sqlparser has no grammar for it.
-const AUTO_RANDOM_MARKER_PREFIX: &str = "__sealdb_auto_random_";
 /// TiDB default shard bits for a bare `AUTO_RANDOM`.
 const DEFAULT_AUTO_RANDOM_SHARD_BITS: u32 = 5;
 
 /// Expand TiDB `/*T![auto_rand] AUTO_RANDOM … */` column options into bare
-/// `AUTO_RANDOM` syntax so the option rewrite below sees them.
+/// `AUTO_RANDOM` syntax so `TiDBDialect::parse_column_option` sees them.
 fn expand_tidb_auto_random_comments(sql: &str) -> String {
     const PREFIX: &str = "/*T![auto_rand]";
     let bytes = sql.as_bytes();
@@ -4553,91 +4396,36 @@ fn expand_tidb_auto_random_comments(sql: &str) -> String {
     out
 }
 
-/// Rewrite TiDB `AUTO_RANDOM[(shard_bits[, range_bits])]` column options into
-/// `COMMENT '__sealdb_auto_random_<shard_bits>__'`. The range bits only bound
-/// the allocator's increment range and are ignored by the storage layer.
-fn rewrite_auto_random_option(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            let q = bytes[i];
-            out.push(q as char);
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == q {
-                    out.push(q as char);
-                    i += 1;
-                    break;
-                }
-                i = push_sql_char(&mut out, sql, i);
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        if keyword_at(bytes, i, "AUTO_RANDOM") {
-            let mut j = skip_ws(bytes, i + "AUTO_RANDOM".len());
-            let mut bits = DEFAULT_AUTO_RANDOM_SHARD_BITS;
-            let mut range: Option<u32> = None;
-            if j < bytes.len()
-                && bytes[j] == b'('
-                && let Some(close) = matching_paren(bytes, j)
-            {
-                let mut parts = sql[j + 1..close].split(',');
-                if let Some(first) = parts.next()
-                    && let Ok(n) = first.trim().parse::<u32>()
-                {
-                    bits = n;
-                }
-                if let Some(second) = parts.next()
-                    && let Ok(n) = second.trim().parse::<u32>()
-                {
-                    range = Some(n);
-                }
-                j = close + 1;
-            }
-            out.push_str("COMMENT '");
-            out.push_str(AUTO_RANDOM_MARKER_PREFIX);
-            out.push_str(&bits.to_string());
-            if let Some(range) = range {
-                out.push('_');
-                out.push_str(&range.to_string());
-            }
-            out.push_str("__'");
-            i = j;
-            continue;
-        }
-        i = push_sql_char(&mut out, sql, i);
+/// Decode structured `AUTO_RANDOM[(shard_bits[, range_bits])]` tokens from
+/// `TiDBDialect::parse_column_option` into `(shard_bits, range_bits)`; the
+/// range is absent when the clause only spelled the shard bits.
+fn parse_auto_random_tokens(tokens: &[sqlparser::tokenizer::Token]) -> Option<(u32, Option<u32>)> {
+    let mut iter = tokens.iter();
+    match iter.next()? {
+        sqlparser::tokenizer::Token::Word(word)
+            if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("AUTO_RANDOM") => {}
+        _ => return None,
     }
-    out
-}
-
-/// Decode an `AUTO_RANDOM` marker comment into `(shard_bits, range_bits)`;
-/// the range is absent when the clause only spelled the shard bits.
-fn parse_auto_random_marker(comment: &str) -> Option<(u32, Option<u32>)> {
-    let rest = comment
-        .strip_prefix(AUTO_RANDOM_MARKER_PREFIX)?
-        .strip_suffix("__")?;
-    match rest.split_once('_') {
-        Some((shard, range)) => Some((shard.parse().ok()?, Some(range.parse().ok()?))),
-        None => Some((rest.parse().ok()?, None)),
+    let mut bits = None;
+    let mut range = None;
+    for token in iter {
+        if let sqlparser::tokenizer::Token::Number(value, _) = token
+            && let Ok(parsed) = value.parse::<u32>()
+        {
+            if bits.is_none() {
+                bits = Some(parsed);
+            } else if range.is_none() {
+                range = Some(parsed);
+            }
+        }
     }
+    Some((bits.unwrap_or(DEFAULT_AUTO_RANDOM_SHARD_BITS), range))
 }
 
 fn lower_auto_random(options: &[sqlparser::ast::ColumnOptionDef]) -> Option<u32> {
     options.iter().find_map(|opt| match &opt.option {
-        sqlparser::ast::ColumnOption::Comment(comment) => {
-            parse_auto_random_marker(comment).map(|(shard, _)| shard)
+        sqlparser::ast::ColumnOption::DialectSpecific(tokens) => {
+            parse_auto_random_tokens(tokens).map(|(shard, _)| shard)
         }
         _ => None,
     })
@@ -4647,8 +4435,8 @@ fn lower_auto_random(options: &[sqlparser::ast::ColumnOptionDef]) -> Option<u32>
 /// them (`None` otherwise, including for a non-auto-random column).
 fn lower_auto_random_range(options: &[sqlparser::ast::ColumnOptionDef]) -> Option<u32> {
     options.iter().find_map(|opt| match &opt.option {
-        sqlparser::ast::ColumnOption::Comment(comment) => {
-            parse_auto_random_marker(comment).and_then(|(_, range)| range)
+        sqlparser::ast::ColumnOption::DialectSpecific(tokens) => {
+            parse_auto_random_tokens(tokens).and_then(|(_, range)| range)
         }
         _ => None,
     })
@@ -4658,8 +4446,8 @@ fn lower_auto_random_range(options: &[sqlparser::ast::ColumnOptionDef]) -> Optio
 /// … CHANGE/MODIFY COLUMN` option list.
 fn lower_column_option_auto_random_range(options: &[sqlparser::ast::ColumnOption]) -> Option<u32> {
     options.iter().find_map(|opt| match opt {
-        sqlparser::ast::ColumnOption::Comment(comment) => {
-            parse_auto_random_marker(comment).and_then(|(_, range)| range)
+        sqlparser::ast::ColumnOption::DialectSpecific(tokens) => {
+            parse_auto_random_tokens(tokens).and_then(|(_, range)| range)
         }
         _ => None,
     })
@@ -4669,8 +4457,8 @@ fn lower_column_option_auto_random_range(options: &[sqlparser::ast::ColumnOption
 /// COLUMN` option list.
 fn lower_column_option_auto_random(options: &[sqlparser::ast::ColumnOption]) -> Option<u32> {
     options.iter().find_map(|opt| match opt {
-        sqlparser::ast::ColumnOption::Comment(comment) => {
-            parse_auto_random_marker(comment).map(|(shard, _)| shard)
+        sqlparser::ast::ColumnOption::DialectSpecific(tokens) => {
+            parse_auto_random_tokens(tokens).map(|(shard, _)| shard)
         }
         _ => None,
     })
@@ -22324,12 +22112,7 @@ fn lower_column_option_default(
 /// Whether a column option comment is one of the parser bridge's marker
 /// comments (options rewritten from syntax sqlparser cannot represent).
 fn is_column_marker_comment(text: &str) -> bool {
-    text.starts_with(AUTO_RANDOM_MARKER_PREFIX)
-        || text == CLUSTERED_MARKER
-        || text == NONCLUSTERED_MARKER
-        || text == GLOBAL_INDEX_MARKER
-        || text == ZEROFILL_COMMENT_MARKER
-        || text == BINARY_ATTR_COMMENT_MARKER
+    text == CLUSTERED_MARKER || text == NONCLUSTERED_MARKER || text == GLOBAL_INDEX_MARKER
 }
 
 /// `COMMENT '<text>'` of a column definition (marker comments are options
@@ -22353,35 +22136,64 @@ fn lower_column_option_comment(options: &[sqlparser::ast::ColumnOption]) -> Opti
     })
 }
 
-/// `ZEROFILL` column attribute (rewritten to `UNSIGNED COMMENT <marker>`).
+/// Whether `DialectSpecific` tokens spell the given TiDB column attribute
+/// keyword (`ZEROFILL`, `BINARY`, or `AUTO_RANDOM`).
+fn dialect_specific_is_keyword(tokens: &[sqlparser::tokenizer::Token], keyword: &str) -> bool {
+    matches!(
+        tokens,
+        [sqlparser::tokenizer::Token::Word(word)]
+            if word.quote_style.is_none() && word.value.eq_ignore_ascii_case(keyword)
+    )
+}
+
+/// Whether an `ALTER TABLE … CHANGE/MODIFY COLUMN` option list carries a
+/// dialected TiDB column attribute (`AUTO_RANDOM`, `ZEROFILL`, `BINARY`).
+fn is_supported_dialect_column_option(option: &sqlparser::ast::ColumnOption) -> bool {
+    let sqlparser::ast::ColumnOption::DialectSpecific(tokens) = option else {
+        return false;
+    };
+    dialect_specific_is_keyword(tokens, "ZEROFILL")
+        || dialect_specific_is_keyword(tokens, "BINARY")
+        || parse_auto_random_tokens(tokens).is_some()
+}
+
+/// `ZEROFILL` column attribute (`TiDBDialect::parse_column_option`).
 fn lower_column_zerofill(options: &[sqlparser::ast::ColumnOptionDef]) -> bool {
-    options.iter().any(|opt| {
-        matches!(&opt.option, sqlparser::ast::ColumnOption::Comment(text)
-            if text == ZEROFILL_COMMENT_MARKER)
+    options.iter().any(|opt| match &opt.option {
+        sqlparser::ast::ColumnOption::DialectSpecific(tokens) => {
+            dialect_specific_is_keyword(tokens, "ZEROFILL")
+        }
+        _ => false,
     })
 }
 
 /// `ZEROFILL` attribute in an `ALTER TABLE … CHANGE/MODIFY COLUMN` option list.
 fn lower_column_option_zerofill(options: &[sqlparser::ast::ColumnOption]) -> bool {
-    options.iter().any(|opt| {
-        matches!(opt, sqlparser::ast::ColumnOption::Comment(text)
-            if text == ZEROFILL_COMMENT_MARKER)
+    options.iter().any(|opt| match opt {
+        sqlparser::ast::ColumnOption::DialectSpecific(tokens) => {
+            dialect_specific_is_keyword(tokens, "ZEROFILL")
+        }
+        _ => false,
     })
 }
 
 /// MySQL `BINARY` column attribute (`VARCHAR(10) BINARY`).
 fn lower_column_binary_attr(options: &[sqlparser::ast::ColumnOptionDef]) -> bool {
-    options.iter().any(|opt| {
-        matches!(&opt.option, sqlparser::ast::ColumnOption::Comment(text)
-            if text == BINARY_ATTR_COMMENT_MARKER)
+    options.iter().any(|opt| match &opt.option {
+        sqlparser::ast::ColumnOption::DialectSpecific(tokens) => {
+            dialect_specific_is_keyword(tokens, "BINARY")
+        }
+        _ => false,
     })
 }
 
 /// `BINARY` attribute in an `ALTER TABLE … CHANGE/MODIFY COLUMN` option list.
 fn lower_column_option_binary_attr(options: &[sqlparser::ast::ColumnOption]) -> bool {
-    options.iter().any(|opt| {
-        matches!(opt, sqlparser::ast::ColumnOption::Comment(text)
-            if text == BINARY_ATTR_COMMENT_MARKER)
+    options.iter().any(|opt| match opt {
+        sqlparser::ast::ColumnOption::DialectSpecific(tokens) => {
+            dialect_specific_is_keyword(tokens, "BINARY")
+        }
+        _ => false,
     })
 }
 
@@ -24999,8 +24811,11 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
                 sqlparser::ast::ColumnOption::NotNull | sqlparser::ast::ColumnOption::Null => false,
                 sqlparser::ast::ColumnOption::CharacterSet(_)
                 | sqlparser::ast::ColumnOption::Collation(_) => false,
-                // COMMENT and the AUTO_RANDOM marker are accepted options.
+                // COMMENT and structured TiDB column attributes are accepted.
                 sqlparser::ast::ColumnOption::Comment(_) => false,
+                sqlparser::ast::ColumnOption::DialectSpecific(_) => {
+                    !is_supported_dialect_column_option(opt)
+                }
                 _ => true,
             });
             if column_options_set_auto_increment(options) {
@@ -25054,8 +24869,11 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
                 sqlparser::ast::ColumnOption::NotNull | sqlparser::ast::ColumnOption::Null => false,
                 sqlparser::ast::ColumnOption::CharacterSet(_)
                 | sqlparser::ast::ColumnOption::Collation(_) => false,
-                // COMMENT and the AUTO_RANDOM marker are accepted options.
+                // COMMENT and structured TiDB column attributes are accepted.
                 sqlparser::ast::ColumnOption::Comment(_) => false,
+                sqlparser::ast::ColumnOption::DialectSpecific(_) => {
+                    !is_supported_dialect_column_option(opt)
+                }
                 _ => true,
             });
             if column_options_set_auto_increment(options) {

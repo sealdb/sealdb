@@ -118,3 +118,13 @@
   - 新增 parser 单测 `stale_read_as_of::as_of_timestamp_lowers_to_table_name_field` 与 `user_written_table_version_clause_is_rejected`，覆盖变量表达式、`NOW(6) - INTERVAL`、无标记文本与直写版本子句拒绝。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 13. 修复记录（2027-01-01，AU-019 / AU-025 部分：`AUTO_RANDOM` / `ZEROFILL` / `BINARY` 列属性结构化解析）
+
+- **问题**：`AUTO_RANDOM[(shard[, range])]`、`ZEROFILL` 与 `BINARY` 列属性不在 sqlparser MySQL 列文法内，桥接分别用 `COMMENT '__sealdb_auto_random_*__'`、`COMMENT '__sealdb_zerofill__'`、`COMMENT '__sealdb_binary_attr__'` 标记注释并依赖三个文本改写器注入；标记与用户 `COMMENT` 共用选项通道，需要额外过滤且文本改写多一次全文扫描。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect` 新增 `parse_column_option`，在 MySQL 选项前识别 `ZEROFILL`、`BINARY` 与 `AUTO_RANDOM[(shard_bits[, range_bits])]`，解析为 `ColumnOption::DialectSpecific` token（AUTO_RANDOM 保留数字 token 供 lowering 校验）。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `AUTO_RANDOM_MARKER_PREFIX`、`ZEROFILL_COMMENT_MARKER`、`BINARY_ATTR_COMMENT_MARKER` 常量及 `rewrite_auto_random_option` / `rewrite_zerofill` / `rewrite_binary_column_attribute` 三个改写器（同步移除 `parse_sql` 流水线调用与不再使用的 `find_keyword`）；`lower_*_{auto_random,auto_random_range,zerofill,binary_attr}` 改从结构化 `DialectSpecific` tokens 解码，`is_column_marker_comment` 仅保留 `CLUSTERED`/`NONCLUSTERED`/`GLOBAL_INDEX` 标记；`ALTER TABLE MODIFY/CHANGE COLUMN` 的选项校验接受受支持的 dialect 属性并拒绝其他 `DialectSpecific` 选项。
+  - 新增 parser 单测 `auto_random_is_structured_and_keeps_column_comment`，覆盖裸 `AUTO_RANDOM`（默认 5 bit）、`AUTO_RANDOM(3)`、`AUTO_RANDOM(4, 64)`、`/*T![auto_rand] AUTO_RANDOM(2) */`、显式 `COMMENT` 保留、restore 无 `__sealdb` 标记，以及 `ALTER TABLE MODIFY/CHANGE COLUMN` 的结构化降级。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。

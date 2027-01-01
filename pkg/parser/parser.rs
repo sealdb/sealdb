@@ -2587,6 +2587,77 @@ mod column_attribute_flags {
         assert_eq!(comment, &None);
         assert!(!restore(&stmt).contains("__sealdb"));
     }
+
+    #[test]
+    fn auto_random_is_structured_and_keeps_column_comment() {
+        let stmt = Parser::new()
+            .parse_one_stmt(
+                "CREATE TABLE t (\
+                 a BIGINT PRIMARY KEY AUTO_RANDOM, \
+                 b BIGINT AUTO_RANDOM(3) COMMENT 'b comment', \
+                 c BIGINT AUTO_RANDOM(4, 64), \
+                 d BIGINT /*T![auto_rand] AUTO_RANDOM(2) */)",
+            )
+            .unwrap();
+        let Statement::CreateTable(create) = &stmt else {
+            panic!("expected CreateTableStmt");
+        };
+        assert_eq!(
+            (create.cols[0].auto_random, create.cols[0].auto_random_range),
+            (Some(5), None)
+        );
+        assert_eq!(
+            (create.cols[1].auto_random, create.cols[1].auto_random_range),
+            (Some(3), None)
+        );
+        assert_eq!(create.cols[1].comment.as_deref(), Some("b comment"));
+        assert_eq!(
+            (create.cols[2].auto_random, create.cols[2].auto_random_range),
+            (Some(4), Some(64))
+        );
+        assert_eq!(
+            (create.cols[3].auto_random, create.cols[3].auto_random_range),
+            (Some(2), None)
+        );
+        let sql = restore(&stmt);
+        assert!(sql.contains("AUTO_RANDOM"), "{sql}");
+        assert!(sql.contains("COMMENT 'b comment'"), "{sql}");
+        assert!(!sql.contains("__sealdb"), "{sql}");
+
+        let stmt = Parser::new()
+            .parse_one_stmt("ALTER TABLE t MODIFY COLUMN id BIGINT AUTO_RANDOM(6, 64)")
+            .unwrap();
+        let Statement::AlterTable(alter) = &stmt else {
+            panic!("expected AlterTableStmt");
+        };
+        let AlterTableSpec::ModifyColumn {
+            auto_random,
+            auto_random_range,
+            ..
+        } = &alter.specs[0]
+        else {
+            panic!("expected ModifyColumn");
+        };
+        assert_eq!((*auto_random, *auto_random_range), (Some(6), Some(64)));
+        assert!(!restore(&stmt).contains("__sealdb"));
+
+        let stmt = Parser::new()
+            .parse_one_stmt("ALTER TABLE t CHANGE COLUMN a b BIGINT AUTO_RANDOM(2, 64)")
+            .unwrap();
+        let Statement::AlterTable(alter) = &stmt else {
+            panic!("expected AlterTableStmt");
+        };
+        let AlterTableSpec::ChangeColumn {
+            auto_random,
+            auto_random_range,
+            ..
+        } = &alter.specs[0]
+        else {
+            panic!("expected ChangeColumn");
+        };
+        assert_eq!((*auto_random, *auto_random_range), (Some(2), Some(64)));
+        assert!(!restore(&stmt).contains("__sealdb"));
+    }
 }
 
 #[cfg(test)]
