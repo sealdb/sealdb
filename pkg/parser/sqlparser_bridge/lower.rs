@@ -1,5 +1,6 @@
 use super::dialect::{
-    DML_IGNORE_HINT, LOCK_OF_MARKER, LOCK_OF_SEP, SHOW_BUILTINS_SCHEMA, SHOW_ENGINES_SCHEMA,
+    ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, DML_IGNORE_HINT, LOCK_OF_MARKER, LOCK_OF_SEP,
+    RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BUILTINS_SCHEMA, SHOW_ENGINES_SCHEMA,
     SHOW_ERRORS_SCHEMA, SHOW_MASTER_STATUS_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
     SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA,
     SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect,
@@ -650,6 +651,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // inline column suffix it is a syntax error while a secondary index gets
     // 8200. Validate on the original text so the reported position matches.
     validate_create_table_clustered_suffix(sql)?;
+    validate_alter_index_primary(sql)?;
     reject_dot_numeric_alias_trailing(sql)?;
     // MySQL/TiDB allow identifiers that begin with digits (`1e`, `99e`);
     // sqlparser mis-tokenizes a trailing `e` as the start of an exponent. Quote
@@ -681,11 +683,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_alter_table_comment(&rewritten);
     // TiDB hypothetical index / hypothetical TiFlash replica DDL.
     let rewritten = rewrite_hypo_ddl(&rewritten);
-    // `ALTER INDEX name [IN]VISIBLE` must precede option stripping below, which
-    // would otherwise drop the trailing visibility keyword.
-    let rewritten = rewrite_alter_index_visibility(&rewritten)?;
-    // `ALTER CONSTRAINT name [NOT] ENFORCED` → marked RENAME COLUMN.
-    let rewritten = rewrite_alter_constraint(&rewritten);
     // `DROP GLOBAL TEMPORARY TABLE` → `DROP TEMPORARY TABLE` + GLOBAL marker.
     let rewritten = rewrite_drop_global_temporary(&rewritten, ctx);
     // Expand TiDB `/*T![auto_rand] AUTO_RANDOM … */` comments into bare column
@@ -728,7 +725,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_show_open_tables(&rewritten, ctx);
     let rewritten = rewrite_show_next_row_id(&rewritten, ctx);
     let rewritten = rewrite_alter_add_columns_paren(&rewritten);
-    let rewritten = rewrite_rename_index(&rewritten);
     let (rewritten, explain_formats) = rewrite_explain_format(&rewritten);
     let (rewritten, materialize_hints) = rewrite_cte_materialized(&rewritten);
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
@@ -2356,8 +2352,6 @@ const SHOW_BINDINGS_SCHEMA: &str = "__sealdb_bindings__";
 const SHOW_OPEN_TABLES_SCHEMA: &str = "__sealdb_open_tables__";
 /// Marker schema for `SHOW TABLE <tbl> NEXT_ROW_ID` (rewritten to SHOW TABLES).
 const SHOW_NEXT_ROW_ID_SCHEMA: &str = "__sealdb_next_row_id__";
-const RENAME_INDEX_MARKER: &str = "__sealdb_rename_index__";
-const RENAME_INDEX_SEP: char = '\u{1f}';
 
 /// `CURRENT_TIME(-1)` / `NOW(2147483647)` etc: MySQL/TiDB reject a negative or
 /// oversized fractional-precision argument at parse time (1064 / 1426).
@@ -3426,47 +3420,6 @@ fn scan_alter_table_column_names(
     Some(i)
 }
 
-fn rewrite_rename_index(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 24);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "RENAME") {
-            let after_rename = skip_ws(bytes, i + "RENAME".len());
-            // TiDB accepts both `RENAME INDEX` and its `RENAME KEY` synonym.
-            let index_end = if keyword_at(bytes, after_rename, "INDEX") {
-                after_rename + "INDEX".len()
-            } else if keyword_at(bytes, after_rename, "KEY") {
-                after_rename + "KEY".len()
-            } else {
-                after_rename
-            };
-            if index_end != after_rename {
-                let after_index = skip_ws(bytes, index_end);
-                let (old_name, after_old) = read_ident(bytes, after_index);
-                let after_old = skip_ws(bytes, after_old);
-                if keyword_at(bytes, after_old, "TO") {
-                    let after_to = skip_ws(bytes, after_old + "TO".len());
-                    let (new_name, after_new) = read_ident(bytes, after_to);
-                    if !old_name.is_empty() && !new_name.is_empty() {
-                        out.push_str("RENAME COLUMN `");
-                        out.push_str(RENAME_INDEX_MARKER);
-                        out.push_str("` TO `");
-                        out.push_str(&escape_backticks(&old_name));
-                        out.push(RENAME_INDEX_SEP);
-                        out.push_str(&escape_backticks(&new_name));
-                        out.push('`');
-                        i = after_new;
-                        continue;
-                    }
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
 const NONCLUSTERED_MARKER: &str = "__sealdb_nonclustered__";
 const CLUSTERED_MARKER: &str = "__sealdb_clustered__";
 /// TiDB default shard bits for a bare `AUTO_RANDOM`.
@@ -3679,62 +3632,12 @@ fn escape_backticks(name: &str) -> String {
     name.replace('`', "``")
 }
 
-const ALTER_INDEX_MARKER: &str = "__sealdb_alter_index__";
-const ALTER_CHECK_MARKER: &str = "__sealdb_alter_check__";
-
-/// MySQL `ALTER TABLE t DROP KEY name` is a synonym of `DROP INDEX name`;
-/// sqlparser only knows the latter.
-/// sqlparser has no `ALTER TABLE t ALTER CONSTRAINT name [NOT] ENFORCED`.
-/// Rewrite to a marked `RENAME COLUMN` that `lower_alter_spec` turns back into
-/// AlterCheck.
-fn rewrite_alter_constraint(sql: &str) -> String {
+/// `ALTER INDEX` takes an identifier; `PRIMARY` is reserved, so TiDB reports
+/// a syntax error at that token. Validate on the original text so the reported
+/// column matches. (Valid `ALTER INDEX … [IN]VISIBLE` clauses are normalized
+/// at the token level by `dialect::normalize_alter_spec_tokens`.)
+fn validate_alter_index_primary(sql: &str) -> Result<()> {
     let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 24);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "ALTER") {
-            let after_alter = skip_ws(bytes, i + "ALTER".len());
-            if keyword_at(bytes, after_alter, "CONSTRAINT") {
-                let after_constraint = skip_ws(bytes, after_alter + "CONSTRAINT".len());
-                let (name, after_name) = read_ident(bytes, after_constraint);
-                let after_name = skip_ws(bytes, after_name);
-                let (enforced, after_mode) = if keyword_at(bytes, after_name, "NOT") {
-                    let after_not = skip_ws(bytes, after_name + "NOT".len());
-                    if keyword_at(bytes, after_not, "ENFORCED") {
-                        (Some("NOT ENFORCED"), after_not + "ENFORCED".len())
-                    } else {
-                        (None, after_name)
-                    }
-                } else if keyword_at(bytes, after_name, "ENFORCED") {
-                    (Some("ENFORCED"), after_name + "ENFORCED".len())
-                } else {
-                    (None, after_name)
-                };
-                if !name.is_empty()
-                    && let Some(mode) = enforced
-                {
-                    out.push_str("RENAME COLUMN `");
-                    out.push_str(ALTER_CHECK_MARKER);
-                    out.push_str(&escape_backticks(&name));
-                    out.push_str("` TO `");
-                    out.push_str(mode);
-                    out.push('`');
-                    i = after_mode;
-                    continue;
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
-/// sqlparser has no `ALTER TABLE t ALTER INDEX name [IN]VISIBLE`. Rewrite to a
-/// marked `RENAME COLUMN` that `lower_alter_spec` turns back into
-/// AlterIndexVisibility.
-fn rewrite_alter_index_visibility(sql: &str) -> Result<String> {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 24);
     let mut i = 0;
     while i < bytes.len() {
         if keyword_at(bytes, i, "ALTER") {
@@ -3744,43 +3647,27 @@ fn rewrite_alter_index_visibility(sql: &str) -> Result<String> {
                 let quoted = bytes.get(after_index) == Some(&b'`');
                 let (name, after_name) = read_ident(bytes, after_index);
                 let after_name = skip_ws(bytes, after_name);
-                let (visibility, after_vis) = if keyword_at(bytes, after_name, "INVISIBLE") {
-                    ("INVISIBLE", after_name + "INVISIBLE".len())
-                } else if keyword_at(bytes, after_name, "VISIBLE") {
-                    ("VISIBLE", after_name + "VISIBLE".len())
-                } else {
-                    ("", after_name)
-                };
-                if !name.is_empty() && !visibility.is_empty() {
-                    // `ALTER INDEX` takes an identifier; `PRIMARY` is reserved,
-                    // so TiDB reports a syntax error at that token.
-                    if !quoted && name.eq_ignore_ascii_case("PRIMARY") {
-                        let near = sql[after_index..].trim_end();
-                        let near = near.trim_end_matches(';').trim_end();
-                        // TiDB (MySQL) reports the 1-based column of the
-                        // token's last byte.
-                        let col = after_index + name.len();
-                        return Err(Error::new(
-                            ERR_PARSE_ERROR,
-                            format!(
-                                "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column {col} near \"{near};\" "
-                            ),
-                        ));
-                    }
-                    out.push_str("RENAME COLUMN `");
-                    out.push_str(ALTER_INDEX_MARKER);
-                    out.push_str(&escape_backticks(&name));
-                    out.push_str("` TO `");
-                    out.push_str(visibility);
-                    out.push('`');
-                    i = after_vis;
-                    continue;
+                let has_visibility = keyword_at(bytes, after_name, "INVISIBLE")
+                    || keyword_at(bytes, after_name, "VISIBLE");
+                if !quoted && has_visibility && name.eq_ignore_ascii_case("PRIMARY") {
+                    let near = sql[after_index..].trim_end();
+                    let near = near.trim_end_matches(';').trim_end();
+                    // TiDB (MySQL) reports the 1-based column of the token's
+                    // last byte.
+                    let col = after_index + name.len();
+                    return Err(Error::new(
+                        ERR_PARSE_ERROR,
+                        format!(
+                            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column {col} near \"{near};\" "
+                        ),
+                    ));
                 }
             }
         }
-        i = push_sql_char(&mut out, sql, i);
+        let ch = sql[i..].chars().next().unwrap();
+        i += ch.len_utf8();
     }
-    Ok(out)
+    Ok(())
 }
 
 /// sqlparser has no `DROP GLOBAL TEMPORARY TABLE`. Rewrite it to
@@ -6743,6 +6630,33 @@ fn validate_clustered_in_table_body(
 /// Drops TiDB `CREATE TABLE` extension clauses sqlparser rejects:
 /// `PRIMARY KEY (c) CLUSTERED|NONCLUSTERED`, `INDEX (c) GLOBAL` index
 /// options, and `pre_split_regions=N` / `shard_row_id_bits=N` table options.
+/// True when the emitted SQL so far ends with `ALTER INDEX <name>`, i.e. the
+/// next word is the visibility option of an `ALTER INDEX` operation rather
+/// than an index definition option.
+fn out_ends_with_alter_index_name(out: &str) -> bool {
+    let trimmed = out.trim_end();
+    let name_start = match trimmed.strip_suffix('`') {
+        Some(body) => match body.rfind('`') {
+            Some(pos) => pos,
+            None => return false,
+        },
+        None => trimmed
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .map(|pos| pos + 1)
+            .unwrap_or(0),
+    };
+    let before_name = trimmed[..name_start].trim_end();
+    let lower = before_name.to_ascii_lowercase();
+    let Some(prefix) = lower.strip_suffix("index") else {
+        return false;
+    };
+    let mut words = prefix.split_whitespace();
+    let Some(last) = words.next_back() else {
+        return false;
+    };
+    last.eq_ignore_ascii_case("alter")
+}
+
 fn strip_tidb_create_table_options(sql: &str, ctx: &ParseContext) -> Result<String> {
     let lower = sql.to_ascii_lowercase();
     let start = [
@@ -6936,6 +6850,14 @@ fn strip_tidb_create_table_options(sql: &str, ctx: &ParseContext) -> Result<Stri
                 }
                 if GLOBAL.contains(&word.as_str()) {
                     out.push(' ');
+                    continue;
+                }
+                // `ALTER TABLE … ALTER INDEX idx [IN]VISIBLE` is normalized at
+                // the token level (not an index option); leave both keywords
+                // in place so the parser sees them.
+                let alter_index_visibility = word == "invisible" || word == "visible";
+                if alter_index_visibility && out_ends_with_alter_index_name(&out) {
+                    out.push_str(&sql[word_start..i]);
                     continue;
                 }
                 // `UNIQUE KEY uk (c) /*!80000 INVISIBLE */` — MySQL index
@@ -24433,6 +24355,77 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"FOR UPDATE OF t1, t2".to_vec()));
+    }
+
+    #[test]
+    fn alter_spec_forms_normalize_at_token_level() {
+        // `RENAME INDEX|KEY old TO new` → `RenameIndex`.
+        for sql in [
+            "ALTER TABLE t RENAME INDEX k1 TO k2",
+            "ALTER TABLE t RENAME KEY k1 TO k2",
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::AlterTable(alter) = &stmts[0] else {
+                panic!("expected ALTER TABLE for {sql}");
+            };
+            assert!(matches!(
+                alter.specs.as_slice(),
+                [AlterTableSpec::RenameIndex { old_name, new_name }]
+                    if old_name == "k1" && new_name == "k2"
+            ));
+        }
+
+        // `ALTER CONSTRAINT name [NOT] ENFORCED` → `AlterCheck`.
+        let stmts = parse_sql("ALTER TABLE t ALTER CONSTRAINT c NOT ENFORCED").unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            alter.specs.as_slice(),
+            [AlterTableSpec::AlterCheck { name, enforced }]
+                if name == "c" && !enforced
+        ));
+        let stmts = parse_sql("ALTER TABLE t ALTER CONSTRAINT `c` ENFORCED").unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            alter.specs.as_slice(),
+            [AlterTableSpec::AlterCheck { name, enforced }]
+                if name == "c" && *enforced
+        ));
+
+        // `ALTER INDEX name [IN]VISIBLE` → `AlterIndexVisibility`.
+        let stmts = parse_sql("ALTER TABLE t ALTER INDEX idx INVISIBLE").unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            alter.specs.as_slice(),
+            [AlterTableSpec::AlterIndexVisibility { name, invisible }]
+                if name == "idx" && *invisible
+        ));
+
+        // Unquoted PRIMARY keeps TiDB's parse error.
+        let err = parse_sql("ALTER TABLE t ALTER INDEX PRIMARY VISIBLE").unwrap_err();
+        assert_eq!(err.code, ERR_PARSE_ERROR);
+        assert!(err.message.contains("line 1 column"));
+
+        // Keywords inside string literals are untouched.
+        let stmts = parse_sql(
+            "SELECT 'ALTER TABLE t RENAME INDEX k1 TO k2', 'ALTER CONSTRAINT c ENFORCED'",
+        )
+        .unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"ALTER TABLE t RENAME INDEX k1 TO k2".to_vec())
+        );
     }
 
     #[test]

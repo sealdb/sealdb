@@ -326,3 +326,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `lock_of_list_encodes_multiple_targets` 覆盖 JOIN 后 `FOR UPDATE OF t1, t2`、`FOR SHARE OF \`t1\`, db.t2 NOWAIT` 的 `lock_of`/`lock_wait`、单目标原生路径与字符串字面量不被改写。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（137 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_table_statements` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 34. 修复记录（2027-01-01，AU-025 部分：ALTER 索引/约束语句 token 级规范化）
+
+- **问题**：`rewrite_rename_index`（`RENAME INDEX|KEY old TO new`）、`rewrite_alter_constraint`（`ALTER CONSTRAINT name [NOT] ENFORCED`）、`rewrite_alter_index_visibility`（`ALTER INDEX name [IN]VISIBLE`）三个独立全文扫描改写器分别把对应 ALTER 子句改写为带标记的 `RENAME COLUMN` 文本；各自重复 `read_ident`/`skip_ws` 词法处理、不区分字符串/注释、未限制语句上下文，且 `strip_tidb_create_table_options` 会在后续文本遍历中抢先吞掉 `ALTER INDEX … INVISIBLE` 的可见性关键字。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：在单次 `Tokenizer` 输出的 token 流新增 `normalize_alter_spec_tokens`，识别 `RENAME INDEX|KEY <old> TO <new>`、`ALTER CONSTRAINT <name> [NOT] ENFORCED`、`ALTER INDEX <name> [IN]VISIBLE`（未加引号 `PRIMARY` 留给前置校验）并统一规范化为带标记的 `RENAME COLUMN`（`RENAME_INDEX_MARKER`/`RENAME_INDEX_SEP`/`ALTER_CHECK_MARKER`/`ALTER_INDEX_MARKER` 常量迁入并 `pub(crate)` 共享），保留原 Span；字符串/注释/引号标识符由 tokenizer 区分。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_rename_index`、`rewrite_alter_constraint`、`rewrite_alter_index_visibility` 三个文本扫描改写器及流水线调用；`rewrite_alter_index_visibility` 中 `PRIMARY` 语法错误分支改为只做校验的 `validate_alter_index_primary`（在原始 SQL 上保持 TiDB 列号/`near` 文本）；`strip_tidb_create_table_options` 增加 `out_ends_with_alter_index_name` 判断，保留 `ALTER INDEX <name> [IN]VISIBLE` 中的可见性关键字供 token pass 识别。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `alter_spec_forms_normalize_at_token_level` 覆盖 `RENAME INDEX|KEY`、`ALTER CONSTRAINT … [NOT] ENFORCED`、`ALTER INDEX … INVISIBLE`、`PRIMARY` 报错与字符串字面量不被改写。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（138 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_table_statements`、`rewrite_alter_add_columns_paren` 等）、会话态线程局部广播与 34k 行单体仍 open。

@@ -615,6 +615,10 @@ pub(crate) const SHOW_MASTER_STATUS_SCHEMA: &str = "__sealdb_show_master_status_
 pub(crate) const SHOW_PRIVILEGES_SCHEMA: &str = "__sealdb_show_privileges__";
 pub(crate) const LOCK_OF_MARKER: &str = "__sealdb_lock_of__";
 pub(crate) const LOCK_OF_SEP: char = '\u{001f}';
+pub(crate) const RENAME_INDEX_MARKER: &str = "__sealdb_rename_index__";
+pub(crate) const RENAME_INDEX_SEP: char = '\u{1f}';
+pub(crate) const ALTER_INDEX_MARKER: &str = "__sealdb_alter_index__";
+pub(crate) const ALTER_CHECK_MARKER: &str = "__sealdb_alter_check__";
 
 pub(crate) const SHOW_WARNINGS_SCHEMA: &str = "__sealdb_warnings__";
 pub(crate) const SHOW_ERRORS_SCHEMA: &str = "__sealdb_errors__";
@@ -841,6 +845,176 @@ fn normalize_lock_of_list_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
     out
 }
 
+/// Identifier spelling carried by a `Word` or quoted-string token.
+fn token_ident_value(token: &Token) -> Option<String> {
+    match token {
+        Token::Word(word) => Some(word.value.clone()),
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Push a `RENAME COLUMN \`old\` TO \`new\`` token sequence spread over
+/// single spaces, keeping the original span on every synthesized token.
+fn push_marked_rename_column(
+    out: &mut Vec<TokenWithSpan>,
+    old: &str,
+    new: &str,
+    span: sqlparser::tokenizer::Span,
+) {
+    let word = |value: &str, quote: Option<char>| TokenWithSpan {
+        token: Token::make_word(value, quote),
+        span,
+    };
+    out.push(word("RENAME", None));
+    out.push(space_token(span));
+    out.push(word("COLUMN", None));
+    out.push(space_token(span));
+    out.push(word(old, Some('`')));
+    out.push(space_token(span));
+    out.push(word("TO", None));
+    out.push(space_token(span));
+    out.push(word(new, Some('`')));
+}
+
+/// TiDB `ALTER TABLE …` spec forms sqlparser lacks, normalized at the token
+/// level into a marked `RENAME COLUMN` that `lower_alter_spec` decodes back:
+/// - `RENAME INDEX|KEY old TO new` → `RENAME COLUMN <rename-marker> TO
+///   <old><sep><new>`;
+/// - `ALTER CONSTRAINT name [NOT] ENFORCED` → `RENAME COLUMN
+///   <check-marker><name> TO <mode>`;
+/// - `ALTER INDEX name [IN]VISIBLE` → `RENAME COLUMN <index-marker><name> TO
+///   <VISIBLE|INVISIBLE>` (unquoted `PRIMARY` is rejected before parsing, so
+///   it is left untouched here).
+fn normalize_alter_spec_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if token_is_unquoted_word(&token.token, "RENAME") {
+            let op = next_non_trivia_token(&tokens, i + 1);
+            let is_index = tokens.get(op).is_some_and(|t| {
+                token_is_unquoted_word(&t.token, "INDEX") || token_is_unquoted_word(&t.token, "KEY")
+            });
+            if is_index {
+                let old_pos = next_non_trivia_token(&tokens, op + 1);
+                let to_pos = next_non_trivia_token(&tokens, old_pos + 1);
+                let new_pos = next_non_trivia_token(&tokens, to_pos + 1);
+                if tokens
+                    .get(to_pos)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "TO"))
+                    && let (Some(old), Some(new)) = (
+                        tokens
+                            .get(old_pos)
+                            .and_then(|t| token_ident_value(&t.token)),
+                        tokens
+                            .get(new_pos)
+                            .and_then(|t| token_ident_value(&t.token)),
+                    )
+                    && !old.is_empty()
+                    && !new.is_empty()
+                {
+                    push_marked_rename_column(
+                        &mut out,
+                        RENAME_INDEX_MARKER,
+                        &format!("{old}{RENAME_INDEX_SEP}{new}"),
+                        token.span,
+                    );
+                    i = new_pos + 1;
+                    continue;
+                }
+            }
+        } else if token_is_unquoted_word(&token.token, "ALTER") {
+            let op = next_non_trivia_token(&tokens, i + 1);
+            if tokens
+                .get(op)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "CONSTRAINT"))
+            {
+                let name_pos = next_non_trivia_token(&tokens, op + 1);
+                let name = tokens
+                    .get(name_pos)
+                    .and_then(|t| token_ident_value(&t.token));
+                if let Some(name) = name
+                    && !name.is_empty()
+                {
+                    let mode_pos = next_non_trivia_token(&tokens, name_pos + 1);
+                    let (mode, last) = if tokens
+                        .get(mode_pos)
+                        .is_some_and(|t| token_is_unquoted_word(&t.token, "NOT"))
+                    {
+                        let enforced = next_non_trivia_token(&tokens, mode_pos + 1);
+                        if tokens
+                            .get(enforced)
+                            .is_some_and(|t| token_is_unquoted_word(&t.token, "ENFORCED"))
+                        {
+                            ("NOT ENFORCED", enforced)
+                        } else {
+                            ("", mode_pos)
+                        }
+                    } else if tokens
+                        .get(mode_pos)
+                        .is_some_and(|t| token_is_unquoted_word(&t.token, "ENFORCED"))
+                    {
+                        ("ENFORCED", mode_pos)
+                    } else {
+                        ("", mode_pos)
+                    };
+                    if !mode.is_empty() {
+                        push_marked_rename_column(
+                            &mut out,
+                            &format!("{ALTER_CHECK_MARKER}{name}"),
+                            mode,
+                            token.span,
+                        );
+                        i = last + 1;
+                        continue;
+                    }
+                }
+            } else if tokens
+                .get(op)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "INDEX"))
+            {
+                let name_pos = next_non_trivia_token(&tokens, op + 1);
+                let name_tok = tokens.get(name_pos);
+                let name = name_tok.and_then(|t| token_ident_value(&t.token));
+                let unquoted_primary = name_tok.is_some_and(|t| {
+                    matches!(&t.token, Token::Word(word)
+                        if word.quote_style.is_none()
+                            && word.value.eq_ignore_ascii_case("PRIMARY"))
+                });
+                if let Some(name) = name
+                    && !name.is_empty()
+                    && !unquoted_primary
+                {
+                    let vis_pos = next_non_trivia_token(&tokens, name_pos + 1);
+                    let visibility = tokens.get(vis_pos).and_then(|t| {
+                        if token_is_unquoted_word(&t.token, "INVISIBLE") {
+                            Some("INVISIBLE")
+                        } else if token_is_unquoted_word(&t.token, "VISIBLE") {
+                            Some("VISIBLE")
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(visibility) = visibility {
+                        push_marked_rename_column(
+                            &mut out,
+                            &format!("{ALTER_INDEX_MARKER}{name}"),
+                            visibility,
+                            token.span,
+                        );
+                        i = vis_pos + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
 /// Parse SQL with the TiDB dialect after normalizing type aliases and
 /// token-level syntax extensions on the token stream.
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), ParserError> {
@@ -857,6 +1031,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), 
     let tokens = normalize_alter_drop_key_tokens(tokens);
     let tokens = normalize_show_catalog_tokens(tokens);
     let tokens = normalize_lock_of_list_tokens(tokens);
+    let tokens = normalize_alter_spec_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;
