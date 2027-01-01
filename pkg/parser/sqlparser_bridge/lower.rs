@@ -677,8 +677,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // `COMMENT "text"`: MySQL (without ANSI_QUOTES) accepts a double-quoted
     // string where sqlparser's column option only takes single quotes.
     let rewritten = rewrite_comment_double_quotes(&rewritten);
-    // MySQL `ALTER TABLE t COMMENT = '…'` (no sqlparser grammar).
-    let rewritten = rewrite_alter_table_comment(&rewritten);
     // TiDB hypothetical index / hypothetical TiFlash replica DDL.
     let rewritten = rewrite_hypo_ddl(&rewritten);
     // `DROP GLOBAL TEMPORARY TABLE` → `DROP TEMPORARY TABLE` + GLOBAL marker.
@@ -2782,60 +2780,6 @@ fn rewrite_hypo_ddl(sql: &str) -> String {
         return sql.to_string();
     }
     sql.to_string()
-}
-
-fn rewrite_alter_table_comment(sql: &str) -> String {
-    let body = sql.trim();
-    let body = body.strip_suffix(';').unwrap_or(body);
-    if !body
-        .get(..11)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("alter table"))
-    {
-        return sql.to_string();
-    }
-    let mut rest = body[11..].trim_start();
-    let Some((table, after_table)) = split_table_token(rest) else {
-        return sql.to_string();
-    };
-    rest = after_table.trim_start();
-    if !rest
-        .get(..7)
-        .is_some_and(|word| word.eq_ignore_ascii_case("comment"))
-        || rest.as_bytes().get(7).is_some_and(|b| is_ident_char(*b))
-    {
-        return sql.to_string();
-    }
-    rest = rest[7..].trim_start();
-    if let Some(after_eq) = rest.strip_prefix('=') {
-        rest = after_eq.trim_start();
-    }
-    if !rest.starts_with('\'') {
-        return sql.to_string();
-    }
-    let rb = rest.as_bytes();
-    let mut j = 1;
-    let mut end = None;
-    while j < rb.len() {
-        if rb[j] == b'\'' {
-            if rb.get(j + 1) == Some(&b'\'') {
-                j += 2;
-                continue;
-            }
-            end = Some(j + 1);
-            break;
-        }
-        j += 1;
-    }
-    let Some(end) = end else {
-        return sql.to_string();
-    };
-    if !rest[end..].trim().is_empty() {
-        return sql.to_string();
-    }
-    format!(
-        "ALTER TABLE {table} SET (sealdb_table_comment = {})",
-        &rest[..end]
-    )
 }
 
 /// Rewrite table options mixed into an `ALTER TABLE` spec list
@@ -12108,7 +12052,11 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                 // as ignored specs.
                 let end = stmt_end(bytes, after_name);
                 let body = std::str::from_utf8(&bytes[after_name..end]).unwrap_or_default();
-                if let Some(options) = parse_alter_table_options(body) {
+                if let Some(options) = parse_alter_table_options(body)
+                    && !(options.len() == 1
+                        && options[0].0 == "COMMENT"
+                        && options[0].1.starts_with('\''))
+                {
                     out.push_str(&sql[i..after_name]);
                     out.push_str("ALGORITHM=DEFAULT");
                     ops.push(Some(AlterPartOp::Options(options)));
@@ -23938,6 +23886,53 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"SHOW ENGINES".to_vec()));
+    }
+
+    #[test]
+    fn alter_table_comment_normalizes_at_token_level() {
+        for (sql, expected) in [
+            ("ALTER TABLE t COMMENT 'hello'", "hello"),
+            ("ALTER TABLE `db`.`t` COMMENT = 'it''s'", "it's"),
+            ("alter table t comment 'lower'", "lower"),
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::AlterTable(alter) = &stmts[0] else {
+                panic!("expected ALTER TABLE for {sql}");
+            };
+            assert!(
+                matches!(
+                    alter.specs.as_slice(),
+                    [AlterTableSpec::TableComment(comment)] if comment == expected
+                ),
+                "unexpected specs for {sql}: {:?}",
+                alter.specs
+            );
+        }
+
+        // A second statement keeps its own form; a string literal is untouched.
+        let stmts = parse_sql("ALTER TABLE t COMMENT 'x'; SELECT 1").unwrap();
+        assert_eq!(stmts.len(), 2);
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            alter.specs.as_slice(),
+            [AlterTableSpec::TableComment(comment)] if comment == "x"
+        ));
+        let stmts = parse_sql("SELECT 'ALTER TABLE t COMMENT ''x'''").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"ALTER TABLE t COMMENT 'x'".to_vec())
+        );
+
+        // Trailing specs mean the statement is not a pure comment clause.
+        assert!(parse_sql("ALTER TABLE t COMMENT 'x' ADD COLUMN c int").is_err());
     }
 
     #[test]

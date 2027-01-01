@@ -1608,6 +1608,105 @@ fn push_marked_rename_column(
     out.push(word(new, Some('`')));
 }
 
+/// `ALTER TABLE <table> COMMENT [=] '<text>'`: sqlparser has no pure table
+/// comment spec, so rewrite the statement into the internal
+/// `SET (sealdb_table_comment = '<text>')` option form the lowering step
+/// turns back into `AlterTableSpec::TableComment`. Only a statement whose
+/// whole spec list is a single `COMMENT` clause is rewritten.
+fn normalize_alter_table_comment_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if at_statement_start
+            && token_is_unquoted_word(&token.token, "ALTER")
+            && let Some((table_end, value_pos)) = alter_table_comment_value(&tokens, i)
+        {
+            out.extend_from_slice(&tokens[i..=table_end]);
+            let span = token.span;
+            let word = |value: &str| replacement_word(value, token);
+            out.push(space_token(span));
+            out.push(word("SET"));
+            out.push(space_token(span));
+            out.push(TokenWithSpan {
+                token: Token::LParen,
+                span,
+            });
+            out.push(word("sealdb_table_comment"));
+            out.push(space_token(span));
+            out.push(TokenWithSpan {
+                token: Token::Eq,
+                span,
+            });
+            out.push(space_token(span));
+            out.push(tokens[value_pos].clone());
+            out.push(space_token(span));
+            out.push(TokenWithSpan {
+                token: Token::RParen,
+                span,
+            });
+            i = value_pos + 1;
+            at_statement_start = false;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+        } else if !matches!(token.token, Token::Whitespace(_)) {
+            at_statement_start = false;
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
+/// Match `ALTER TABLE <table> COMMENT [=] '<text>'` with nothing else in the
+/// statement; returns the last table-name token index and the string position.
+fn alter_table_comment_value(tokens: &[TokenWithSpan], alter: usize) -> Option<(usize, usize)> {
+    let table_kw = next_non_trivia_token(tokens, alter + 1);
+    if !tokens
+        .get(table_kw)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+    {
+        return None;
+    }
+    let mut table_end = next_non_trivia_token(tokens, table_kw + 1);
+    tokens
+        .get(table_end)
+        .and_then(|t| token_ident_value(&t.token))?;
+    let dot = next_non_trivia_token(tokens, table_end + 1);
+    if matches!(tokens.get(dot).map(|t| &t.token), Some(Token::Period)) {
+        let second = next_non_trivia_token(tokens, dot + 1);
+        tokens
+            .get(second)
+            .and_then(|t| token_ident_value(&t.token))?;
+        table_end = second;
+    }
+    let comment = next_non_trivia_token(tokens, table_end + 1);
+    if !tokens
+        .get(comment)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "COMMENT"))
+    {
+        return None;
+    }
+    let mut value = next_non_trivia_token(tokens, comment + 1);
+    if matches!(tokens.get(value).map(|t| &t.token), Some(Token::Eq)) {
+        value = next_non_trivia_token(tokens, value + 1);
+    }
+    if !matches!(
+        tokens.get(value).map(|t| &t.token),
+        Some(Token::SingleQuotedString(_))
+    ) {
+        return None;
+    }
+    let tail = next_non_trivia_token(tokens, value + 1);
+    if tail < tokens.len() && !matches!(tokens[tail].token, Token::SemiColon | Token::EOF) {
+        return None;
+    }
+    Some((table_end, value))
+}
+
 /// TiDB `ALTER TABLE …` spec forms sqlparser lacks, normalized at the token
 /// level into a marked `RENAME COLUMN` that `lower_alter_spec` decodes back:
 /// - `RENAME INDEX|KEY old TO new` → `RENAME COLUMN <rename-marker> TO
@@ -1765,6 +1864,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), 
     let tokens = normalize_describe_column_tokens(tokens);
     let tokens = normalize_alter_add_columns_tokens(tokens);
     let tokens = normalize_lock_of_list_tokens(tokens);
+    let tokens = normalize_alter_table_comment_tokens(tokens);
     let tokens = normalize_alter_spec_tokens(tokens);
     let tokens = normalize_table_statement_tokens(tokens);
     let statements = Parser::new(&dialect)

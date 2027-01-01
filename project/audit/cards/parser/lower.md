@@ -376,3 +376,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `show_open_tables_and_next_row_id_normalize_at_token_level` 覆盖 `SHOW OPEN TABLES`、`IN`/`FROM` 可选库、`SHOW TABLE t NEXT_ROW_ID`（裸名/限定名/大小写）、以及同一 SQL 多语句独立解码。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（142 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_explain_format`、`rewrite_cte_materialized` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 39. 修复记录（2027-01-01，AU-025 部分：`ALTER TABLE … COMMENT` token 级规范化）
+
+- **问题**：`rewrite_alter_table_comment` 用字节扫描器在 SQL 文本中匹配整条 `ALTER TABLE t COMMENT [=] '<text>'`，再拼接为 `SET (sealdb_table_comment = '<text>')`；需手工处理表名拆分、单引号转义与整句校验，且不区分字符串/注释；此外 `extract_alter_partitions` 的整句表选项快路径会先把纯 `COMMENT` 吞成 `TableOption`，与 `TableComment` spec 语义不一致。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_alter_table_comment_tokens`，仅在语句起始 `ALTER TABLE` 且整条语句唯一子句为 `COMMENT [=] '<text>'` 时（支持限定名、反引号、`=` 可选、以分号/末尾结束）将其改写为 `SET (sealdb_table_comment = <string token>)`，原字符串 token 与 Span 保留，尾随其他 spec 时保持原样；新增 `alter_table_comment_value` 匹配辅助。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_alter_table_comment` 与流水线调用；`extract_alter_partitions` 的整句表选项快路径跳过单引号纯 `COMMENT` 选项（交由 token 规范化与 `SetOptionsParens` 解码，保留双引号等既有选项行为）。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `alter_table_comment_normalizes_at_token_level` 覆盖 `'hello'`、限定名 + `=` + 转义引号、小写写法、多条语句互不影响、字符串字面量不被改写，以及混写 `ADD COLUMN` 仍报错。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（143 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_explain_format`、`rewrite_cte_materialized`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
