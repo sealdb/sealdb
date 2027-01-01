@@ -317,4 +317,12 @@
   - `pkg/parser/sqlparser_bridge/dialect.rs`：将 `normalize_show_catalog_tokens` 扩展为表驱动的 `SHOW_MARKER_FORMS`（覆盖 `ENGINES`、`MASTER STATUS`、`PRIVILEGES`、`WARNINGS`、`ERRORS`、`BUILTINS`、`TABLE STATUS`、`STATS_TOPN`、`STATS_BUCKETS`、`STATS_HISTOGRAMS`），仅在语句起始 `SHOW` 处匹配并保留后续 `WHERE`/`LIKE` token；迁移七个 `SHOW_*_SCHEMA` 常量为 `pub(crate)` 共享。
   - `pkg/parser/sqlparser_bridge/lower.rs`：删除上述七个全文扫描改写器与流水线调用，保留各自的 `decode_show_*` 解码函数；扩展 `token_normalization_tests::show_catalog_statements_decode_kinds` 覆盖全部十种 `SHOW` 形态及 `SHOW STATS_TOPN WHERE …` 过滤器保留。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（136 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
-- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_lock_of_list` 等）、会话态线程局部广播与 34k 行单体仍 open。
+## 33. 修复记录（2027-01-01，AU-025 部分：`FOR UPDATE|SHARE OF t1, t2` token 级规范化）
+
+- **问题**：`rewrite_lock_of_list` 用逐字节扫描器（含引号/注释状态机与 `parse_lock_obj_end`/`parse_list` 辅助解析器）在 SQL 文本中查找 `FOR UPDATE|SHARE OF` 的多目标列表并改写为伪标识符标记；与 tokenizer 重复词法处理。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：在单次 `Tokenizer` 输出的 token 流新增 `normalize_lock_of_list_tokens`，识别 `FOR` + 未加引号 `UPDATE|SHARE` + `OF`，在 token 层解析逗号分隔的标识符列表（支持反引号与 `db.t` 限定名），仅当目标数量大于 1 时将列表编码为携带 `LOCK_OF_MARKER` 的引号标识符（`LOCK_OF_MARKER`/`LOCK_OF_SEP` 常量迁入并 `pub(crate)` 共享），单目标保留原生对象名解析路径。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_lock_of_list` 及其内部字节扫描器与流水线调用；`lower_select_lock` 保持读取标记的既有解码逻辑。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `lock_of_list_encodes_multiple_targets` 覆盖 JOIN 后 `FOR UPDATE OF t1, t2`、`FOR SHARE OF \`t1\`, db.t2 NOWAIT` 的 `lock_of`/`lock_wait`、单目标原生路径与字符串字面量不被改写。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（137 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_table_statements` 等）、会话态线程局部广播与 34k 行单体仍 open。

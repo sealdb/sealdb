@@ -57,8 +57,9 @@ use crate::ast::internal;
 ///   `UNSIGNED|SIGNED INT` and `REAL(M,D)`), `DELETE t.* FROM`, `LOCK IN
 ///   SHARE MODE`, `GROUP BY … ASC|DESC`, `TABLESAMPLE …` and `\N` normalized
 ///   at the token level after tokenization, before parsing; `ALTER … DROP KEY`
-///   → `DROP INDEX` and `SHOW ENGINES|MASTER STATUS|PRIVILEGES` catalog
-///   statements normalized the same way.
+///   → `DROP INDEX`, `SHOW ENGINES|MASTER STATUS|PRIVILEGES|WARNINGS|…`
+///   catalog statements and `FOR UPDATE|SHARE OF t1, t2` target lists
+///   normalized the same way.
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
@@ -612,6 +613,9 @@ fn normalize_backslash_null_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithS
 pub(crate) const SHOW_ENGINES_SCHEMA: &str = "__sealdb_show_engines__";
 pub(crate) const SHOW_MASTER_STATUS_SCHEMA: &str = "__sealdb_show_master_status__";
 pub(crate) const SHOW_PRIVILEGES_SCHEMA: &str = "__sealdb_show_privileges__";
+pub(crate) const LOCK_OF_MARKER: &str = "__sealdb_lock_of__";
+pub(crate) const LOCK_OF_SEP: char = '\u{001f}';
+
 pub(crate) const SHOW_WARNINGS_SCHEMA: &str = "__sealdb_warnings__";
 pub(crate) const SHOW_ERRORS_SCHEMA: &str = "__sealdb_errors__";
 pub(crate) const SHOW_BUILTINS_SCHEMA: &str = "__sealdb_builtins__";
@@ -750,6 +754,93 @@ fn normalize_show_catalog_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
     out
 }
 
+/// `FOR UPDATE|SHARE OF t1, t2`: sqlparser only accepts a single object name
+/// after `OF`. Encode a comma-separated target list into one quoted identifier
+/// marker that lowering expands back. A single target is left untouched (it
+/// parses natively).
+fn normalize_lock_of_list_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    fn parse_lock_ident(tokens: &[TokenWithSpan], index: usize) -> Option<(usize, String)> {
+        let Token::Word(word) = &tokens.get(index)?.token else {
+            return None;
+        };
+        let mut name = match word.quote_style {
+            Some(_) => format!("`{}`", word.value.replace('`', "``")),
+            None => word.value.clone(),
+        };
+        let mut end = index;
+        loop {
+            let dot = next_non_trivia_token(tokens, end + 1);
+            if !matches!(tokens.get(dot).map(|t| &t.token), Some(Token::Period)) {
+                break;
+            }
+            let next = next_non_trivia_token(tokens, dot + 1);
+            let Some(Token::Word(part)) = tokens.get(next).map(|t| &t.token) else {
+                break;
+            };
+            name.push('.');
+            match part.quote_style {
+                Some(_) => {
+                    name.push('`');
+                    name.push_str(&part.value.replace('`', "``"));
+                    name.push('`');
+                }
+                None => name.push_str(&part.value),
+            }
+            end = next;
+        }
+        Some((end, name))
+    }
+
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if token_is_unquoted_word(&tokens[i].token, "FOR") {
+            let kind = next_non_trivia_token(&tokens, i + 1);
+            let of = next_non_trivia_token(&tokens, kind + 1);
+            let is_lock_kind = tokens.get(kind).is_some_and(|t| {
+                token_is_unquoted_word(&t.token, "UPDATE")
+                    || token_is_unquoted_word(&t.token, "SHARE")
+            });
+            if is_lock_kind
+                && tokens
+                    .get(of)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "OF"))
+            {
+                let list_start = next_non_trivia_token(&tokens, of + 1);
+                if let Some((mut last_end, first)) = parse_lock_ident(&tokens, list_start) {
+                    let mut targets = vec![first];
+                    loop {
+                        let comma = next_non_trivia_token(&tokens, last_end + 1);
+                        if !matches!(tokens.get(comma).map(|t| &t.token), Some(Token::Comma)) {
+                            break;
+                        }
+                        let next = next_non_trivia_token(&tokens, comma + 1);
+                        let Some((end, target)) = parse_lock_ident(&tokens, next) else {
+                            break;
+                        };
+                        targets.push(target);
+                        last_end = end;
+                    }
+                    if targets.len() > 1 {
+                        out.extend(tokens[i..list_start].iter().cloned());
+                        let encoded =
+                            format!("{LOCK_OF_MARKER}{}", targets.join(&LOCK_OF_SEP.to_string()));
+                        out.push(TokenWithSpan {
+                            token: Token::make_word(&encoded, Some('`')),
+                            span: tokens[last_end].span,
+                        });
+                        i = last_end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
 /// Parse SQL with the TiDB dialect after normalizing type aliases and
 /// token-level syntax extensions on the token stream.
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), ParserError> {
@@ -765,6 +856,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), 
     let tokens = normalize_backslash_null_tokens(tokens);
     let tokens = normalize_alter_drop_key_tokens(tokens);
     let tokens = normalize_show_catalog_tokens(tokens);
+    let tokens = normalize_lock_of_list_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;

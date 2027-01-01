@@ -1,8 +1,9 @@
 use super::dialect::{
-    DML_IGNORE_HINT, SHOW_BUILTINS_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA,
-    SHOW_MASTER_STATUS_SCHEMA, SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA,
-    SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA,
-    SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect, parse_sql_statements,
+    DML_IGNORE_HINT, LOCK_OF_MARKER, LOCK_OF_SEP, SHOW_BUILTINS_SCHEMA, SHOW_ENGINES_SCHEMA,
+    SHOW_ERRORS_SCHEMA, SHOW_MASTER_STATUS_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
+    SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA,
+    SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect,
+    parse_sql_statements,
 };
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
@@ -729,7 +730,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_alter_add_columns_paren(&rewritten);
     let rewritten = rewrite_rename_index(&rewritten);
     let (rewritten, explain_formats) = rewrite_explain_format(&rewritten);
-    let rewritten = rewrite_lock_of_list(&rewritten);
     let (rewritten, materialize_hints) = rewrite_cte_materialized(&rewritten);
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
     let (rewritten, create_checks) = extract_create_table_checks(&rewritten)?;
@@ -16337,165 +16337,6 @@ fn parse_u64_at(bytes: &[u8], i: usize) -> Result<(u64, usize)> {
     Ok((n, end))
 }
 
-const LOCK_OF_MARKER: &str = "__sealdb_lock_of__";
-const LOCK_OF_SEP: char = '\u{001f}';
-
-/// sqlparser's `LOCK IN SHARE MODE` grammar only accepts a single object name
-/// after `OF`. TiDB accepts a comma-separated list, so encode the list into one
-/// quoted identifier that [`lower_select_lock`] expands back.
-fn rewrite_lock_of_list(sql: &str) -> String {
-    fn parse_lock_obj_end(bytes: &[u8], start: usize) -> Option<usize> {
-        let mut p = start;
-        loop {
-            let q = skip_ws(bytes, p);
-            if q >= bytes.len() {
-                return None;
-            }
-            if bytes[q] == b'`' {
-                let mut j = q + 1;
-                loop {
-                    if j >= bytes.len() {
-                        return None;
-                    }
-                    if bytes[j] == b'`' {
-                        if j + 1 < bytes.len() && bytes[j + 1] == b'`' {
-                            j += 2;
-                        } else {
-                            j += 1;
-                            break;
-                        }
-                    } else {
-                        j += 1;
-                    }
-                }
-                p = j;
-            } else {
-                let s = q;
-                let mut j = q;
-                while j < bytes.len() && (is_ident_byte(bytes[j]) || bytes[j] == b'$') {
-                    j += 1;
-                }
-                if j == s {
-                    return None;
-                }
-                p = j;
-            }
-            let q = skip_ws(bytes, p);
-            if q < bytes.len() && bytes[q] == b'.' {
-                p = q + 1;
-                continue;
-            }
-            return Some(p);
-        }
-    }
-
-    fn parse_list(bytes: &[u8], start: usize) -> Option<(usize, Vec<&str>)> {
-        let mut p = start;
-        let mut targets = Vec::new();
-        loop {
-            let end = parse_lock_obj_end(bytes, p)?;
-            let raw = std::str::from_utf8(&bytes[p..end]).ok()?.trim();
-            targets.push(raw);
-            let q = skip_ws(bytes, end);
-            if q < bytes.len() && bytes[q] == b',' {
-                let next = skip_ws(bytes, q + 1);
-                if parse_lock_obj_end(bytes, next).is_some() {
-                    p = next;
-                    continue;
-                }
-            }
-            return Some((end, targets));
-        }
-    }
-
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' || b == b'"' || b == b'`' {
-            let start = i;
-            let quote = b;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && quote != b'`' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        if b == b'#' {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        if keyword_at(bytes, i, "FOR") {
-            let after_type = skip_ws(bytes, i + 3);
-            let type_len = if keyword_at(bytes, after_type, "UPDATE") {
-                6
-            } else if keyword_at(bytes, after_type, "SHARE") {
-                5
-            } else {
-                0
-            };
-            if type_len > 0 {
-                let after_of = skip_ws(bytes, after_type + type_len);
-                if keyword_at(bytes, after_of, "OF") {
-                    let list_start = skip_ws(bytes, after_of + 2);
-                    if let Some((last_end, targets)) = parse_list(bytes, list_start)
-                        && targets.len() > 1
-                    {
-                        out.push_str(&sql[i..list_start]);
-                        out.push('`');
-                        out.push_str(LOCK_OF_MARKER);
-                        let joined = targets.join(&LOCK_OF_SEP.to_string());
-                        out.push_str(&joined.replace('`', "``"));
-                        out.push('`');
-                        i = last_end;
-                        continue;
-                    }
-                }
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 fn lower_select_lock(locks: &[LockClause]) -> Result<(SelectLock, SelectLockWait, Vec<String>)> {
     if locks.is_empty() {
         return Ok((SelectLock::None, SelectLockWait::Block, Vec::new()));
@@ -24552,6 +24393,46 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"DROP KEY".to_vec()));
+    }
+
+    #[test]
+    fn lock_of_list_encodes_multiple_targets() {
+        let stmts =
+            parse_sql("SELECT * FROM t1 JOIN t2 ON t1.a = t2.a FOR UPDATE OF t1, t2").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(select.lock, SelectLock::ForUpdate);
+        assert_eq!(select.lock_of, vec!["t1".to_string(), "t2".to_string()]);
+
+        let stmts = parse_sql("SELECT * FROM t1 FOR SHARE OF `t1`, db.t2 NOWAIT").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(select.lock, SelectLock::ForShare);
+        assert_eq!(
+            select.lock_of,
+            vec!["`t1`".to_string(), "db.t2".to_string()]
+        );
+        assert_eq!(select.lock_wait, SelectLockWait::Nowait);
+
+        // Single target goes through the native object-name path unchanged.
+        let stmts = parse_sql("SELECT * FROM t1 FOR UPDATE OF t1").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(select.lock_of, vec!["t1".to_string()]);
+
+        // A string literal is untouched and not read as a locking clause.
+        let stmts = parse_sql("SELECT 'FOR UPDATE OF t1, t2' FROM t1").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert!(select.lock_of.is_empty());
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"FOR UPDATE OF t1, t2".to_vec()));
     }
 
     #[test]
