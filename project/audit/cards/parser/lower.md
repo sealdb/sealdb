@@ -516,3 +516,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `foreign_key_expression_columns_normalize_at_token_level` 覆盖表达式键列 `((cast(doc->'$[*]' as signed array)))` → `_V$_fk_user_id_0`、纯标识符/反引号混合清单保持原样、标识符与表达式混合清单、未命名外键回退名、字符串字面量中的 `FOREIGN KEY` 不受影响。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（157 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 53. 修复记录（2027-01-02，AU-025 部分：`AS OF TIMESTAMP` token 级规范化）
+
+- **问题**：`rewrite_as_of_timestamp` 与 `strip_set_txn_as_of` 两个前置文本改写器分别手写引号/注释状态机与 `AS OF` 表达式边界扫描，对 `FROM t AS OF TIMESTAMP <expr>` 原地拼接 `TIMESTAMP AS OF <expr>` 文本，并对 `SET TRANSACTION … AS OF TIMESTAMP <expr>` 二次裁剪文本；计数经 `ctx.pending_as_of_count` 传给 lowering。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_as_of_timestamp_tokens`，在 token 流上按 `;` 分段识别语句起始 `SET [SESSION|GLOBAL] TRANSACTION`；对 `AS` + `OF` + `TIMESTAMP` 未加引号关键字序列，`SET TRANSACTION` 语句内按 `as_of_expr_end_tokens`（支持 unary 符号、括号/字面量/变量/点分名/函数调用 primary 及 `±` 与 `INTERVAL <n> <unit>` 链）删除整个子句 token，其余语句改写为 `TIMESTAMP AS OF` 保留后续表达式原 token 与 Span；返回改写计数；`ParsedStatements` 增加 `as_of_count` 字段。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_as_of_timestamp`、`strip_set_txn_as_of` 与流水线调用；`parse_sql_with_context` 将 `parsed.as_of_count` 写入 `ctx.pending_as_of_count`（`extract_begin_as_of` 与共享 `scan_as_of_*` 仍保留用于 `START TRANSACTION` 原始操作数回传）。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `as_of_timestamp_normalizes_at_token_level` 覆盖 `@a`、`NOW(6) - INTERVAL 0.05 SECOND` 与 `SET TRANSACTION READ ONLY AS OF TIMESTAMP …` 子句删除。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（158 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options`、`rewrite_mysql_paren_from`、`extract_begin_as_of` 等）、会话态线程局部广播与 34k 行单体仍 open。

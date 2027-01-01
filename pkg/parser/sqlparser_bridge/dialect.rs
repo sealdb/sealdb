@@ -2850,6 +2850,174 @@ fn rewrite_foreign_key_inner_tokens(
     Some(out)
 }
 
+/// TiDB stale-read clauses sqlparser's grammar lacks:
+/// - `FROM t AS OF TIMESTAMP <expr>` becomes sqlparser's table version
+///   `FROM t TIMESTAMP AS OF <expr>`; the count of rewritten clauses is
+///   returned so lowering can accept exactly that many `TableVersion` nodes.
+/// - `SET [SESSION|GLOBAL] TRANSACTION … AS OF TIMESTAMP <expr>` drops the
+///   clause (the session detects stale-read intent from the raw statement).
+fn normalize_as_of_timestamp_tokens(tokens: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, usize) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    let mut set_transaction = false;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            set_transaction = false;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "SET") {
+                let mut j = next_non_trivia_token(&tokens, i + 1);
+                if tokens.get(j).is_some_and(|t| {
+                    token_is_unquoted_word(&t.token, "SESSION")
+                        || token_is_unquoted_word(&t.token, "GLOBAL")
+                }) {
+                    j = next_non_trivia_token(&tokens, j + 1);
+                }
+                if tokens
+                    .get(j)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "TRANSACTION"))
+                {
+                    set_transaction = true;
+                }
+            }
+        }
+        if token_is_unquoted_word(&token.token, "AS") {
+            let of = next_non_trivia_token(&tokens, i + 1);
+            let ts = next_non_trivia_token(&tokens, of + 1);
+            if tokens
+                .get(of)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "OF"))
+                && tokens
+                    .get(ts)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "TIMESTAMP"))
+            {
+                if set_transaction {
+                    if let Some(end) = as_of_expr_end_tokens(&tokens, ts + 1) {
+                        i = end;
+                        continue;
+                    }
+                } else {
+                    let span = tokens[i].span;
+                    out.push(replacement_word("TIMESTAMP", &tokens[i]));
+                    out.push(space_token(span));
+                    out.push(replacement_word("AS", &tokens[i]));
+                    out.push(space_token(span));
+                    out.push(replacement_word("OF", &tokens[ts]));
+                    count += 1;
+                    i = ts + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    (out, count)
+}
+
+/// End token index of the `AS OF TIMESTAMP` operand starting at `start`:
+/// a primary (`literal`, function call, parenthesized expression, variable,
+/// dotted name) and any `±` arithmetic chain with `INTERVAL <n> <unit>`.
+/// Returns `None` when no operand token is present.
+fn as_of_expr_end_tokens(tokens: &[TokenWithSpan], start: usize) -> Option<usize> {
+    let mut end = as_of_primary_end_tokens(tokens, start)?;
+    loop {
+        let op = next_non_trivia_token(tokens, end);
+        let Some(token) = tokens.get(op) else {
+            break;
+        };
+        if !matches!(token.token, Token::Plus | Token::Minus) {
+            break;
+        }
+        let rhs = next_non_trivia_token(tokens, op + 1);
+        let next_end = if tokens
+            .get(rhs)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "INTERVAL"))
+        {
+            let Some(prim) = as_of_primary_end_tokens(tokens, rhs + 1) else {
+                break;
+            };
+            let unit = next_non_trivia_token(tokens, prim);
+            if tokens
+                .get(unit)
+                .is_some_and(|t| matches!(t.token, Token::Word(_)))
+            {
+                unit + 1
+            } else {
+                prim
+            }
+        } else {
+            let Some(prim) = as_of_primary_end_tokens(tokens, rhs) else {
+                break;
+            };
+            prim
+        };
+        end = next_end;
+    }
+    Some(end)
+}
+
+/// One primary operand of an `AS OF TIMESTAMP` expression. Consumes optional
+/// unary signs, then a parenthesized expression, literal, variable/dotted name
+/// and an optional trailing call parenthesis list.
+fn as_of_primary_end_tokens(tokens: &[TokenWithSpan], start: usize) -> Option<usize> {
+    let mut i = next_non_trivia_token(tokens, start);
+    match tokens.get(i)?.token {
+        Token::Plus | Token::Minus => {
+            i = next_non_trivia_token(tokens, i + 1);
+        }
+        _ => {}
+    }
+    let token = tokens.get(i)?;
+    match &token.token {
+        Token::LParen => return matching_token_paren(tokens, i).map(|close| close + 1),
+        Token::SingleQuotedString(_)
+        | Token::DoubleQuotedString(_)
+        | Token::HexStringLiteral(_)
+        | Token::NationalStringLiteral(_)
+        | Token::SingleQuotedByteStringLiteral(_)
+        | Token::DoubleQuotedByteStringLiteral(_)
+        | Token::Placeholder(_) => return Some(i + 1),
+        Token::Word(_) | Token::Number(_, _) => {}
+        _ => return None,
+    }
+    let mut end = i + 1;
+    loop {
+        let dot = next_non_trivia_token(tokens, end);
+        if !matches!(tokens.get(dot).map(|t| &t.token), Some(Token::Period)) {
+            break;
+        }
+        let part = next_non_trivia_token(tokens, dot + 1);
+        if !matches!(
+            tokens.get(part).map(|t| &t.token),
+            Some(Token::Word(_) | Token::Number(_, _))
+        ) {
+            break;
+        }
+        end = part + 1;
+    }
+    let call = next_non_trivia_token(tokens, end);
+    if matches!(tokens.get(call).map(|t| &t.token), Some(Token::LParen))
+        && let Some(close) = matching_token_paren(tokens, call)
+    {
+        end = close + 1;
+    }
+    Some(end)
+}
+
 /// Marker comment for TiDB hypothetical indexes (`CREATE INDEX … TYPE HYPO`).
 pub(crate) const HYPO_INDEX_MARKER: &str = "sealdb_hypo_index";
 
@@ -3670,6 +3838,7 @@ pub(crate) struct ParsedStatements {
     pub into_outfile: bool,
     pub explain_formats: Vec<Option<ExplainFormat>>,
     pub drop_global_temporary: Vec<bool>,
+    pub as_of_count: usize,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -3706,6 +3875,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_create_database_placement_tokens(tokens);
     let tokens = normalize_qualified_column_names_tokens(tokens);
     let tokens = normalize_foreign_key_expression_columns_tokens(tokens);
+    let (tokens, as_of_count) = normalize_as_of_timestamp_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;
@@ -3716,6 +3886,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         into_outfile,
         explain_formats,
         drop_global_temporary,
+        as_of_count,
     })
 }
 

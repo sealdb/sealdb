@@ -126,8 +126,8 @@ pub struct ParseContext {
     pending_admin_reload: Cell<Option<AdminReloadKind>>,
     pending_admin_op: RefCell<Option<AdminOp>>,
     projection_text_source: RefCell<Option<String>>,
-    /// Number of `TableVersion::TimestampAsOf` clauses recorded by
-    /// `rewrite_as_of_timestamp`. Lowering consumes one per table factor and
+    /// Number of `TableVersion::TimestampAsOf` clauses recorded by the
+    /// `AS OF TIMESTAMP` token normalization. Lowering consumes one per table factor and
     /// rejects a version clause the rewrite did not produce.
     pending_as_of_count: Cell<usize>,
     oracle_dup_derived: RefCell<Vec<String>>,
@@ -717,12 +717,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // TiDB `START TRANSACTION … AS OF TIMESTAMP <expr>` stale-read txn (the
     // clause has no sqlparser grammar); the operand is resolved by `BEGIN`.
     let (rewritten, begin_as_of) = extract_begin_as_of(&rewritten);
-    // `SET TRANSACTION … AS OF TIMESTAMP …` — strip before sqlparser; the
-    // session still detects stale-read intent from the original SQL text.
-    let rewritten = strip_set_txn_as_of(&rewritten);
-    // TiDB `FROM t AS OF TIMESTAMP <expr>` stale read (no sqlparser grammar):
-    // spell it as sqlparser's `TIMESTAMP AS OF <expr>` table version.
-    let rewritten = rewrite_as_of_timestamp(&rewritten, ctx);
     let parsed = parse_sql_statements(&rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
     let stmts = parsed.statements;
     let group_by_order_seen = parsed.group_by_order_seen;
@@ -730,6 +724,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let explain_formats = parsed.explain_formats;
     let drop_global_temporary = parsed.drop_global_temporary;
     ctx.pending_group_by_order.set(group_by_order_seen);
+    ctx.pending_as_of_count.set(parsed.as_of_count);
     let mut ttls = ttls.into_iter();
     let mut create_affinities = create_affinities.into_iter();
     let mut create_checks = create_checks.into_iter();
@@ -5475,58 +5470,6 @@ fn try_unwrap_union_derived(sql: &str, bytes: &[u8], start: usize) -> Option<(St
     Some((rewritten, close))
 }
 
-/// TiDB `FROM t AS OF TIMESTAMP <expr>` (stale read). sqlparser's MySQL
-/// grammar has no clause in that order, so rewrite it to sqlparser's native
-/// table-version form `FROM t TIMESTAMP AS OF <expr>`; lowering reads the
-/// `TableVersion::TimestampAsOf` node directly into `TableName::as_of_ts`
-/// without a marker alias. `ctx.pending_as_of_count` records how many clauses
-/// this rewrite produced so lowering can reject a user-written version clause.
-fn rewrite_as_of_timestamp(sql: &str, ctx: &ParseContext) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    let mut count = 0usize;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'\'' || c == b'"' || c == b'`' {
-            let end = scan_quoted_end(bytes, i);
-            out.push_str(&sql[i..end]);
-            i = end;
-            continue;
-        }
-        if c == b'-' && bytes.get(i + 1) == Some(&b'-')
-            || c == b'#'
-            || (c == b'/' && bytes.get(i + 1) == Some(&b'*'))
-        {
-            let end = scan_comment_end(sql, i);
-            out.push_str(&sql[i..end]);
-            i = end;
-            continue;
-        }
-        if keyword_at(bytes, i, "AS") {
-            let of = skip_ws(bytes, i + 2);
-            if keyword_at(bytes, of, "OF") {
-                let ts = skip_ws(bytes, of + 2);
-                if keyword_at(bytes, ts, "TIMESTAMP") {
-                    let expr_start = skip_ws(bytes, ts + "TIMESTAMP".len());
-                    let expr_end = scan_as_of_expr_end(bytes, expr_start);
-                    if expr_end > expr_start {
-                        let expr = sql[expr_start..expr_end].trim();
-                        out.push_str("TIMESTAMP AS OF ");
-                        out.push_str(expr);
-                        count += 1;
-                        i = expr_end;
-                        continue;
-                    }
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    ctx.pending_as_of_count.set(count);
-    out
-}
-
 /// End (exclusive) of the quoted token starting at `start`.
 fn scan_quoted_end(bytes: &[u8], start: usize) -> usize {
     let quote = bytes[start];
@@ -5562,54 +5505,6 @@ fn scan_comment_end(sql: &str, start: usize) -> usize {
         .find('\n')
         .map(|p| start + p + 1)
         .unwrap_or(bytes.len())
-}
-
-/// Strip `AS OF TIMESTAMP <expr>` from `SET TRANSACTION …` so sqlparser can
-/// parse the remaining READ ONLY / isolation clauses. The session detects the
-/// stale-read intent from the original statement text (`contains("as of")`).
-fn strip_set_txn_as_of(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let trim_start = sql.len() - sql.trim_start().len();
-    let is_set_txn = keyword_at(bytes, trim_start, "SET") && {
-        let after = skip_ws(bytes, trim_start + "SET".len());
-        let scope_end = if keyword_at(bytes, after, "SESSION") {
-            skip_ws(bytes, after + "SESSION".len())
-        } else if keyword_at(bytes, after, "GLOBAL") {
-            skip_ws(bytes, after + "GLOBAL".len())
-        } else {
-            after
-        };
-        keyword_at(bytes, scope_end, "TRANSACTION")
-    };
-    if !is_set_txn {
-        return sql.to_string();
-    }
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == b'`' {
-            let end = scan_quoted_end(bytes, i);
-            out.push_str(&sql[i..end]);
-            i = end;
-            continue;
-        }
-        if keyword_at(bytes, i, "AS") {
-            let of = skip_ws(bytes, i + 2);
-            if keyword_at(bytes, of, "OF") {
-                let ts = skip_ws(bytes, of + 2);
-                if keyword_at(bytes, ts, "TIMESTAMP") {
-                    let expr_start = skip_ws(bytes, ts + "TIMESTAMP".len());
-                    let expr_end = scan_as_of_expr_end(bytes, expr_start);
-                    if expr_end > expr_start {
-                        i = expr_end;
-                        continue;
-                    }
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out.trim_end().to_string()
 }
 
 /// TiDB `START TRANSACTION [READ ONLY] AS OF TIMESTAMP <expr>` (stale-read
@@ -22687,6 +22582,37 @@ mod token_normalization_tests {
             value.datum,
             Datum::Bytes(b"FOREIGN KEY fk ((cast(doc)))".to_vec())
         );
+    }
+
+    #[test]
+    fn as_of_timestamp_normalizes_at_token_level() {
+        let stmts = parse_sql("SELECT * FROM t1 AS OF TIMESTAMP @a").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let table = select.from.as_ref().unwrap();
+        assert_eq!(table.as_of_ts.as_deref(), Some("@a"));
+
+        let stmts =
+            parse_sql("SELECT * FROM t1 AS OF TIMESTAMP NOW(6) - INTERVAL 0.05 SECOND").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let raw = select
+            .from
+            .as_ref()
+            .unwrap()
+            .as_of_ts
+            .clone()
+            .expect("as of timestamp");
+        assert!(raw.to_ascii_lowercase().contains("now(6)"), "{raw}");
+        assert!(raw.to_ascii_lowercase().contains("interval"), "{raw}");
+
+        // `SET TRANSACTION … AS OF TIMESTAMP` drops the clause entirely.
+        let stmts =
+            parse_sql("SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW(6) - INTERVAL 0.05 SECOND")
+                .unwrap();
+        assert!(matches!(&stmts[0], Statement::SetTxn(_)));
     }
 
     #[test]
