@@ -2767,6 +2767,7 @@ impl Session {
                     if expr.has_subquery() {
                         let select = sealdb_parser::ast::SelectStmt {
                             fields: vec![sealdb_parser::ast::SelectField {
+                                hidden: false,
                                 expr: expr.clone(),
                                 as_name: None,
                                 orig_text: None,
@@ -3971,7 +3972,8 @@ impl Session {
         // reference only enclosing-query columns into hidden outer aggregates
         // (TiDB's correlated-aggregate decorrelation). Runs after validation
         // and ONLY_FULL_GROUP_BY so the original query shape is checked first.
-        rewrite_correlated_aggregates_in_stmt(&mut expanded, &is, &current_db)?;
+        let corr_agg_hidden_aliases =
+            rewrite_correlated_aggregates_in_stmt(&mut expanded, &is, &current_db)?;
         normalize_having_aliases(&mut expanded);
         let stmt = &expanded;
         check_collate_on_enum_set(stmt, &current_db, &is)?;
@@ -4969,13 +4971,21 @@ impl Session {
         // optimizing, before any execution-time warning).
         if let Ok(qr) = &mut result {
             // Strip internal columns synthesized for correlated aggregates.
-            let hidden: Vec<usize> = qr
-                .columns
-                .iter()
-                .enumerate()
-                .filter(|(_, name)| is_corr_agg_hidden_column(name))
-                .map(|(idx, _)| idx)
-                .collect();
+            let hidden: Vec<usize> = if corr_agg_hidden_aliases.is_empty() {
+                Vec::new()
+            } else {
+                qr.columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, name)| {
+                        let bare = name.replace('`', "");
+                        corr_agg_hidden_aliases
+                            .iter()
+                            .any(|alias| bare.eq_ignore_ascii_case(alias))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect()
+            };
             for &idx in hidden.iter().rev() {
                 for row in &mut qr.rows {
                     if idx < row.len() {
@@ -8882,6 +8892,7 @@ impl Session {
             };
             let column = batch_shard_column(&source_infos[position], &name)?;
             let reference = ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: Some(db),
                 table: Some(table),
                 name: name.clone(),
@@ -8932,6 +8943,7 @@ impl Session {
         };
         let source = clone_batch_source(&sources[0]);
         let reference = ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: Some(source.schema.clone()),
             table: Some(source.reference_name().to_string()),
             name: name.clone(),
@@ -9010,16 +9022,19 @@ fn batch_shard_column(
 fn batch_shard_reference(parts: &[String], name: &str) -> ColumnNameExpr {
     match parts.len() {
         1 => ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: None,
             name: name.to_string(),
         },
         2 => ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(parts[0].clone()),
             name: name.to_string(),
         },
         _ => ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: Some(parts[0].clone()),
             table: Some(parts[1].clone()),
             name: name.to_string(),
@@ -11330,6 +11345,7 @@ fn expand_select_fields_for_ordinal(
                 .filter(|column| !column.hidden)
                 .map(|column| {
                     ExprNode::Column(ColumnNameExpr {
+                        corr_agg_placeholder: false,
                         schema: Some(db.clone()),
                         table: Some(table.name.clone()),
                         name: column.name.o().to_string(),
@@ -12598,6 +12614,7 @@ fn check_distinct_order_by(select: &SelectStmt, current_db: &str, is: &InfoSchem
         };
         let fd = GroupByFd::build(select, &[], current_db, is);
         let col_expr = ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: qualifier.clone(),
             name: name.clone(),
@@ -15084,16 +15101,66 @@ fn ofgb_local_scope(select: &SelectStmt, current_db: &str, is: &InfoSchema) -> O
     OfgbLocalScope { tables }
 }
 
-/// Prefix for hidden outer-aggregate columns created by
-/// [`rewrite_correlated_aggregates_in_stmt`]. Any output column with this
-/// prefix is internal and stripped before returning results to the caller.
-const CORR_AGG_PREFIX: &str = "__sealdb_corr_agg_";
+/// Rewrite state for hidden outer-aggregate columns created by
+/// [`rewrite_correlated_aggregates_in_stmt`]. Hidden output columns are
+/// tracked structurally by alias and stripped before returning results.
+#[derive(Default)]
+struct CorrAggRewriteCtx {
+    hidden_aliases: Vec<String>,
+    used_names: HashSet<String>,
+    next_id: usize,
+}
 
-static CORR_AGG_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+impl CorrAggRewriteCtx {
+    fn reserve(&mut self, name: &str) {
+        self.used_names
+            .insert(name.replace('`', "").to_ascii_lowercase());
+    }
 
-fn next_corr_agg_alias() -> String {
-    let id = CORR_AGG_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    format!("{CORR_AGG_PREFIX}{id}")
+    fn reserve_select_names(&mut self, select: &SelectStmt, local: &OfgbLocalScope) {
+        for (_, columns) in &local.tables {
+            for column in columns {
+                self.reserve(column);
+            }
+        }
+        let mut columns = Vec::new();
+        for field in &select.fields {
+            if let Some(alias) = &field.as_name {
+                self.reserve(alias);
+            }
+            field.expr.collect_columns(&mut columns);
+            self.reserve(&field.expr.text());
+        }
+        if let Some(selection) = &select.selection {
+            selection.collect_columns(&mut columns);
+        }
+        for expr in &select.group_by {
+            expr.collect_columns(&mut columns);
+        }
+        if let Some(having) = &select.having {
+            having.collect_columns(&mut columns);
+        }
+        for item in &select.order_by {
+            item.expr.collect_columns(&mut columns);
+        }
+        for join in &select.joins {
+            join.on.collect_columns(&mut columns);
+        }
+        for (_, name) in columns {
+            self.reserve(&name);
+        }
+    }
+
+    fn next_alias(&mut self) -> String {
+        loop {
+            let alias = format!("agg_{}", self.next_id);
+            self.next_id += 1;
+            if !self.used_names.contains(&alias) {
+                self.reserve(&alias);
+                return alias;
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -15108,7 +15175,7 @@ fn ofgb_scope_resolves(scope: &OfgbLocalScope, col: &ColumnNameExpr) -> bool {
 }
 
 fn is_corr_agg_placeholder(col: &ColumnNameExpr) -> bool {
-    col.name.starts_with(CORR_AGG_PREFIX)
+    col.corr_agg_placeholder
 }
 
 /// Collect column references inside an aggregate's arguments that are not
@@ -15199,39 +15266,42 @@ fn rewrite_corr_result_set(
     outer_scopes: &[OfgbLocalScope],
     current_db: &str,
     is: &InfoSchema,
+    ctx: &mut CorrAggRewriteCtx,
 ) -> Vec<CorrelatedAggHoist> {
     match query {
         sealdb_parser::ast::ResultSetNode::Select(select) => {
-            rewrite_corr_select(select, outer_scopes, current_db, is)
+            rewrite_corr_select(select, outer_scopes, current_db, is, ctx)
         }
         sealdb_parser::ast::ResultSetNode::SetOpr(set) => {
             let mut pending = Vec::new();
-            for item in rewrite_corr_select(&mut set.first, outer_scopes, current_db, is) {
+            for item in rewrite_corr_select(&mut set.first, outer_scopes, current_db, is, ctx) {
                 push_corr_pending(&mut pending, item);
             }
             for (_, arm) in &mut set.rest {
-                for item in rewrite_corr_select(arm, outer_scopes, current_db, is) {
+                for item in rewrite_corr_select(arm, outer_scopes, current_db, is, ctx) {
                     push_corr_pending(&mut pending, item);
                 }
             }
             // Set-operation level WITH bodies are lifted the same way.
             if let Some(with) = &mut set.with {
                 for cte in &mut with.ctes {
-                    for item in rewrite_corr_select(&mut cte.query, outer_scopes, current_db, is) {
+                    for item in
+                        rewrite_corr_select(&mut cte.query, outer_scopes, current_db, is, ctx)
+                    {
                         push_corr_pending(&mut pending, item);
                     }
                     for (_, arm) in &mut cte.set_rest {
-                        for item in rewrite_corr_select(arm, outer_scopes, current_db, is) {
+                        for item in rewrite_corr_select(arm, outer_scopes, current_db, is, ctx) {
                             push_corr_pending(&mut pending, item);
                         }
                     }
                     if let Some((_, arm)) = &mut cte.recursive {
-                        for item in rewrite_corr_select(arm, outer_scopes, current_db, is) {
+                        for item in rewrite_corr_select(arm, outer_scopes, current_db, is, ctx) {
                             push_corr_pending(&mut pending, item);
                         }
                     }
                     for (_, arm) in &mut cte.recursive_rest {
-                        for item in rewrite_corr_select(arm, outer_scopes, current_db, is) {
+                        for item in rewrite_corr_select(arm, outer_scopes, current_db, is, ctx) {
                             push_corr_pending(&mut pending, item);
                         }
                     }
@@ -15247,32 +15317,34 @@ fn rewrite_corr_select(
     outer_scopes: &[OfgbLocalScope],
     current_db: &str,
     is: &InfoSchema,
+    ctx: &mut CorrAggRewriteCtx,
 ) -> Vec<CorrelatedAggHoist> {
     let local = ofgb_local_scope(select, current_db, is);
     let mut child_scopes = outer_scopes.to_vec();
     child_scopes.push(local.clone());
     let mut pending: Vec<CorrelatedAggHoist> = Vec::new();
     let mut local_map: HashMap<String, String> = HashMap::new();
+    ctx.reserve_select_names(select, &local);
 
     // CTE bodies are evaluated as child query blocks. Correlated aggregates
     // inside a derived CTE that reference an outer scope are lifted upward.
     if let Some(with) = &mut select.with {
         for cte in &mut with.ctes {
-            for item in rewrite_corr_select(&mut cte.query, &child_scopes, current_db, is) {
+            for item in rewrite_corr_select(&mut cte.query, &child_scopes, current_db, is, ctx) {
                 push_corr_pending(&mut pending, item);
             }
             for (_, arm) in &mut cte.set_rest {
-                for item in rewrite_corr_select(arm, &child_scopes, current_db, is) {
+                for item in rewrite_corr_select(arm, &child_scopes, current_db, is, ctx) {
                     push_corr_pending(&mut pending, item);
                 }
             }
             if let Some((_, arm)) = &mut cte.recursive {
-                for item in rewrite_corr_select(arm, &child_scopes, current_db, is) {
+                for item in rewrite_corr_select(arm, &child_scopes, current_db, is, ctx) {
                     push_corr_pending(&mut pending, item);
                 }
             }
             for (_, arm) in &mut cte.recursive_rest {
-                for item in rewrite_corr_select(arm, &child_scopes, current_db, is) {
+                for item in rewrite_corr_select(arm, &child_scopes, current_db, is, ctx) {
                     push_corr_pending(&mut pending, item);
                 }
             }
@@ -15288,6 +15360,7 @@ fn rewrite_corr_select(
             is,
             &mut local_map,
             pending,
+            ctx,
         );
     };
     for field in &mut select.fields {
@@ -15317,6 +15390,7 @@ fn rewrite_corr_select(
             is,
             &mut local_map,
             &mut pending,
+            ctx,
         );
     }
 
@@ -15330,7 +15404,9 @@ fn rewrite_corr_select(
         let attaches_here = raw.iter().any(|col| ofgb_scope_resolves(&local, col));
         if attaches_here {
             attached.insert(item.alias.to_ascii_lowercase());
+            ctx.hidden_aliases.push(item.alias.clone());
             select.fields.push(sealdb_parser::ast::SelectField {
+                hidden: true,
                 expr: item.expr,
                 as_name: Some(item.alias),
                 orig_text: None,
@@ -15379,13 +15455,16 @@ fn rewrite_corr_select(
         }) {
             continue;
         }
-        let alias = next_corr_agg_alias();
+        let alias = ctx.next_alias();
+        ctx.hidden_aliases.push(alias.clone());
         select.fields.push(sealdb_parser::ast::SelectField {
+            hidden: true,
             expr: item.expr.clone(),
             as_name: Some(alias.clone()),
             orig_text: None,
         });
         item.expr = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+            corr_agg_placeholder: true,
             schema: None,
             table: None,
             name: alias,
@@ -15524,6 +15603,7 @@ fn collect_expr_column_names(expr: &ExprNode, out: &mut Vec<String>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_corr_from_item(
     item: &mut sealdb_parser::ast::FromItem,
     local: &OfgbLocalScope,
@@ -15532,6 +15612,7 @@ fn rewrite_corr_from_item(
     is: &InfoSchema,
     local_map: &mut HashMap<String, String>,
     pending: &mut Vec<CorrelatedAggHoist>,
+    ctx: &mut CorrAggRewriteCtx,
 ) {
     if let sealdb_parser::ast::FromItem::Join {
         left, right, on, ..
@@ -15545,6 +15626,7 @@ fn rewrite_corr_from_item(
             is,
             local_map,
             pending,
+            ctx,
         );
         rewrite_corr_from_item(
             right,
@@ -15554,11 +15636,22 @@ fn rewrite_corr_from_item(
             is,
             local_map,
             pending,
+            ctx,
         );
-        rewrite_corr_expr(on, local, child_scopes, current_db, is, local_map, pending);
+        rewrite_corr_expr(
+            on,
+            local,
+            child_scopes,
+            current_db,
+            is,
+            local_map,
+            pending,
+            ctx,
+        );
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_corr_expr(
     expr: &mut ExprNode,
     local: &OfgbLocalScope,
@@ -15567,15 +15660,18 @@ fn rewrite_corr_expr(
     is: &InfoSchema,
     local_map: &mut HashMap<String, String>,
     pending: &mut Vec<CorrelatedAggHoist>,
+    ctx: &mut CorrAggRewriteCtx,
 ) {
     match expr {
         ExprNode::ScalarSubquery(sub) => {
-            for item in rewrite_corr_result_set(&mut sub.query, child_scopes, current_db, is) {
+            for item in rewrite_corr_result_set(&mut sub.query, child_scopes, current_db, is, ctx) {
                 push_corr_pending(pending, item);
             }
         }
         ExprNode::Exists(exists) => {
-            for item in rewrite_corr_result_set(&mut exists.query, child_scopes, current_db, is) {
+            for item in
+                rewrite_corr_result_set(&mut exists.query, child_scopes, current_db, is, ctx)
+            {
                 push_corr_pending(pending, item);
             }
         }
@@ -15588,8 +15684,9 @@ fn rewrite_corr_expr(
                 is,
                 local_map,
                 pending,
+                ctx,
             );
-            for item in rewrite_corr_result_set(&mut sub.query, child_scopes, current_db, is) {
+            for item in rewrite_corr_result_set(&mut sub.query, child_scopes, current_db, is, ctx) {
                 push_corr_pending(pending, item);
             }
         }
@@ -15602,14 +15699,24 @@ fn rewrite_corr_expr(
                 is,
                 local_map,
                 pending,
+                ctx,
             );
-            for item in rewrite_corr_result_set(&mut cmp.query, child_scopes, current_db, is) {
+            for item in rewrite_corr_result_set(&mut cmp.query, child_scopes, current_db, is, ctx) {
                 push_corr_pending(pending, item);
             }
         }
         ExprNode::Func(func) => {
             for arg in &mut func.args {
-                rewrite_corr_expr(arg, local, child_scopes, current_db, is, local_map, pending);
+                rewrite_corr_expr(
+                    arg,
+                    local,
+                    child_scopes,
+                    current_db,
+                    is,
+                    local_map,
+                    pending,
+                    ctx,
+                );
             }
             for (order_expr, _) in &mut func.order_by {
                 rewrite_corr_expr(
@@ -15620,6 +15727,7 @@ fn rewrite_corr_expr(
                     is,
                     local_map,
                     pending,
+                    ctx,
                 );
             }
             if is_aggregate_func_name(&func.name) {
@@ -15642,9 +15750,10 @@ fn rewrite_corr_expr(
                     let key = orig.restore_string();
                     let alias = local_map
                         .entry(key)
-                        .or_insert_with(next_corr_agg_alias)
+                        .or_insert_with(|| ctx.next_alias())
                         .clone();
                     *expr = ExprNode::Column(ColumnNameExpr {
+                        corr_agg_placeholder: true,
                         schema: None,
                         table: None,
                         name: alias.clone(),
@@ -15662,6 +15771,7 @@ fn rewrite_corr_expr(
                 is,
                 local_map,
                 pending,
+                ctx,
             );
             rewrite_corr_expr(
                 &mut bin.right,
@@ -15671,6 +15781,7 @@ fn rewrite_corr_expr(
                 is,
                 local_map,
                 pending,
+                ctx,
             );
         }
         ExprNode::Unary(unary) => rewrite_corr_expr(
@@ -15681,6 +15792,7 @@ fn rewrite_corr_expr(
             is,
             local_map,
             pending,
+            ctx,
         ),
         ExprNode::Cast(cast) => rewrite_corr_expr(
             &mut cast.expr,
@@ -15690,6 +15802,7 @@ fn rewrite_corr_expr(
             is,
             local_map,
             pending,
+            ctx,
         ),
         ExprNode::InList(list) => {
             rewrite_corr_expr(
@@ -15700,6 +15813,7 @@ fn rewrite_corr_expr(
                 is,
                 local_map,
                 pending,
+                ctx,
             );
             for item in &mut list.list {
                 rewrite_corr_expr(
@@ -15710,6 +15824,7 @@ fn rewrite_corr_expr(
                     is,
                     local_map,
                     pending,
+                    ctx,
                 );
             }
         }
@@ -15722,6 +15837,7 @@ fn rewrite_corr_expr(
                 is,
                 local_map,
                 pending,
+                ctx,
             );
             rewrite_corr_expr(
                 &mut between.low,
@@ -15731,6 +15847,7 @@ fn rewrite_corr_expr(
                 is,
                 local_map,
                 pending,
+                ctx,
             );
             rewrite_corr_expr(
                 &mut between.high,
@@ -15740,6 +15857,7 @@ fn rewrite_corr_expr(
                 is,
                 local_map,
                 pending,
+                ctx,
             );
         }
         ExprNode::Like(like) => {
@@ -15751,6 +15869,7 @@ fn rewrite_corr_expr(
                 is,
                 local_map,
                 pending,
+                ctx,
             );
             rewrite_corr_expr(
                 &mut like.pattern,
@@ -15760,6 +15879,7 @@ fn rewrite_corr_expr(
                 is,
                 local_map,
                 pending,
+                ctx,
             );
         }
         ExprNode::IsNull(is_null) => rewrite_corr_expr(
@@ -15770,6 +15890,7 @@ fn rewrite_corr_expr(
             is,
             local_map,
             pending,
+            ctx,
         ),
         ExprNode::Case(case) => {
             if let Some(operand) = &mut case.operand {
@@ -15781,6 +15902,7 @@ fn rewrite_corr_expr(
                     is,
                     local_map,
                     pending,
+                    ctx,
                 );
             }
             for (when, then) in &mut case.when_then {
@@ -15792,6 +15914,7 @@ fn rewrite_corr_expr(
                     is,
                     local_map,
                     pending,
+                    ctx,
                 );
                 rewrite_corr_expr(
                     then,
@@ -15801,6 +15924,7 @@ fn rewrite_corr_expr(
                     is,
                     local_map,
                     pending,
+                    ctx,
                 );
             }
             if let Some(else_expr) = &mut case.else_expr {
@@ -15812,12 +15936,22 @@ fn rewrite_corr_expr(
                     is,
                     local_map,
                     pending,
+                    ctx,
                 );
             }
         }
         ExprNode::Window(window) => {
             for arg in &mut window.args {
-                rewrite_corr_expr(arg, local, child_scopes, current_db, is, local_map, pending);
+                rewrite_corr_expr(
+                    arg,
+                    local,
+                    child_scopes,
+                    current_db,
+                    is,
+                    local_map,
+                    pending,
+                    ctx,
+                );
             }
             for part in &mut window.spec.partition_by {
                 rewrite_corr_expr(
@@ -15828,6 +15962,7 @@ fn rewrite_corr_expr(
                     is,
                     local_map,
                     pending,
+                    ctx,
                 );
             }
             for item in &mut window.spec.order_by {
@@ -15839,6 +15974,7 @@ fn rewrite_corr_expr(
                     is,
                     local_map,
                     pending,
+                    ctx,
                 );
             }
         }
@@ -15852,6 +15988,7 @@ fn rewrite_corr_expr(
                     is,
                     local_map,
                     pending,
+                    ctx,
                 );
             }
         }
@@ -15863,36 +16000,37 @@ fn rewrite_correlated_aggregates_in_stmt(
     stmt: &mut Statement,
     is: &InfoSchema,
     current_db: &str,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut ctx = CorrAggRewriteCtx::default();
     match stmt {
         Statement::Select(select) => {
-            let pending = rewrite_corr_select(select, &[], current_db, is);
+            let pending = rewrite_corr_select(select, &[], current_db, is, &mut ctx);
             debug_assert!(pending.is_empty());
         }
         Statement::SetOpr(set) => {
-            let mut pending = rewrite_corr_select(&mut set.first, &[], current_db, is);
+            let mut pending = rewrite_corr_select(&mut set.first, &[], current_db, is, &mut ctx);
             for (_, arm) in &mut set.rest {
-                for item in rewrite_corr_select(arm, &[], current_db, is) {
+                for item in rewrite_corr_select(arm, &[], current_db, is, &mut ctx) {
                     push_corr_pending(&mut pending, item);
                 }
             }
             if let Some(with) = &mut set.with {
                 for cte in &mut with.ctes {
-                    for item in rewrite_corr_select(&mut cte.query, &[], current_db, is) {
+                    for item in rewrite_corr_select(&mut cte.query, &[], current_db, is, &mut ctx) {
                         push_corr_pending(&mut pending, item);
                     }
                     for (_, arm) in &mut cte.set_rest {
-                        for item in rewrite_corr_select(arm, &[], current_db, is) {
+                        for item in rewrite_corr_select(arm, &[], current_db, is, &mut ctx) {
                             push_corr_pending(&mut pending, item);
                         }
                     }
                     if let Some((_, arm)) = &mut cte.recursive {
-                        for item in rewrite_corr_select(arm, &[], current_db, is) {
+                        for item in rewrite_corr_select(arm, &[], current_db, is, &mut ctx) {
                             push_corr_pending(&mut pending, item);
                         }
                     }
                     for (_, arm) in &mut cte.recursive_rest {
-                        for item in rewrite_corr_select(arm, &[], current_db, is) {
+                        for item in rewrite_corr_select(arm, &[], current_db, is, &mut ctx) {
                             push_corr_pending(&mut pending, item);
                         }
                     }
@@ -15901,15 +16039,11 @@ fn rewrite_correlated_aggregates_in_stmt(
             debug_assert!(pending.is_empty());
         }
         Statement::Explain(explain) => {
-            rewrite_correlated_aggregates_in_stmt(&mut explain.stmt, is, current_db)?;
+            return rewrite_correlated_aggregates_in_stmt(&mut explain.stmt, is, current_db);
         }
         _ => {}
     }
-    Ok(())
-}
-
-fn is_corr_agg_hidden_column(name: &str) -> bool {
-    name.replace('`', "").starts_with(CORR_AGG_PREFIX)
+    Ok(ctx.hidden_aliases)
 }
 
 fn ofgb_scopes_resolve(scopes: &[OfgbLocalScope], col: &ColumnNameExpr) -> bool {
@@ -28361,6 +28495,7 @@ fn try_merge_simple_view(
             .iter()
             .zip(view_select.fields.iter())
             .map(|(n, f)| sealdb_parser::ast::SelectField {
+                hidden: f.hidden,
                 expr: f.expr.clone(),
                 as_name: Some(n.clone()),
                 orig_text: None,
@@ -35222,6 +35357,81 @@ mod view4_nested_derived_tests {
             create.contains("view_t") && create.contains("tb1"),
             "nested derived lost: {create}"
         );
+    }
+}
+
+#[cfg(test)]
+mod correlated_aggregate_tests {
+    use super::*;
+
+    #[test]
+    fn correlated_aggregate_hidden_columns_are_structured() {
+        let session = Session::new();
+        session
+            .execute_stmt("create database if not exists corr_agg_t")
+            .unwrap();
+        session.execute_stmt("use corr_agg_t").unwrap();
+        session
+            .execute_stmt("create table t1 (a int, b int)")
+            .unwrap();
+        session.execute_stmt("create table t2 (c int)").unwrap();
+        session
+            .execute_stmt("insert into t1 values (1, 10), (2, 20)")
+            .unwrap();
+        session.execute_stmt("insert into t2 values (1)").unwrap();
+
+        let result = session
+            .execute_stmt("select a, (select sum(t1.b) from t2) as s from t1 group by a order by a")
+            .unwrap();
+        assert_eq!(result.columns, vec!["a", "s"]);
+        assert_eq!(
+            result.display_rows(),
+            vec![
+                vec!["1".to_string(), "10".to_string()],
+                vec!["2".to_string(), "20".to_string()],
+            ]
+        );
+
+        // A user alias equal to the synthetic internal naming scheme must not
+        // collide with the hidden aggregate column.
+        let result = session
+            .execute_stmt(
+                "select a as agg_0, (select sum(t1.b) from t2) as s from t1 group by a order by agg_0",
+            )
+            .unwrap();
+        assert_eq!(result.columns, vec!["agg_0", "s"]);
+        assert_eq!(
+            result.display_rows(),
+            vec![
+                vec!["1".to_string(), "10".to_string()],
+                vec!["2".to_string(), "20".to_string()],
+            ]
+        );
+
+        let stmts = session
+            .parser
+            .parse_sql("SELECT a, (SELECT SUM(t1.b) FROM t2) FROM t1 GROUP BY a")
+            .unwrap();
+        let mut stmt = stmts.into_iter().next().unwrap();
+        let is = session.domain.infoschema();
+        let hidden = rewrite_correlated_aggregates_in_stmt(&mut stmt, &is, "corr_agg_t").unwrap();
+        assert_eq!(hidden.len(), 1);
+        assert!(!hidden[0].contains("__sealdb"));
+        let Statement::Select(select) = &stmt else {
+            panic!("expected SELECT");
+        };
+        let hidden_field = select
+            .fields
+            .iter()
+            .find(|field| field.hidden)
+            .expect("hidden field");
+        assert_eq!(hidden_field.as_name.as_deref(), Some(hidden[0].as_str()));
+        let placeholder = select
+            .fields
+            .iter()
+            .find(|field| !field.hidden && field.expr.has_corr_agg_placeholder())
+            .expect("placeholder reference");
+        assert!(placeholder.expr.has_corr_agg_placeholder());
     }
 }
 

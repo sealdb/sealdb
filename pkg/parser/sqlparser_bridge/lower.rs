@@ -19252,6 +19252,7 @@ fn isolate_setopr_group(query: &Query, ctx: &ParseContext) -> Result<SelectStmt>
     };
     Ok(SelectStmt {
         fields: vec![SelectField {
+            hidden: false,
             expr: ExprNode::Value(ValueExpr {
                 datum: Datum::Bytes(b"*".to_vec()),
             }),
@@ -20102,11 +20103,13 @@ fn using_on_expr(left: &TableName, right: &TableName, cols: &[String]) -> Result
         ExprNode::Binary(crate::ast::expressions::BinaryOpExpr {
             op: Op::Eq,
             left: Box::new(ExprNode::Column(crate::ast::expressions::ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(left.name.clone()),
                 name: col.clone(),
             })),
             right: Box::new(ExprNode::Column(crate::ast::expressions::ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(right.name.clone()),
                 name: col.clone(),
@@ -23019,21 +23022,25 @@ fn object_name_parts(name: &ObjectName) -> Result<Vec<String>> {
 fn lower_select_item(item: &SelectItem, ctx: &ParseContext) -> Result<SelectField> {
     match item {
         SelectItem::UnnamedExpr(expr) => Ok(SelectField {
+            hidden: false,
             expr: lower_expr(expr, ctx)?,
             as_name: None,
             orig_text: None,
         }),
         SelectItem::ExprWithAlias { expr, alias } => Ok(SelectField {
+            hidden: false,
             expr: lower_expr(expr, ctx)?,
             as_name: Some(alias.value.clone()),
             orig_text: None,
         }),
         SelectItem::ExprWithAliases { expr, aliases } => Ok(SelectField {
+            hidden: false,
             expr: lower_expr(expr, ctx)?,
             as_name: aliases.first().map(|a| a.value.clone()),
             orig_text: None,
         }),
         SelectItem::Wildcard(_) => Ok(SelectField {
+            hidden: false,
             expr: ExprNode::Value(ValueExpr {
                 datum: Datum::Bytes(b"*".to_vec()),
             }),
@@ -23054,7 +23061,9 @@ fn lower_select_item(item: &SelectItem, ctx: &ParseContext) -> Result<SelectFiel
                 _ => String::new(),
             };
             Ok(SelectField {
+                hidden: false,
                 expr: ExprNode::Column(crate::ast::expressions::ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(table),
                     name: "*".to_string(),
@@ -23524,6 +23533,7 @@ fn lower_expr(expr: &Expr, ctx: &ParseContext) -> Result<ExprNode> {
             Ok(ExprNode::Value(ValueExpr { datum: Datum::Null }))
         }
         Expr::Identifier(ident) => Ok(ExprNode::Column(crate::ast::expressions::ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: None,
             name: ident.value.clone(),
@@ -23545,6 +23555,7 @@ fn lower_expr(expr: &Expr, ctx: &ParseContext) -> Result<ExprNode> {
                 _ => return Err(Error::unsupported(format!("column name {expr}"))),
             };
             Ok(ExprNode::Column(crate::ast::expressions::ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema,
                 table,
                 name,

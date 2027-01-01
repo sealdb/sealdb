@@ -24,7 +24,7 @@
 |---|---|---|---|---|
 | 会话状态 | `SessionVars`/`StmtCtx` 显式结构体，随执行上下文传递 | `Session` 内大量 `Mutex<...>` 字段 + 将部分会话态发布到 `sealdb_expression`/`sealdb_privilege` 的**线程局部**（collation、charset、week_format、block_encryption_mode、window/merge concurrency、current user/role 等，见 :1940-2010） | S2 | 隐式线程局部状态要求“每语句钉在同线程”；多线程/并行执行器无法可靠继承（见 AU-016 MPP/Apply worker 风险） |
 | 主流程 | 预处理 → 权限 → 规划 → 执行 → 后处理 | `execute_one_inner` 前插 4 个 golden 拦截器（AU-018）；之后展开 `GROUP BY` 序号、发布会话态、权限检查、schema lease 检查、`IMPORT INTO`/临时表/TRUNCATE 分支、DDL 走 `domain.execute_ddl`、DML/查询走 planner+executor | S2/S3 | 见 AU-018/AU-019 |
-| 合成符号 | 无 | 剩余 `__sealdb_corr_agg_`（:14822）、`__SEALDB_VARCOLL`/`__SEALDB_ASSIGN`/`__SEALDB_GETVAR`；`__sealdb_temporary` schema、`__sealdb_stale_txn`、`__sealdb_character_set__` 与 `__sealdb_batch_where` 已分别迁出至真实 schema 临时表覆盖、会话字段、专用 AST 语句与显式 restore API | S2 / D1,D8 | 属 AU-004 哨兵模式 |
+| 合成符号 | 无 | 剩余 `__SEALDB_VARCOLL`/`__SEALDB_ASSIGN`/`__SEALDB_GETVAR`；`__sealdb_corr_agg_`、`__sealdb_temporary` schema、`__sealdb_stale_txn`、`__sealdb_character_set__` 与 `__sealdb_batch_where` 已分别迁出至结构化隐藏字段/占位引用、真实 schema 临时表覆盖、会话字段、专用 AST 语句与显式 restore API | S2 / D1,D8 | 属 AU-004 哨兵模式 |
 | DDL | DDL 通过 job 队列异步执行（owner 调度、多 schema state） | 会话内直接调用 `domain.execute_ddl`（同步、单 schema state，见 `ddl/*.md`） | S2 | 见 AU-020 |
 | 错误分支 | errno + warnings 累积在 `StmtCtx` | 本地 `last_warnings`/`last_error`；**执行后被 golden `override_warnings` 覆盖**（:867-883） | S2/S3 | 见 AU-018 |
 | 边界语义 | 系统变量按作用域（GLOBAL/SESSION/会话态）分层 | `sysvar_overrides` + `stmt_sysvar_overrides`（`SET_VAR` 提示）+ 类型化 getter 三级回退（:21652-21675） | S1 | 对齐语义较细致 |
@@ -50,7 +50,7 @@
 |---|---|---|---|---|
 | 4 个 golden 拦截器接入 `execute_one_inner` + warning 覆盖 | `session.rs:1883-1913,862-883` | S3 / D8 | P0 | E1（AU-018） |
 | 会话态经线程局部隐式广播（collation/charset/user/week_format/并发度等） | `session.rs:1940-2010,21652-21675` | S2 / D2,D7 | P1 | E1 |
-| `__sealdb_*` 内部标记（corr_agg 等；stale_txn、character_set、batch_where 与 temporary schema 已消除） | `session.rs:14822,18291` | S2 / D1,D8 | P2 | E1 |
+| `__SEALDB_*` 内部标记（corr_agg、stale_txn、character_set、batch_where 与 temporary schema 已消除） | `session.rs:18291` | S2 / D1,D8 | P2 | E1 |
 | 单文件 34,571 行（包 37,681 行）承担过多职责 | `session.rs` 全文 | S2 / D11,D12 | P2 | E1+E2 |
 | 调试/跟踪 env 读取（`SEALDB_DBG_PLAN` 等） | `session.rs:816,3709,4097,4116,4220,4893,8504,9679-9764` | S1 / D11 | P3 | E1 |
 
@@ -121,3 +121,14 @@
   - 新增 `infoschema::tests::temp_table_shadows_permanent_under_real_schema`；`table/temptable`、`session/temporary_table`、`bindinfo/temptable` 通过。
 - **验证**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：`__sealdb_corr_agg_`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 13. 修复记录（2027-01-01，AU-019 内部标记部分：corr_agg）
+
+- **问题**：相关聚合提升通过向 SELECT 列表追加 `__sealdb_corr_agg_<id>` 列名、按列名前缀识别占位符并在会话结果后处理按前缀剥离，内部命名协议渗透 AST、planner 提示校验与结果处理。
+- **修复**：
+  - `pkg/parser/ast/dml.rs`：`SelectField` 新增 `hidden` 标志；`pkg/parser/ast/expressions.rs`：`ColumnNameExpr` 新增 `corr_agg_placeholder` 标志与 `ExprNode::has_corr_agg_placeholder()` 结构化查询，删除按前缀判定。
+  - `pkg/session/session.rs`：删除 `CORR_AGG_PREFIX`/`CORR_AGG_COUNTER`/`is_corr_agg_hidden_column`；新增 `CorrAggRewriteCtx` 维护隐藏别名列表与已用名称集合，生成不与用户字段/列冲突的别名；提升字段标记 `hidden = true`，占位引用标记 `corr_agg_placeholder = true`；`rewrite_correlated_aggregates_in_stmt` 返回隐藏别名集合，`execute_one_inner` 按集合精确剥离输出列。
+  - `pkg/planner/core/planbuilder.rs`：`select_is_correlated` 改为检查 `has_corr_agg_placeholder()` 结构化标志。
+  - 新增 `correlated_aggregate_tests::correlated_aggregate_hidden_columns_are_structured`，覆盖执行结果、用户同命名别名冲突避免与 AST 结构化标志。
+- **验证**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：会话态线程局部广播与 34k 行单体仍 open（AU-019 其余部分）。

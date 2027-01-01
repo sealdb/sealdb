@@ -302,6 +302,7 @@ mod tests {
     fn by_id() -> Vec<ByItem> {
         vec![ByItem {
             expr: ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: "id".to_string(),

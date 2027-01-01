@@ -373,6 +373,7 @@ fn key_column_expr(key_text: &str, original: &ExprNode) -> ExprNode {
         _ => (None, None),
     };
     ExprNode::Column(ColumnNameExpr {
+        corr_agg_placeholder: false,
         schema,
         table,
         name: key_text.to_string(),
@@ -459,6 +460,7 @@ mod tests {
         ExprNode::Binary(BinaryOpExpr {
             op: Op::Eq,
             left: Box::new(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: "a".into(),
@@ -485,6 +487,7 @@ mod tests {
         let expr = ExprNode::Binary(BinaryOpExpr {
             op: Op::Eq,
             left: Box::new(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: "a".into(),
@@ -533,6 +536,7 @@ mod tests {
         );
         let expr = ExprNode::InList(InListExpr {
             expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: "col1".into(),

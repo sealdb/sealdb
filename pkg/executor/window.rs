@@ -831,7 +831,9 @@ fn expand_star_fields(schema: &[String]) -> Vec<sealdb_parser::ast::SelectField>
                 == 1;
             let name = if unique { base } else { (*name).clone() };
             sealdb_parser::ast::SelectField {
+                hidden: false,
                 expr: ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: None,
                     name,

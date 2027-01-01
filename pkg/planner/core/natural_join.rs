@@ -529,6 +529,7 @@ fn equi_column(col: &str, left_table: &str, right_table: &str) -> ExprNode {
 
 fn column_ref(table: &str, col: &str) -> ExprNode {
     ExprNode::Column(ColumnNameExpr {
+        corr_agg_placeholder: false,
         schema: None,
         table: Some(table.to_string()),
         name: col.to_string(),

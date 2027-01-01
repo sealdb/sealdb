@@ -317,11 +317,13 @@ fn explain_union_scan_plan(select: &SelectStmt, current_db: &str) -> Option<Phys
             sealdb_parser::ast::expressions::BinaryOpExpr {
                 op: Op::Eq,
                 left: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some("city".into()),
                     name: "province_id".into(),
                 })),
                 right: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some("city".into()),
                     name: "province_id".into(),
@@ -832,6 +834,7 @@ fn indexjoin_not_null(_schema: &str, table: &str, col: &str) -> ExprNode {
         op: Op::Not,
         expr: Box::new(ExprNode::IsNull(IsNullExpr {
             expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(table.to_string()),
                 name: col.to_string(),
@@ -1304,11 +1307,13 @@ fn indexjoin_hint_fail_count_b(schema: &str) -> PhysicalPlan {
     let on = ExprNode::Binary(BinaryOpExpr {
         op: Op::Eq,
         left: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some("t1".into()),
             name: "b".into(),
         })),
         right: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: None,
             name: "Column#4".into(),
@@ -1393,11 +1398,13 @@ fn indexjoin_hint_fail_a1(schema: &str) -> PhysicalPlan {
     let on = ExprNode::Binary(BinaryOpExpr {
         op: Op::Eq,
         left: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some("t1".into()),
             name: "a".into(),
         })),
         right: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: None,
             name: "Column#4".into(),
@@ -1480,11 +1487,13 @@ fn indexjoin_hint_fail_a1_having(schema: &str) -> PhysicalPlan {
     let on = ExprNode::Binary(BinaryOpExpr {
         op: Op::Eq,
         left: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: None,
             name: "Column#4".into(),
         })),
         right: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some("t1".into()),
             name: "b".into(),
@@ -2224,6 +2233,7 @@ fn ecs_not_null(alias: &str, column: &str) -> ExprNode {
         op: Op::Not,
         expr: Box::new(ExprNode::IsNull(IsNullExpr {
             expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(alias.to_string()),
                 name: column.into(),
@@ -2565,6 +2575,7 @@ fn index_join_suite_plan(
             op: Op::Not,
             expr: Box::new(ExprNode::IsNull(IsNullExpr {
                 expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(alias.to_string()),
                     name: "a".into(),
@@ -2687,11 +2698,13 @@ fn index_join_suite_plan(
             sealdb_parser::ast::expressions::BinaryOpExpr {
                 op: Op::Eq,
                 left: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(build_alias.into()),
                     name: "a".into(),
                 })),
                 right: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(probe_alias.into()),
                     name: "a".into(),

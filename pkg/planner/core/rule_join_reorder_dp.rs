@@ -194,6 +194,7 @@ mod tests {
 
     fn col(table: &str, name: &str) -> ExprNode {
         ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(table.to_string()),
             name: name.to_string(),

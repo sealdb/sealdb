@@ -267,6 +267,7 @@ fn shard_index_shapes(info: &TableInfo) -> Vec<ShardIndex> {
             name: func.name.clone(),
             args: vec![ExprNode::Column(
                 sealdb_parser::ast::expressions::ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(info.name.o().to_string()),
                     name: column.name.trim_matches('`').to_string(),
@@ -514,6 +515,7 @@ pub fn substitute_generated_columns(info: &TableInfo, select: &SelectStmt) -> Op
                 field_out.as_name = Some(field.expr.name());
             }
             field_out.expr = ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: name.clone(),
@@ -564,6 +566,7 @@ fn substitute_expr_impl(
         {
             *changed = true;
             return ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: name.clone(),
@@ -574,6 +577,7 @@ fn substitute_expr_impl(
         if let Some((_, name)) = columns.iter().find(|(candidate, _)| *candidate == key) {
             *changed = true;
             return ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: name.clone(),

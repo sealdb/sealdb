@@ -114,6 +114,7 @@ mod tests {
 
     fn qualified(table: Option<&str>, name: &str) -> ExprNode {
         ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: table.map(|t| t.to_string()),
             name: name.to_string(),

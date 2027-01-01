@@ -409,7 +409,9 @@ fn push_star_fields(
 ) -> Result<()> {
     for name in &source.columns {
         fields.push(SelectField {
+            hidden: false,
             expr: ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: schema.clone(),
                 table: source.table.clone(),
                 name: name.clone(),

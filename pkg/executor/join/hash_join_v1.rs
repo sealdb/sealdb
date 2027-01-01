@@ -2515,11 +2515,13 @@ mod tests {
             on: ExprNode::Binary(BinaryOpExpr {
                 op: Op::Eq,
                 left: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some("t1".to_string()),
                     name: "id".to_string(),
                 })),
                 right: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some("t2".to_string()),
                     name: "id".to_string(),

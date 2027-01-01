@@ -1375,6 +1375,7 @@ fn bind_select_with_cte_schemas(
         .fields
         .iter()
         .map(|field| SelectField {
+            hidden: field.hidden,
             expr: bind_expr(&field.expr, ctx, inner_tables.as_slice(), &inner_cols),
             as_name: field.as_name.clone(),
             orig_text: field.orig_text.clone(),

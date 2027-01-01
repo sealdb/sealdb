@@ -1144,6 +1144,7 @@ fn rewrite_expr(expr: ExprNode, outputs: &[(String, u32)], cursor: &mut [usize])
             let idx = idx.or_else(|| (!outputs.is_empty()).then_some(0));
             match idx {
                 Some(i) => ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: None,
                     name: format!("Column#{}", outputs[i].1),

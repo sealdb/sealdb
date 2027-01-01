@@ -112,6 +112,8 @@ pub struct SelectField {
     pub as_name: Option<String>,
     /// Original select-list text (`field.Text()` in TiDB) for projection naming.
     pub orig_text: Option<String>,
+    /// Internal output field synthesized by a rewrite; not exposed to callers.
+    pub hidden: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

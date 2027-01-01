@@ -141,6 +141,7 @@ fn find_window(expr: &ExprNode) -> Option<&WindowFuncExpr> {
 fn push_refs_as_columns(expr: &ExprNode, out: &mut Vec<ExprNode>) {
     for (table, name) in expr.referenced_columns() {
         let col = ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table,
             name,
@@ -402,6 +403,7 @@ fn derived_columns(select: &SelectStmt, alias: &str) -> Vec<String> {
 
 fn column(table: &str, name: &str) -> ExprNode {
     ExprNode::Column(ColumnNameExpr {
+        corr_agg_placeholder: false,
         schema: None,
         table: Some(table.to_string()),
         name: name.to_string(),

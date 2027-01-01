@@ -1204,6 +1204,7 @@ mod tests {
 
     fn col(name: &str) -> ExprNode {
         ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: None,
             name: name.to_string(),

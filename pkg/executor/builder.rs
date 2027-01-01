@@ -1323,6 +1323,7 @@ impl ExecutorBuilder {
                             .iter()
                             .map(|name| {
                                 ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                                    corr_agg_placeholder: false,
                                     schema: None,
                                     table: None,
                                     name: name.clone(),
@@ -1399,6 +1400,7 @@ impl ExecutorBuilder {
                         let text =
                             sealdb_parser::ast::ExprNode::Func(spec.clone()).restore_string();
                         cloned.fields.push(sealdb_parser::ast::SelectField {
+                            hidden: false,
                             expr: sealdb_parser::ast::ExprNode::Func(spec.clone()),
                             as_name: Some(text),
                             orig_text: None,
@@ -1538,6 +1540,7 @@ impl ExecutorBuilder {
                                 let name = field_output_name(field);
                                 field.expr = ExprNode::Column(
                                     sealdb_parser::ast::expressions::ColumnNameExpr {
+                                        corr_agg_placeholder: false,
                                         schema: None,
                                         table: None,
                                         name,
@@ -2817,6 +2820,7 @@ fn order_by_from_plan_info(by_info: &str) -> Option<Vec<ByItem>> {
         }
         out.push(ByItem {
             expr: ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: name.to_string(),
@@ -3659,6 +3663,7 @@ fn rewrite_window_order_keys(
                         && let Some(name) = output_schema.get(idx)
                     {
                         return ExprNode::Column(ColumnNameExpr {
+                            corr_agg_placeholder: false,
                             schema: None,
                             table: None,
                             name: name.clone(),
@@ -3908,6 +3913,7 @@ fn rewrite_order_by_aggregates_for_select(select: &SelectStmt, by: &mut [ByItem]
                 .eq_ignore_ascii_case(&order_text)
         }) {
             item.expr = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: crate::aggregate::agg_hash_executor::select_field_schema_name(field),
@@ -3986,6 +3992,7 @@ fn remap_injected_sort_keys(child: &PhysicalPlan, stmt: &Statement, by: &mut [By
             });
         } else if aligned && let Some(marker) = markers.get(marker_idx) {
             item.expr = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: marker.clone(),
@@ -4124,6 +4131,7 @@ fn expand_projection_fields(
                 };
                 exprs.push(ExprNode::Column(
                     sealdb_parser::ast::expressions::ColumnNameExpr {
+                        corr_agg_placeholder: false,
                         schema: None,
                         table,
                         name: name.clone(),
@@ -7172,7 +7180,9 @@ fn widen_insert_source(
     }
     for (alias, column) in &needed {
         select.fields.push(sealdb_parser::ast::SelectField {
+            hidden: false,
             expr: ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(alias.clone()),
                 name: column.clone(),
@@ -7603,6 +7613,7 @@ fn parse_qualified_column(text: &str) -> Option<sealdb_parser::ast::expressions:
     let name = parts.next()?.to_string();
     let table = parts.next().map(|t| t.to_string());
     Some(sealdb_parser::ast::expressions::ColumnNameExpr {
+        corr_agg_placeholder: false,
         schema: None,
         table,
         name,

@@ -10,7 +10,7 @@
 | `pkg/planner` | 119,341* | `simulated` | S2/S3 | 7 个 `explain_*.rs` + `explain.rs` golden 伪装（多 schema 门控，26 处 `current_db_name()`）；Cascades 骨架；ranger/统计估计简化；explain 展示字段混入计划与规则；`pushed` 文本标记 | AU-001/002/003/005/006/007/009/010/011/028/029 |
 | `pkg/executor` | 38,191 | `simplified` | S2/S3 | 执行器全量物化（16/31）；HashAgg 无 partial/流式；HashJoin 仅内存、无 full/merge/index、非等值退化笛卡尔；Apply 单线程+反向依赖 planner；Cop/BatchCop/MPP 已按 ADR-0015 收敛（单机 KV 默认/Cop RPC opt-in/MPP 显式拒绝） | AU-012/013/014/015/016/017/030 |
 | `pkg/expression` | 18,269 | `faithful`（局部 S2） | S1/S2 | 合成函数（`__sealdb_*`）与线程局部 collation；`SEALDB_DEBUG_*` env | AU-004/008/019 |
-| `pkg/session` | 37,681 | `simulated` | S2/S3 | 4 个 golden 拦截器 + 1.19MB 内嵌数据；34k 行单体；线程局部广播；`__sealdb_corr_agg_`；BRIE S3 最小实现 | AU-018/019/024 |
+| `pkg/session` | 37,681 | `simulated` | S2/S3 | 4 个 golden 拦截器 + 1.19MB 内嵌数据；34k 行单体；线程局部广播；`__SEALDB_*` 内部标记；BRIE S3 最小实现 | AU-018/019/024 |
 | `pkg/parser` | 37,782 | `partial` | S2 | 88 个生产文本改写/辅助 `rewrite_*`（+1 测试）；16 个显式 `SHOW_*_SCHEMA` 伪 schema 等标记；2 块 16 个 thread_local 状态（12 个 `PENDING_*`）；合成函数；AST 承载运行态字段与原文 | AU-004/025/026 |
 | `pkg/infoschema` | 9,053 | `simplified` | S0/S2/S3 | `CLUSTER_*` 空表、`TIDB_INDEX_USAGE` 全零、`COLUMN_STATISTICS` 空、`PROCESSLIST` 线程局部、`stats_fm_sketch` golden 驱动空值；`metric_tables.rs` S0 | AU-023 |
 | `pkg/ddl` | 18,333 | `simulated` | S2 | 同步就地执行（无 reorg/多 state/owner/job 持久化）；`ALGORITHM/LOCK` 空操作；子分区剥离；生成列/序列默认值哨兵；EXCHANGE/REORG 文本重解析 CHECK | AU-020/021 |

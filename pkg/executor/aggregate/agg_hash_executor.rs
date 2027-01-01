@@ -333,6 +333,7 @@ impl HashAggExec {
                 None => (None, name.clone()),
             };
             self.any_exprs.push(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table,
                 name: column,
@@ -1136,6 +1137,7 @@ fn expand_star_fields(schema: &[String], table: Option<&str>) -> Vec<(ExprNode, 
                 (*name).clone()
             };
             let col = ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: reference,
@@ -1404,6 +1406,7 @@ pub(crate) fn rewrite_having(expr: &ExprNode, select: &SelectStmt) -> ExprNode {
                 .map(select_field_schema_name)
                 .unwrap_or(restored);
             ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name,

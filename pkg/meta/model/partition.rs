@@ -2487,6 +2487,7 @@ mod tests {
         ExprNode::Binary(BinaryOpExpr {
             op,
             left: Box::new(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: "id".into(),

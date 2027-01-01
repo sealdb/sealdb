@@ -232,6 +232,7 @@ mod tests {
 
     fn column(name: &str) -> ExprNode {
         ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: None,
             name: name.to_string(),

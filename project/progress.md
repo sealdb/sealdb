@@ -6909,3 +6909,14 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `project/audit/ledger.md` AU-019、`audit/cards/session/session.md` §12、`audit/cards/executor/show.md` §8、`audit/gaps.md`、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 与 `project/status-report.md` 同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：AU-019 仍为 open——`__sealdb_corr_agg_`、会话态线程局部广播与 34k 行单体未动。
+
+### 2027-01-01 — 相关聚合隐藏列结构化（AU-019 内部标记部分）
+
+- **改动**：
+  - `pkg/parser/ast/dml.rs`：`SelectField` 新增 `hidden` 标志；`pkg/parser/ast/expressions.rs`：`ColumnNameExpr` 新增 `corr_agg_placeholder` 标志，并新增 `ExprNode::has_corr_agg_placeholder()` 递归判定（含子查询/CTE）。
+  - `pkg/session/session.rs`：删除 `CORR_AGG_PREFIX`/`CORR_AGG_COUNTER`/`next_corr_agg_alias`/`is_corr_agg_hidden_column` 前缀协议；新增 `CorrAggRewriteCtx` 注册查询块名称、维护隐藏别名集合与已用名称，别名生成避免与用户字段/列冲突；提升字段写入 `hidden: true`，占位引用写入 `corr_agg_placeholder: true`；`rewrite_correlated_aggregates_in_stmt` 返回隐藏别名集合，`execute_one_inner` 按精确别名匹配剥离输出列。
+  - `pkg/planner/core/planbuilder.rs`：`select_is_correlated` 改查 `has_corr_agg_placeholder()` 结构化标志，不再按 `__sealdb_corr_agg_` 文本前缀判断。
+  - 新增 `correlated_aggregate_tests::correlated_aggregate_hidden_columns_are_structured`（执行结果不出隐藏列、用户 `agg_0` 别名不冲突、AST 隐藏/占位标志）；`expression/issues` 集成套件通过。
+  - `project/audit/ledger.md` AU-019、`audit/cards/session/session.md` §13、`audit/gaps.md`、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 与 `project/status-report.md` 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-019 仍为 open——会话态线程局部广播与 34k 行单体未动。

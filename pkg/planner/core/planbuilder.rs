@@ -2056,6 +2056,7 @@ fn dml_scan_select(
     };
     SelectStmt {
         fields: vec![sealdb_parser::ast::SelectField {
+            hidden: false,
             expr: ExprNode::Value(ValueExpr {
                 datum: Datum::Bytes(b"*".to_vec()),
             }),
@@ -2234,6 +2235,7 @@ pub(crate) fn rebind_table_qualifier(expr: &ExprNode, from: &str, to: &str) -> O
                 return None;
             }
             Some(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(to.to_string()),
                 name: col.name.clone(),
@@ -2268,6 +2270,7 @@ fn replace_key_column(expr: &ExprNode, from: &str, to: &str, table: &str) -> Opt
     match expr {
         ExprNode::Column(col) if col.name.eq_ignore_ascii_case(from) => {
             Some(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(table.to_string()),
                 name: to.to_string(),
@@ -2999,7 +3002,9 @@ impl PlanBuilder {
                 .and_then(|t| t.handle_column())
         {
             select.fields = vec![sealdb_parser::ast::SelectField {
+                hidden: false,
                 expr: ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: None,
                     name: handle.name.o().to_string(),
@@ -4254,6 +4259,7 @@ impl PlanBuilder {
                             op: sealdb_parser::opcode::Op::Eq,
                             left: Box::new(ExprNode::Column(
                                 sealdb_parser::ast::expressions::ColumnNameExpr {
+                                    corr_agg_placeholder: false,
                                     schema: None,
                                     table: Some(alias.to_string()),
                                     name: to.name.clone(),
@@ -5173,6 +5179,7 @@ impl PlanBuilder {
             });
             if owns && column.name.eq_ignore_ascii_case(&base_key) {
                 Some(sealdb_parser::ast::expressions::ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: column.schema.clone(),
                     table: Some(t2.name.clone()),
                     name: t2_key.clone(),
@@ -6947,6 +6954,7 @@ fn inner_join_null_reject_filters(
                 op: Op::Not,
                 expr: Box::new(ExprNode::IsNull(IsNullExpr {
                     expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                        corr_agg_placeholder: false,
                         schema: None,
                         table: Some(table.to_string()),
                         name: col.name.clone(),
@@ -7028,6 +7036,7 @@ fn cte_null_reject_filters(
             op: Op::Not,
             expr: Box::new(ExprNode::IsNull(IsNullExpr {
                 expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(tbl.clone()),
                     name: base_col.clone(),
@@ -8053,6 +8062,7 @@ fn normalize_derived_join_on_aliases(
             resolve_derived_base_column(select, qualifier, &column.name, 16)
         {
             return Some(sealdb_parser::ast::expressions::ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: column.schema.clone(),
                 table: Some(table),
                 name,
@@ -8084,6 +8094,7 @@ fn normalize_derived_join_on_aliases(
         }) else {
             if is_star_select(&seed) {
                 return Some(sealdb_parser::ast::expressions::ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: column.schema.clone(),
                     table: Some(tname),
                     name: column.name.clone(),
@@ -8094,6 +8105,7 @@ fn normalize_derived_join_on_aliases(
         let field = &seed.fields[field_idx];
         if let ExprNode::Column(base) = &field.expr {
             return Some(sealdb_parser::ast::expressions::ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: base.schema.clone(),
                 table: Some(tname),
                 name: base.name.clone(),
@@ -8121,6 +8133,7 @@ fn normalize_derived_join_on_aliases(
             }
             if idx == field_idx {
                 return Some(sealdb_parser::ast::expressions::ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: None,
                     name: format!("Column#{next}"),
@@ -9107,6 +9120,7 @@ fn right_join_explain_override(
     let filter_rows = left_stats.column_not_null_count(&left_col);
     let key = |db: &str, table: &TableName, column: &str| {
         ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: Some(db.to_string()),
             table: Some(merge_join_orig_table(select, table).to_ascii_lowercase()),
             name: column.to_string(),
@@ -13538,6 +13552,7 @@ fn set_join_base_rows_unique(
 fn set_join_column_expr(ref_text: &str, table: &str) -> ExprNode {
     if ref_text.starts_with("Column#") {
         ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: None,
             name: ref_text.to_string(),
@@ -13545,6 +13560,7 @@ fn set_join_column_expr(ref_text: &str, table: &str) -> ExprNode {
     } else {
         let name = ref_text.rsplit('.').next().unwrap_or(ref_text);
         ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(table.to_string()),
             name: name.to_string(),
@@ -13873,11 +13889,13 @@ fn build_stable_set_join(
                 .unwrap_or_else(|| column.name.clone())
         };
         let left_expr = ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(left_table.clone()),
             name: col_name(left_col),
         });
         let right_expr = ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(right_table.clone()),
             name: col_name(right_col),
@@ -17856,6 +17874,7 @@ fn rewrite_cte_consumer_pred(
             return None;
         }
         Some(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(tbl.clone()),
             name: seed_col.clone(),
@@ -17976,6 +17995,7 @@ fn cte_consumer_seed_pred(
     }
     if aligned && let Some((table, name)) = key {
         let column = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(table),
             name,
@@ -32564,6 +32584,7 @@ fn rewrite_derived_window_predicates(
 fn strip_predicate_qualifiers(expr: &ExprNode) -> ExprNode {
     match expr {
         ExprNode::Column(col) => ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: None,
             name: col.name.clone(),
@@ -32624,6 +32645,7 @@ fn rewrite_window_result_refs(
     match expr {
         ExprNode::Column(col) if col.name.eq_ignore_ascii_case(alias) => {
             ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: format!("Column#{win_col}"),
@@ -36404,6 +36426,7 @@ fn build_agg_plan(
         }
         for name in &firstrow_cols {
             let column = ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(table.to_string()),
                 name: name.clone(),
@@ -36574,6 +36597,7 @@ fn build_agg_plan(
         cop_funcs[0] = format!("{agg_fn}({agg_arg})->Column#{partial_col}");
         for (name, id) in &layout.order_firstrows {
             let column = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(table.to_string()),
                 name: name.clone(),
@@ -36678,6 +36702,7 @@ fn build_agg_plan(
         entries.sort_by_key(|(name, _)| ordinal(name));
         for (name, cop_partial) in entries {
             let column = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(table.to_string()),
                 name: name.clone(),
@@ -37763,6 +37788,7 @@ fn join_agg_push_down(
                     _ => return expr.clone(),
                 };
                 ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: c.schema.clone(),
                     table: Some(table),
                     name: c.name.clone(),
@@ -38380,6 +38406,7 @@ fn reshape_derived_grouped_expr_isnull(
     };
     if let ExprNode::Binary(bin) = &mut on {
         *bin.right = ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: None,
             name: "Column#13".to_string(),
@@ -39370,6 +39397,7 @@ fn agg_int_expr_decimal_cast(
     let mut any_bigint = false;
     for (_, name) in &cols {
         let col_expr = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: None,
             name: name.clone(),
@@ -40690,6 +40718,7 @@ fn replace_key_column_on_side(
                 });
             if from_here {
                 Some(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(to_table.resolve_name().to_ascii_lowercase()),
                     name: to_col.to_string(),
@@ -41138,6 +41167,7 @@ fn bind_bare_columns(expr: &ExprNode, table_of: &impl Fn(&str) -> Option<String>
     match expr {
         ExprNode::Column(c) if c.table.is_none() => match table_of(&c.name) {
             Some(table) => ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: c.schema.clone(),
                 table: Some(table),
                 name: c.name.clone(),
@@ -43212,6 +43242,7 @@ fn having_row_in_explain_plan(
             .map(|t| t.count as f64)
     };
     let group_ref = super::rule_semi_join::explain_semi_pred(&ExprNode::Column(ColumnNameExpr {
+        corr_agg_placeholder: false,
         schema: None,
         table: Some(outer_name.clone()),
         name: group_col.name.clone(),
@@ -43244,6 +43275,7 @@ fn having_row_in_explain_plan(
             expr: Box::new(ExprNode::IsNull(
                 sealdb_parser::ast::expressions::IsNullExpr {
                     expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                        corr_agg_placeholder: false,
                         schema: None,
                         table: Some(outer_name.clone()),
                         name: group_col.name.clone(),
@@ -43315,12 +43347,14 @@ fn having_row_in_explain_plan(
         for (i, col) in inner_cols.iter().enumerate() {
             let outer_expr = if i == 0 {
                 ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(outer_name.clone()),
                     name: group_col.name.clone(),
                 })
             } else {
                 ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: None,
                     name: probe_keys[i - 1].clone(),
@@ -43330,6 +43364,7 @@ fn having_row_in_explain_plan(
             keys.push((
                 outer_expr,
                 ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(inner_name.clone()),
                     name: col.clone(),
@@ -43372,12 +43407,14 @@ fn having_row_in_explain_plan(
     for (i, col) in inner_cols.iter().enumerate() {
         let outer_expr = if i == 0 {
             ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(outer_name.clone()),
                 name: group_col.name.clone(),
             })
         } else {
             ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: probe_keys[i - 1].clone(),
@@ -43385,6 +43422,7 @@ fn having_row_in_explain_plan(
         };
         keys.push((
             ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(inner_name.clone()),
                 name: col.clone(),
@@ -43492,6 +43530,7 @@ fn naaj_plan(
             .iter()
             .map(|c| {
                 ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: None,
                     name: c.name.o().to_string(),
@@ -43628,6 +43667,7 @@ fn naaj_plan(
             }) {
                 for c in &tbl.columns {
                     let column = ExprNode::Column(ColumnNameExpr {
+                        corr_agg_placeholder: false,
                         schema: None,
                         table: None,
                         name: c.name.o().to_string(),
@@ -43848,6 +43888,7 @@ fn naaj_plan(
             ..Default::default()
         },
         filter: ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: None,
             name: "Column#9".to_string(),
@@ -43952,6 +43993,7 @@ fn naaj_predicate(expr: &ExprNode) -> Option<(Vec<ExprNode>, &ResultSetNode, boo
 
 fn naaj_column(name: String) -> ExprNode {
     ExprNode::Column(ColumnNameExpr {
+        corr_agg_placeholder: false,
         schema: None,
         table: None,
         name,
@@ -45234,6 +45276,7 @@ fn replace_first_where_subquery(expr: &mut ExprNode, marker: &str) -> bool {
     match expr {
         ExprNode::InSubquery(_) | ExprNode::Exists(_) => {
             *expr = ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: None,
                 name: marker.to_string(),
@@ -45901,6 +45944,7 @@ fn expr_usable_ndv(
     for (table, name) in &columns {
         let table = table.as_deref()?;
         let col = sealdb_parser::ast::expressions::ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(table.to_string()),
             name: name.clone(),
@@ -47548,11 +47592,13 @@ fn scalar_order_limit_index_merge_apply_plan(
     let residual_eq = ExprNode::Binary(BinaryOpExpr {
         op: Op::Eq,
         left: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(inner_phys.to_string()),
             name: corr_inner,
         })),
         right: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(outer_phys.to_string()),
             name: outer_col,
@@ -48064,6 +48110,7 @@ fn select_list_in_semi_plan(
 fn qualify_table(expr: ExprNode, table: &str) -> ExprNode {
     match expr {
         ExprNode::Column(col) if col.table.is_none() => ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: col.schema,
             table: Some(table.to_string()),
             name: col.name,
@@ -48356,6 +48403,7 @@ fn scalar_count_having_outer_join_plan(
     let on = ExprNode::Binary(BinaryOpExpr {
         op: Op::Eq,
         left: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(outer.name.clone()),
             name: outer_col.name.clone(),
@@ -49319,11 +49367,13 @@ fn correlated_sum_ilp_apply_plan(
     let pushed = Some(ExprNode::Binary(BinaryOpExpr {
         op: corr.op,
         left: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(inner_name.to_string()),
             name: inner_ref.name.clone(),
         })),
         right: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(outer_name.to_string()),
             name: outer_ref.name.clone(),
@@ -49626,11 +49676,13 @@ fn index_merge_correlated_avg_apply_plan(
                 ExprNode::Binary(BinaryOpExpr {
                     op: Op::Eq,
                     left: Box::new(ExprNode::Column(ColumnNameExpr {
+                        corr_agg_placeholder: false,
                         schema: None,
                         table: Some(outer_name.clone()),
                         name: outer_col.name.clone(),
                     })),
                     right: Box::new(ExprNode::Column(ColumnNameExpr {
+                        corr_agg_placeholder: false,
                         schema: None,
                         table: Some(inner_name.clone()),
                         name: group_col.name.clone(),
@@ -50455,11 +50507,13 @@ fn in_subquery_select_plan(
         let eq = ExprNode::Binary(BinaryOpExpr {
             op: Op::Eq,
             left: Box::new(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(outer.name.clone()),
                 name: outer_col.name.clone(),
             })),
             right: Box::new(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(inner.name.clone()),
                 name: inner_col.name.clone(),
@@ -50946,6 +51000,7 @@ fn inl_join_hint_plan(
                 op: Op::Not,
                 expr: Box::new(ExprNode::IsNull(IsNullExpr {
                     expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                        corr_agg_placeholder: false,
                         schema: None,
                         table: Some(outer_name.clone()),
                         name: key.name.clone(),
@@ -50977,6 +51032,7 @@ fn inl_join_hint_plan(
                     op: Op::Not,
                     expr: Box::new(ExprNode::IsNull(IsNullExpr {
                         expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                            corr_agg_placeholder: false,
                             schema: None,
                             table: Some(outer_name.clone()),
                             name: name.clone(),
@@ -50996,6 +51052,7 @@ fn inl_join_hint_plan(
                     op: Op::Not,
                     expr: Box::new(ExprNode::IsNull(IsNullExpr {
                         expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                            corr_agg_placeholder: false,
                             schema: None,
                             table: Some(inner_name.clone()),
                             name: name.clone(),
@@ -51402,6 +51459,7 @@ fn inl_join_hint_plan(
                 op: Op::Not,
                 expr: Box::new(ExprNode::IsNull(IsNullExpr {
                     expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                        corr_agg_placeholder: false,
                         schema: None,
                         table: Some(inner_name.clone()),
                         name: key.name.clone(),
@@ -51860,6 +51918,7 @@ fn inl_join_hint_plan(
             op: Op::Not,
             expr: Box::new(ExprNode::IsNull(IsNullExpr {
                 expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(inner_name.clone()),
                     name: key.name.clone(),
@@ -52789,15 +52848,38 @@ fn select_is_correlated(select: &SelectStmt, outer_tables: &[String]) -> bool {
     for join in &select.joins {
         join.on.collect_columns(&mut columns);
     }
-    columns.into_iter().any(|(table, name)| {
-        let Some(table) = table else {
-            // Hidden outer-aggregate placeholders created by the correlated
-            // aggregate rewrite stand in for enclosing-query columns.
-            return name.replace('`', "").starts_with("__sealdb_corr_agg_");
-        };
-        let table = table.to_ascii_lowercase();
-        outer_tables.contains(&table) && !inner_tables.contains(&table)
-    })
+    let has_placeholder = select
+        .fields
+        .iter()
+        .any(|field| field.expr.has_corr_agg_placeholder())
+        || select
+            .selection
+            .as_ref()
+            .is_some_and(ExprNode::has_corr_agg_placeholder)
+        || select
+            .having
+            .as_ref()
+            .is_some_and(ExprNode::has_corr_agg_placeholder)
+        || select
+            .group_by
+            .iter()
+            .any(ExprNode::has_corr_agg_placeholder)
+        || select
+            .order_by
+            .iter()
+            .any(|item| item.expr.has_corr_agg_placeholder())
+        || select
+            .joins
+            .iter()
+            .any(|join| join.on.has_corr_agg_placeholder());
+    has_placeholder
+        || columns.into_iter().any(|(table, _)| {
+            let Some(table) = table else {
+                return false;
+            };
+            let table = table.to_ascii_lowercase();
+            outer_tables.contains(&table) && !inner_tables.contains(&table)
+        })
 }
 
 fn query_is_correlated(query: &ResultSetNode, outer_tables: &[String]) -> bool {
@@ -53603,6 +53685,7 @@ fn rewrite_inl_residual_keys(
                 .find(|(_, inner)| inner.name.eq_ignore_ascii_case(&col.name))
             {
                 ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(outer_table.to_string()),
                     name: outer_key.name.clone(),
@@ -54504,6 +54587,7 @@ fn not_null_expr(table: &Option<String>, name: &str) -> ExprNode {
         op: Op::Not,
         expr: Box::new(ExprNode::IsNull(IsNullExpr {
             expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: table.clone(),
                 name: name.to_string(),
@@ -55457,6 +55541,7 @@ fn try_outer_index_join(
                 probe_name,
                 &probe_info,
                 &ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: qualifier.clone(),
                     name: name.clone(),
@@ -57095,6 +57180,7 @@ fn scalar_max_eq_plan(
             op: Op::Not,
             expr: Box::new(ExprNode::IsNull(IsNullExpr {
                 expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(phys.to_string()),
                     name: col.to_string(),
@@ -57173,11 +57259,13 @@ fn scalar_max_eq_plan(
     let on = ExprNode::Binary(sealdb_parser::ast::expressions::BinaryOpExpr {
         op: Op::Eq,
         left: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(phys.to_string()),
             name: "b".into(),
         })),
         right: Box::new(ExprNode::Column(ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(phys.to_string()),
             name: "b".into(),
@@ -57538,6 +57626,7 @@ fn expr_join_index_plan(
             .find(|expr| expression_part_matches(info, index, expr))?
             .clone();
         index_select.fields.push(sealdb_parser::ast::SelectField {
+            hidden: false,
             orig_text: Some(expr.restore_string()),
             expr,
             as_name: None,
@@ -58056,6 +58145,7 @@ fn derived_predicate_to_outer(expr: &ExprNode, side: &DerivedPropagationSide) ->
             .iter()
             .find(|(_, base_name)| base_name.eq_ignore_ascii_case(&column.name))?;
         Some(sealdb_parser::ast::expressions::ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: None,
             table: Some(side.alias.clone()),
             name: output.clone(),
@@ -58157,6 +58247,7 @@ fn add_predicate_to_derived_seed(
         return false;
     };
     let target_col = sealdb_parser::ast::expressions::ColumnNameExpr {
+        corr_agg_placeholder: false,
         schema: side.seed_table.schema.clone(),
         table: Some(side.seed_table.name.clone()),
         name: base_col.clone(),
@@ -58405,6 +58496,7 @@ fn propagate_join_derived_predicates(
                  target_on_right: bool,
                  target_preds: &mut Vec<ExprNode>| {
         let target_col = ColumnNameExpr {
+            corr_agg_placeholder: false,
             schema: target.schema.clone(),
             table: Some(target.name.clone()),
             name: target_key.to_string(),
@@ -58552,6 +58644,7 @@ pub fn derive_join_key_constants(
             ExprNode::Binary(BinaryOpExpr {
                 op: Op::Eq,
                 left: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: to_table.schema.clone(),
                     table: Some(to_table.name.clone()),
                     name: to.name.clone(),
@@ -59312,6 +59405,7 @@ fn cast_json_join_keys(
     };
     let build = if string_is_left { right } else { left };
     let cast_ref = ExprNode::Column(sealdb_parser::ast::expressions::ColumnNameExpr {
+        corr_agg_placeholder: false,
         schema: None,
         table: None,
         name: format!("Column#{column_id}"),

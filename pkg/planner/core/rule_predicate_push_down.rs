@@ -2447,6 +2447,7 @@ fn push_into(
                                 op: Op::Not,
                                 expr: Box::new(ExprNode::IsNull(IsNull {
                                     expr: Box::new(ExprNode::Column(Col {
+                                        corr_agg_placeholder: false,
                                         schema: None,
                                         table: Some(pres_owner.clone()),
                                         name: pres_col.clone(),
@@ -4352,6 +4353,7 @@ fn mirror_outer_join_predicate(
                 if c.name.eq_ignore_ascii_case(from_name) && (same_table || unqualified) {
                     (
                         ExprNode::Column(ColumnNameExpr {
+                            corr_agg_placeholder: false,
                             schema: c.schema.clone(),
                             table: Some(to_table.to_string()),
                             name: to_name.to_string(),
@@ -4604,6 +4606,7 @@ fn mirror_predicate_across_key(
         ExprNode::Column(c) => {
             if c.name.eq_ignore_ascii_case(from) {
                 return Some(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: c.schema.clone(),
                     table: Some(to_alias.to_string()),
                     name: to.to_string(),
@@ -4796,6 +4799,7 @@ fn derive_other_not_null(
             op: Op::Not,
             expr: Box::new(ExprNode::IsNull(IsNullExpr {
                 expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(table.to_string()),
                     name: name.to_string(),
@@ -4968,6 +4972,7 @@ fn derive_equal_cond_preds(
         match e {
             ExprNode::Column(c) if c.name.eq_ignore_ascii_case(from) => {
                 Some(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(alias.to_string()),
                     name: to.to_string(),
@@ -5229,6 +5234,7 @@ mod tests {
         ExprNode::Binary(BinaryOpExpr {
             op: Op::Eq,
             left: Box::new(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(table.to_string()),
                 name: name.to_string(),
@@ -5296,6 +5302,7 @@ mod tests {
         ExprNode::Binary(BinaryOpExpr {
             op,
             left: Box::new(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(table.to_string()),
                 name: name.to_string(),
@@ -5310,6 +5317,7 @@ mod tests {
     fn col_is_null(table: &str, name: &str, not: bool) -> ExprNode {
         ExprNode::IsNull(sealdb_parser::ast::expressions::IsNullExpr {
             expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(table.to_string()),
                 name: name.to_string(),

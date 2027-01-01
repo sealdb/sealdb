@@ -943,6 +943,7 @@ fn natural_index_merge_spec_join(
         seek_ranges: None,
     };
     let col = ExprNode::Column(ColumnNameExpr {
+        corr_agg_placeholder: false,
         schema: None,
         table: Some(right_alias.clone()),
         name: right_col.clone(),
@@ -1243,6 +1244,7 @@ fn rewrite_or_in_left_outer_semi(
     // (non-IN) disjuncts OR the semi join's match marker column. The rendered
     // text is kept separately as display metadata (ADR-0014).
     let marker_col = ExprNode::Column(ColumnNameExpr {
+        corr_agg_placeholder: false,
         schema: None,
         table: None,
         name: format!("Column#{marker}"),
@@ -2069,6 +2071,7 @@ fn derive_comparison_null_rejects(
             op: Op::Not,
             expr: Box::new(ExprNode::IsNull(IsNullExpr {
                 expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: None,
                     table: Some(table.to_string()),
                     name: name.to_string(),
@@ -2235,6 +2238,7 @@ fn from_exists_semi_join_rewrite(
         .iter()
         .map(|key| {
             let col = ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(inner.name.clone()),
                 name: key.clone(),
@@ -2247,6 +2251,7 @@ fn from_exists_semi_join_rewrite(
         .iter()
         .map(|key| {
             let col = ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(inner.name.clone()),
                 name: key.clone(),
@@ -2369,6 +2374,7 @@ fn not_isnull_for_eq(on: &ExprNode, table: &str) -> Option<ExprNode> {
                 op: Op::Not,
                 expr: Box::new(ExprNode::IsNull(IsNullExpr {
                     expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                        corr_agg_placeholder: false,
                         schema: None,
                         table: Some(table.to_string()),
                         name: c.name.clone(),
@@ -2520,6 +2526,7 @@ fn from_in(
                         .iter()
                         .map(|c| {
                             ExprNode::Column(ColumnNameExpr {
+                                corr_agg_placeholder: false,
                                 schema: None,
                                 table: None,
                                 name: c.name.o().to_string(),
@@ -2553,6 +2560,7 @@ fn from_in(
                 .unwrap_or(false);
             match (missing, outer_table) {
                 (true, Some(table)) => ExprNode::Column(ColumnNameExpr {
+                    corr_agg_placeholder: false,
                     schema: col.schema.clone(),
                     table: Some(table.to_string()),
                     name: col.name.clone(),
@@ -2822,6 +2830,7 @@ pub(super) fn dedup_in_right(
         .iter()
         .map(|key| {
             ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(right_table.to_string()),
                 name: key.clone(),
@@ -3266,6 +3275,7 @@ fn nullable_not_isnull_cols(
                 op: Op::Not,
                 expr: Box::new(ExprNode::IsNull(IsNullExpr {
                     expr: Box::new(ExprNode::Column(ColumnNameExpr {
+                        corr_agg_placeholder: false,
                         schema: None,
                         table: Some(table.to_string()),
                         name,
@@ -3837,6 +3847,7 @@ fn qualify_keys(keys: &[String], table: &str) -> Vec<ExprNode> {
     keys.iter()
         .map(|key| {
             ExprNode::Column(ColumnNameExpr {
+                corr_agg_placeholder: false,
                 schema: None,
                 table: Some(table.to_string()),
                 name: key.clone(),
