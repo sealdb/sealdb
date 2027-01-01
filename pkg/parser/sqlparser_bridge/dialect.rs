@@ -33,7 +33,10 @@ use crate::ast::internal;
 /// - MySQL composite interval units (`INTERVAL '2:30' MINUTE_SECOND`,
 ///   `EXTRACT(DAY_SECOND FROM …)`) as `DateTimeField::Custom`;
 /// - MySQL `CAST(expr AS CHAR[(_)] [CHARSET|CHARACTER SET] cs [ARRAY])` as an
-///   `Expr::Cast` whose `DataType::Custom` carries the target charset.
+///   `Expr::Cast` whose `DataType::Custom` carries the target charset;
+/// - MySQL `TRIM([BOTH|LEADING|TRAILING] FROM <expr>)` with the default
+///   single-space trim pattern filled in as `Expr::Trim`.
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
     mysql: MySqlDialect,
@@ -283,6 +286,57 @@ fn parse_cast_charset(parser: &mut Parser) -> Result<Expr, ParserError> {
     })
 }
 
+/// Whether `TRIM(` omits its trim pattern (`TRIM([BOTH|LEADING|TRAILING] FROM
+/// <expr>)`), which sqlparser's TRIM grammar cannot parse because it expects
+/// an expression before `FROM`.
+fn trim_missing_pattern_ahead(parser: &Parser) -> bool {
+    let mut index = 2usize; // TRIM is index 0, `(` is index 1
+    if matches!(
+        &parser.peek_nth_token_ref(index).token,
+        Token::Word(word)
+            if matches!(
+                word.keyword,
+                Keyword::BOTH | Keyword::LEADING | Keyword::TRAILING
+            )
+    ) {
+        index += 1;
+    }
+    matches!(
+        &parser.peek_nth_token_ref(index).token,
+        Token::Word(word) if word.quote_style.is_none() && word.keyword == Keyword::FROM
+    )
+}
+
+/// Parse `TRIM([BOTH|LEADING|TRAILING] FROM <expr>)` with the MySQL default
+/// single-space trim pattern filled in as an explicit `trim_what`.
+fn parse_trim_missing_pattern(parser: &mut Parser) -> Result<Expr, ParserError> {
+    parser.next_token(); // TRIM
+    parser.expect_token(&Token::LParen)?;
+    let trim_where = match &parser.peek_token_ref().token {
+        Token::Word(word)
+            if word.quote_style.is_none()
+                && matches!(
+                    word.keyword,
+                    Keyword::BOTH | Keyword::LEADING | Keyword::TRAILING
+                ) =>
+        {
+            Some(parser.parse_trim_where()?)
+        }
+        _ => None,
+    };
+    parser.expect_keyword(Keyword::FROM)?;
+    let expr = parser.parse_expr()?;
+    parser.expect_token(&Token::RParen)?;
+    Ok(Expr::Trim {
+        expr: Box::new(expr),
+        trim_where,
+        trim_what: Some(Box::new(Expr::Value(
+            Value::SingleQuotedString(" ".to_string()).into(),
+        ))),
+        trim_characters: None,
+    })
+}
+
 fn parse_char_using(parser: &mut Parser) -> Result<Expr, ParserError> {
     parser.next_token(); // CHAR
     parser.expect_token(&Token::LParen)?;
@@ -491,6 +545,14 @@ impl Dialect for TiDBDialect {
             && paren_has_top_level_word(parser, 1, "USING")
         {
             return Some(parse_char_using(parser));
+        }
+        // MySQL `TRIM([BOTH|LEADING|TRAILING] FROM <expr>)`: sqlparser's TRIM
+        // grammar requires a trim pattern expression before `FROM`.
+        if peek_unquoted_word_is(parser, "TRIM")
+            && matches!(parser.peek_nth_token_ref(1).token, Token::LParen)
+            && trim_missing_pattern_ahead(parser)
+        {
+            return Some(parse_trim_missing_pattern(parser));
         }
         self.mysql.parse_prefix(parser)
     }

@@ -768,60 +768,6 @@ fn rewrite_tablesample(sql: &str) -> String {
     out
 }
 
-/// Insert the default single-space trim pattern for `TRIM([dir] FROM str)`.
-fn rewrite_trim_missing_pattern(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            let quote = bytes[i];
-            out.push(quote as char);
-            i += 1;
-            while i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                if ch == '\\' && quote != b'`' && i < bytes.len() {
-                    i = push_sql_char(&mut out, sql, i);
-                } else if ch as u32 == u32::from(quote) {
-                    if i < bytes.len() && bytes[i] == quote {
-                        i = push_sql_char(&mut out, sql, i);
-                    } else {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        if keyword_at(bytes, i, "TRIM") {
-            let mut j = skip_ws(bytes, i + 4);
-            if j < bytes.len() && bytes[j] == b'(' {
-                let open = j;
-                j = skip_ws(bytes, j + 1);
-                let mut after_dir = j;
-                for dir in ["LEADING", "TRAILING", "BOTH"] {
-                    if keyword_at(bytes, j, dir) {
-                        after_dir = skip_ws(bytes, j + dir.len());
-                        break;
-                    }
-                }
-                if keyword_at(bytes, after_dir, "FROM") {
-                    out.push_str(&sql[i..after_dir]);
-                    out.push_str("' ' ");
-                    i = after_dir;
-                    continue;
-                }
-                let _ = open;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let ctx = ParseContext::new();
     parse_sql_with_context(sql, &ctx)
@@ -1026,10 +972,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_as_of_timestamp(&rewritten, ctx);
     // TiDB `TABLESAMPLE REGIONS()` has no sqlparser grammar.
     let rewritten = rewrite_tablesample(&rewritten);
-    // `TRIM([BOTH|LEADING|TRAILING] FROM str)` omits the trim pattern;
-    // sqlparser treats `FROM` as the start of the expression. Spell the
-    // default single-space pattern explicitly.
-    let rewritten = rewrite_trim_missing_pattern(&rewritten);
     let rewritten = rewrite_index_hint_for(&rewritten);
     let rewritten = rewrite_backslash_null(&rewritten);
     let stmts =
@@ -25180,6 +25122,72 @@ mod member_of_tests {
         };
         assert!(matches!(sel.fields[0].expr, ExprNode::Func(_)));
         assert!(sel.selection.is_some());
+    }
+}
+
+#[cfg(test)]
+mod trim_pattern_tests {
+    use super::*;
+    use crate::ast::expressions::ExprNode;
+    use crate::ast::internal as intr;
+
+    #[test]
+    fn trim_without_pattern_parses_structurally() {
+        let expr = parse_expr("TRIM(FROM '  a  ')").unwrap();
+        let ExprNode::Func(func) = expr else {
+            panic!("expected trim function, got {expr:?}");
+        };
+        assert_eq!(func.name, intr::TRIM_BOTH);
+        assert_eq!(func.args.len(), 2);
+        assert!(matches!(
+            &func.args[0],
+            ExprNode::Value(ValueExpr { datum: Datum::Bytes(bytes) }) if bytes == b"  a  "
+        ));
+        assert!(matches!(
+            &func.args[1],
+            ExprNode::Value(ValueExpr { datum: Datum::Bytes(bytes) }) if bytes == b" "
+        ));
+
+        for (sql, expected) in [
+            ("TRIM(LEADING FROM a)", intr::TRIM_LEADING),
+            ("TRIM(TRAILING FROM a + b)", intr::TRIM_TRAILING),
+            ("TRIM(BOTH FROM a)", intr::TRIM_BOTH),
+        ] {
+            let expr = parse_expr(sql).unwrap();
+            let ExprNode::Func(func) = expr else {
+                panic!("{sql}: expected trim function, got {expr:?}");
+            };
+            assert_eq!(func.name, expected, "{sql}");
+            assert_eq!(func.args.len(), 2, "{sql}");
+        }
+    }
+
+    #[test]
+    fn trim_with_pattern_still_uses_native_grammar() {
+        let expr = parse_expr("TRIM(LEADING 'x' FROM 'xxa')").unwrap();
+        let ExprNode::Func(func) = expr else {
+            panic!("expected trim function, got {expr:?}");
+        };
+        assert_eq!(func.name, intr::TRIM_LEADING);
+        assert!(matches!(
+            &func.args[1],
+            ExprNode::Value(ValueExpr { datum: Datum::Bytes(bytes) }) if bytes == b"x"
+        ));
+        parse_sql("SELECT TRIM(BOTH 'x' FROM 'xxa')").unwrap();
+    }
+
+    #[test]
+    fn trim_restores_user_syntax() {
+        assert_eq!(
+            parse_expr("TRIM(LEADING FROM '  a  ')")
+                .unwrap()
+                .restore_string(),
+            "trim(leading ' ' from '  a  ')"
+        );
+        assert_eq!(
+            parse_expr("TRIM(FROM a)").unwrap().restore_string(),
+            "trim(both ' ' from `a`)"
+        );
     }
 }
 

@@ -194,3 +194,12 @@
   - 新增 parser 单测 `member_of_lowers_to_json_memberof` 与 `member_of_accepts_compound_operands`，覆盖字符串字面量针脚/`cast` 目标串、复合左操作数、`NOT (a MEMBER OF (b))` 谓词与 `JSON_ARRAY` 右操作数。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets`；`cargo test -p sealdb-parser --lib`（111 passed）；`./tests/integrationtest/run-tests.sh -t expression/json -s memory`、`-t planner/core/casetest/pushdown/push_down -s memory`；全量 `-s memory` 与 `audit_gate.py` 见提交前验证。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 20. 修复记录（2027-01-01，AU-025 部分：`TRIM(... FROM ...)` 省略模式结构化解析）
+
+- **问题**：MySQL/TiDB 的 `TRIM([BOTH|LEADING|TRAILING] FROM <expr>)` 省略去除字符（默认单空格）；sqlparser 的 `parse_trim_expr` 在 `FROM` 前强制要求表达式，桥接通过 `rewrite_trim_missing_pattern` 全文字符扫描器在每个 `TRIM(` 前插入 `' '` 模式并跳过字符串/标识符，每条 SQL 多一次全文扫描与分配。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect::parse_prefix` 在 `TRIM(` 后（可选方向词之后）紧跟顶层 `FROM` 时直接解析为 `Expr::Trim { trim_where, trim_what: Some(' '), expr }`，与改写后 sqlparser 解析出的 AST 完全一致；带显式模式的 `TRIM(LEADING 'x' FROM a)` 仍走 sqlparser 原生文法。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_trim_missing_pattern` 全文扫描器及 `parse_sql` 流水线调用；新增 parser 单测 `trim_without_pattern_parses_structurally`、`trim_with_pattern_still_uses_native_grammar`、`trim_restores_user_syntax`，覆盖无方向/`LEADING`/`TRAILING`/`BOTH`、复合表达式、显式模式与 restore 无内部标记泄漏。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets`；`cargo test -p sealdb-parser --lib`（114 passed）；`./tests/integrationtest/run-tests.sh -t expression/builtin -s memory`、`-t executor/issues -s memory`、`-t expression/charset_and_collation -s memory`；全量 `-s memory` 与 `audit_gate.py` 见提交前验证。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
