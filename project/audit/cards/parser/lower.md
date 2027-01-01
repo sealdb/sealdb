@@ -426,3 +426,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `drop_global_temporary_normalizes_at_token_level` 覆盖 `DROP GLOBAL TEMPORARY TABLE`、`DROP TEMPORARY TABLE`、`DROP TEMP TABLE`、多语句标志对齐与普通 `DROP TABLE` 不受影响。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（147 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options`、`rewrite_show_grants` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 44. 修复记录（2027-01-01，AU-025 部分：`WEIGHT_STRING(… AS CHAR|BINARY(n))` token 级规范化）
+
+- **问题**：`rewrite_weight_string_padding` 先 `to_ascii_lowercase` 得到全文副本，再用字节扫描器手工处理引号/嵌套括号查找 `WEIGHT_STRING(... AS CHAR|BINARY(n))` 并生成小写 `weight_string(expr, 'CHAR', n)` 文本；不区分字符串/注释（字符串字面量内的 `WEIGHT_STRING(...)` 也会被改写），且丢失函数名原始大小写。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_weight_string_padding_tokens` 与 `weight_string_padding_positions`，在 token 流上定位未加引号 `WEIGHT_STRING` + `(`，仅当调用括号内顶层（相对深度 0）末尾为 `AS CHAR|BINARY (n)` 且长度括号紧邻调用右括号时，删除 `AS` 与 `CHAR|BINARY` 包裹并改写为 `WEIGHT_STRING(expr, 'CHAR', n)` 形式（保留原函数名拼写与 Span，`CAST(x AS DATE)` 等嵌套 AS 不受影响）。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_weight_string_padding`、`weight_string_padding_args` 与流水线调用。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `weight_string_padding_normalizes_at_token_level` 覆盖 `AS CHAR(3)`、`AS binary(5)`、嵌套 `CAST(a AS DATE)` 不加参数、字符串字面量内关键字不被改写。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（148 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options`、`rewrite_show_grants` 等）、会话态线程局部广播与 34k 行单体仍 open。

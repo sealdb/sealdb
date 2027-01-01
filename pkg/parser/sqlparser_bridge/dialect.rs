@@ -1827,6 +1827,117 @@ fn normalize_explain_format_tokens(
     (out, formats)
 }
 
+/// MySQL `WEIGHT_STRING(expr AS CHAR(n)|BINARY(n))`: sqlparser has no
+/// top-level `AS` clause inside a call, so normalize the padding to extra
+/// arguments (`WEIGHT_STRING(expr, 'CHAR', n)`) that lowering keeps as a
+/// normal call.
+fn normalize_weight_string_padding_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if token_is_unquoted_word(&tokens[i].token, "weight_string") {
+            let open = next_non_trivia_token(&tokens, i + 1);
+            if matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen))
+                && let Some((as_pos, kind_pos, len_open, len_close, call_close)) =
+                    weight_string_padding_positions(&tokens, open)
+            {
+                let mut prefix_end = as_pos;
+                while prefix_end > i && matches!(tokens[prefix_end - 1].token, Token::Whitespace(_))
+                {
+                    prefix_end -= 1;
+                }
+                out.extend_from_slice(&tokens[i..prefix_end]);
+                out.push(TokenWithSpan {
+                    token: Token::Comma,
+                    span: tokens[as_pos].span,
+                });
+                out.push(space_token(tokens[as_pos].span));
+                let kind = match &tokens[kind_pos].token {
+                    Token::Word(word) => word.value.to_ascii_uppercase(),
+                    _ => unreachable!(),
+                };
+                out.push(TokenWithSpan {
+                    token: Token::SingleQuotedString(kind),
+                    span: tokens[kind_pos].span,
+                });
+                out.push(TokenWithSpan {
+                    token: Token::Comma,
+                    span: tokens[kind_pos].span,
+                });
+                out.push(space_token(tokens[kind_pos].span));
+                out.extend_from_slice(&tokens[len_open + 1..len_close]);
+                out.push(tokens[call_close].clone());
+                i = call_close + 1;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Locate `AS CHAR|BINARY (n)` trailing a `WEIGHT_STRING(` call: returns the
+/// `AS`, kind, length-opening, length-closing and call-closing token indices.
+fn weight_string_padding_positions(
+    tokens: &[TokenWithSpan],
+    open: usize,
+) -> Option<(usize, usize, usize, usize, usize)> {
+    let mut depth = 0i32;
+    let mut as_pos = None;
+    let mut call_close = None;
+    for (j, token) in tokens.iter().enumerate().skip(open + 1) {
+        match &token.token {
+            Token::LParen => depth += 1,
+            Token::RParen if depth == 0 => {
+                call_close = Some(j);
+                break;
+            }
+            Token::RParen => depth -= 1,
+            _ if depth == 0 && token_is_unquoted_word(&token.token, "AS") => {
+                as_pos = Some(j);
+            }
+            _ => {}
+        }
+    }
+    let as_pos = as_pos?;
+    let call_close = call_close?;
+    let kind_pos = next_non_trivia_token(tokens, as_pos + 1);
+    if kind_pos >= call_close
+        || !(token_is_unquoted_word(&tokens[kind_pos].token, "CHAR")
+            || token_is_unquoted_word(&tokens[kind_pos].token, "BINARY"))
+    {
+        return None;
+    }
+    let len_open = next_non_trivia_token(tokens, kind_pos + 1);
+    if len_open >= call_close || !matches!(tokens[len_open].token, Token::LParen) {
+        return None;
+    }
+    let mut len_depth = 0i32;
+    let mut len_close = None;
+    for (j, token) in tokens.iter().enumerate().skip(len_open) {
+        match &token.token {
+            Token::LParen => len_depth += 1,
+            Token::RParen => {
+                len_depth -= 1;
+                if len_depth == 0 {
+                    len_close = Some(j);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let len_close = len_close?;
+    if next_non_trivia_token(tokens, len_close + 1) != call_close {
+        return None;
+    }
+    if next_non_trivia_token(tokens, len_open + 1) >= len_close {
+        return None;
+    }
+    Some((as_pos, kind_pos, len_open, len_close, call_close))
+}
+
 /// `DROP [GLOBAL] TEMPORARY|TEMP TABLE`: sqlparser has no `GLOBAL` modifier,
 /// so normalize both spellings to `DROP TEMPORARY TABLE` and report the
 /// per-statement GLOBAL flag for lowering.
@@ -2208,6 +2319,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let (tokens, cte_materialize_hints) = normalize_cte_materialized_tokens(tokens);
     let (tokens, explain_formats) = normalize_explain_format_tokens(tokens);
     let (tokens, drop_global_temporary) = normalize_drop_global_temporary_tokens(tokens);
+    let tokens = normalize_weight_string_padding_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;

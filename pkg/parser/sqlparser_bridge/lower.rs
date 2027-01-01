@@ -697,9 +697,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // Extract TiDB `TTL = expr` before the composite-interval rewrite below so
     // the stored TTL expression keeps its original unit spelling.
     let (rewritten, ttls, create_affinities) = extract_create_table_ttl(&rewritten)?;
-    // MySQL `WEIGHT_STRING(expr AS CHAR(n)|BINARY(n))`: sqlparser has no `AS`
-    // clause inside a function call, so encode the padding as extra arguments.
-    let rewritten = rewrite_weight_string_padding(&rewritten);
     // MySQL `FROM (t)` / `FROM (t1, t2)` — sqlparser only allows NestedJoin with JOIN.
     let rewritten = rewrite_mysql_paren_from(&rewritten);
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
@@ -6306,107 +6303,6 @@ fn partial_index_name(item: &str) -> Option<String> {
     } else {
         Some(name.to_string())
     }
-}
-
-/// MySQL `WEIGHT_STRING(expr AS CHAR(n))` / `AS BINARY(n)`: sqlparser has no
-/// `AS` clause inside a function call, so rewrite it to extra arguments
-/// (`WEIGHT_STRING(expr, 'CHAR', n)`) that `lower` keeps as a normal call.
-fn rewrite_weight_string_padding(sql: &str) -> String {
-    let lower = sql.to_ascii_lowercase();
-    if !lower.contains("weight_string") {
-        return sql.to_string();
-    }
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut i = 0;
-    while i < bytes.len() {
-        let keyword = lower[i..].starts_with("weight_string")
-            && (i == 0 || !is_ident_char(bytes[i - 1]))
-            && !is_ident_char(bytes.get(i + 13).copied().unwrap_or(b' '));
-        if keyword {
-            let mut open = i + "weight_string".len();
-            while open < bytes.len() && bytes[open].is_ascii_whitespace() {
-                open += 1;
-            }
-            if bytes.get(open) == Some(&b'(') {
-                let close = skip_balanced(bytes, open);
-                if close > open + 1 && close <= bytes.len() && bytes[close - 1] == b')' {
-                    let inner = &sql[open + 1..close - 1];
-                    if let Some(rewritten) = weight_string_padding_args(inner) {
-                        out.push_str("weight_string(");
-                        out.push_str(&rewritten);
-                        out.push(')');
-                        i = close;
-                        continue;
-                    }
-                }
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Split `expr AS CHAR(n)` / `expr AS BINARY(n)` into
-/// `expr, 'CHAR', n`. Only a top-level `AS` (outside quotes and nested
-/// parentheses) counts, so `CAST(x AS DATE)` stays inside `expr`.
-fn weight_string_padding_args(inner: &str) -> Option<String> {
-    let bytes = inner.as_bytes();
-    let mut depth = 0i32;
-    let mut quote: Option<u8> = None;
-    let mut i = 0;
-    let mut as_at = None;
-    while i < bytes.len() {
-        if let Some(q) = quote {
-            if bytes[i] == b'\\' {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match bytes[i] {
-            b'\'' | b'"' | b'`' => quote = Some(bytes[i]),
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            _ => {
-                if depth == 0
-                    && (bytes[i] == b'a' || bytes[i] == b'A')
-                    && i + 1 < bytes.len()
-                    && (bytes[i + 1] == b's' || bytes[i + 1] == b'S')
-                    && i > 0
-                    && bytes[i - 1].is_ascii_whitespace()
-                    && bytes.get(i + 2).is_some_and(|b| b.is_ascii_whitespace())
-                {
-                    as_at = Some(i);
-                }
-            }
-        }
-        i += 1;
-    }
-    let as_at = as_at?;
-    let expr = inner[..as_at].trim();
-    let tail = inner[as_at + 2..].trim();
-    let (kind, rest) = {
-        let low = tail.to_ascii_lowercase();
-        if let Some(rest) = low.strip_prefix("char") {
-            ("CHAR", &tail[tail.len() - rest.len()..])
-        } else {
-            let rest = low.strip_prefix("binary")?;
-            ("BINARY", &tail[tail.len() - rest.len()..])
-        }
-    };
-    let rest = rest.trim();
-    let length = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
-    if expr.is_empty() || length.is_empty() {
-        return None;
-    }
-    Some(format!("{expr}, '{kind}', {length}"))
 }
 
 /// Unwrap `((SELECT …) UNION [ALL] (SELECT …))` → `(SELECT … UNION [ALL] SELECT …)`
@@ -23675,6 +23571,54 @@ mod token_normalization_tests {
         };
         assert!(!drop.temporary);
         assert!(!drop.global_temporary);
+    }
+
+    #[test]
+    fn weight_string_padding_normalizes_at_token_level() {
+        let stmts = parse_sql("SELECT HEX(WEIGHT_STRING(a AS CHAR(3)))").unwrap();
+        let select = stmts[0].as_select().unwrap();
+        let ExprNode::Func(hex) = &select.fields[0].expr else {
+            panic!("expected HEX call");
+        };
+        let ExprNode::Func(func) = &hex.args[0] else {
+            panic!("expected WEIGHT_STRING call");
+        };
+        assert!(func.name.eq_ignore_ascii_case("weight_string"));
+        assert_eq!(func.args.len(), 3);
+        let ExprNode::Value(kind) = &func.args[1] else {
+            panic!("expected kind literal");
+        };
+        assert_eq!(kind.datum, Datum::Bytes(b"CHAR".to_vec()));
+
+        let stmts = parse_sql("SELECT WEIGHT_STRING(b AS binary(5))").unwrap();
+        let select = stmts[0].as_select().unwrap();
+        let ExprNode::Func(func) = &select.fields[0].expr else {
+            panic!("expected WEIGHT_STRING call");
+        };
+        assert_eq!(func.args.len(), 3);
+        let ExprNode::Value(kind) = &func.args[1] else {
+            panic!("expected kind literal");
+        };
+        assert_eq!(kind.datum, Datum::Bytes(b"BINARY".to_vec()));
+
+        // `CAST(a AS DATE)` nested in the argument is not a padding clause.
+        let stmts = parse_sql("SELECT WEIGHT_STRING(CAST(a AS DATE))").unwrap();
+        let select = stmts[0].as_select().unwrap();
+        let ExprNode::Func(func) = &select.fields[0].expr else {
+            panic!("expected WEIGHT_STRING call");
+        };
+        assert_eq!(func.args.len(), 1);
+
+        // A string literal containing the call is untouched.
+        let stmts = parse_sql("SELECT 'WEIGHT_STRING(a AS CHAR(3))'").unwrap();
+        let select = stmts[0].as_select().unwrap();
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"WEIGHT_STRING(a AS CHAR(3))".to_vec())
+        );
     }
 
     #[test]
