@@ -1,11 +1,11 @@
 use super::dialect::{
     ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER,
     ALTER_TABLE_OPTION_KEYWORDS, CLUSTERED_MARKER, DESC_COL_MARKER, DML_IGNORE_HINT,
-    HYPO_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER, RENAME_INDEX_MARKER,
-    RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA,
-    SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA, SHOW_GRANT_CURRENT_MARKER, SHOW_GRANT_MARKER,
-    SHOW_GRANT_PREFIX, SHOW_GRANT_USING_MARKER, SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP,
-    SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA,
+    HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER,
+    RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA,
+    SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA, SHOW_GRANT_CURRENT_MARKER,
+    SHOW_GRANT_MARKER, SHOW_GRANT_PREFIX, SHOW_GRANT_USING_MARKER, SHOW_INDEX_SCHEMA,
+    SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA,
     SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA,
     SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, cast_charset_type,
     dialect, parse_sql_statements, starts_statement,
@@ -657,13 +657,12 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // such tokens as identifiers before parsing.
     let rewritten = rewrite_numeric_prefixed_identifiers(sql);
     let rewritten = quote_definer_accounts(&rewritten);
-    // TiDB `/*T![clustered_index] clustered */` → keyword before MySQL version
-    // comments are expanded (the "T" comment is otherwise an ordinary comment).
+    // TiDB `/*T![clustered_index] clustered */` → keyword (the "T" comment is an
+    // ordinary comment to the tokenizer; MySQL `/*!NNNNN … */` version comments
+    // are expanded by the MySQL-dialect tokenizer itself).
     let rewritten = rewrite_tidb_clustered_comment(&rewritten);
     let rewritten = rewrite_tidb_global_index_comment(&rewritten);
     let rewritten = rewrite_tidb_affinity_comment(&rewritten);
-    // Expand MySQL `/*!50100 ... */` version comments so PARTITION/options parse.
-    let rewritten = rewrite_mysql_version_comments(&rewritten);
     // Validate temporal function fractional precision arguments on the
     // original text so the TiDB parse-error column matches.
     validate_temporal_precision_calls(&rewritten)?;
@@ -4340,116 +4339,9 @@ fn rewrite_tidb_affinity_comment(sql: &str) -> String {
     out
 }
 
-fn rewrite_mysql_version_comments(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut in_bt = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_sq {
-            out.push(sql[i..].chars().next().unwrap());
-            i += sql[i..].chars().next().unwrap().len_utf8();
-            if c == b'\'' {
-                if i < bytes.len() && bytes[i] == b'\'' {
-                    out.push('\'');
-                    i += 1;
-                } else {
-                    in_sq = false;
-                }
-            } else if c == b'\\' && i < bytes.len() {
-                out.push(sql[i..].chars().next().unwrap());
-                i += sql[i..].chars().next().unwrap().len_utf8();
-            }
-            continue;
-        }
-        if in_dq {
-            out.push(sql[i..].chars().next().unwrap());
-            i += sql[i..].chars().next().unwrap().len_utf8();
-            if c == b'"' {
-                if i < bytes.len() && bytes[i] == b'"' {
-                    out.push('"');
-                    i += 1;
-                } else {
-                    in_dq = false;
-                }
-            }
-            continue;
-        }
-        if in_bt {
-            out.push(sql[i..].chars().next().unwrap());
-            i += sql[i..].chars().next().unwrap().len_utf8();
-            if c == b'`' {
-                in_bt = false;
-            }
-            continue;
-        }
-        match c {
-            b'\'' => {
-                in_sq = true;
-                out.push('\'');
-                i += 1;
-            }
-            b'"' => {
-                in_dq = true;
-                out.push('"');
-                i += 1;
-            }
-            b'`' => {
-                in_bt = true;
-                out.push('`');
-                i += 1;
-            }
-            b'/' if i + 2 < bytes.len() && bytes[i + 1] == b'*' && bytes[i + 2] == b'!' => {
-                // `/*!` or `/*!NNNNN`
-                i += 3;
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                out.push(' ');
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    let ch = sql[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i + 1 < bytes.len() {
-                    i += 2; // skip */
-                }
-                out.push(' ');
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                // Ordinary block comment — keep verbatim.
-                out.push('/');
-                out.push('*');
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    let ch = sql[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i + 1 < bytes.len() {
-                    out.push('*');
-                    out.push('/');
-                    i += 2;
-                }
-            }
-            _ => {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    out
-}
-
 /// Marker smuggled through sqlparser's index `COMMENT` option to record a TiDB
 /// `GLOBAL` index (sqlparser has no GLOBAL index option).
 const GLOBAL_INDEX_MARKER: &str = "sealdb_global_index";
-
-const INVISIBLE_INDEX_MARKER: &str = "sealdb_invisible_index";
 
 /// True when the index options carry [`GLOBAL_INDEX_MARKER`].
 fn index_def_global(options: &[sqlparser::ast::IndexOption]) -> bool {
@@ -4761,30 +4653,6 @@ fn item_mentions_primary_key(item: &str) -> bool {
 /// True when the emitted SQL so far ends with `ALTER INDEX <name>`, i.e. the
 /// next word is the visibility option of an `ALTER INDEX` operation rather
 /// than an index definition option.
-fn out_ends_with_alter_index_name(out: &str) -> bool {
-    let trimmed = out.trim_end();
-    let name_start = match trimmed.strip_suffix('`') {
-        Some(body) => match body.rfind('`') {
-            Some(pos) => pos,
-            None => return false,
-        },
-        None => trimmed
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-            .map(|pos| pos + 1)
-            .unwrap_or(0),
-    };
-    let before_name = trimmed[..name_start].trim_end();
-    let lower = before_name.to_ascii_lowercase();
-    let Some(prefix) = lower.strip_suffix("index") else {
-        return false;
-    };
-    let mut words = prefix.split_whitespace();
-    let Some(last) = words.next_back() else {
-        return false;
-    };
-    last.eq_ignore_ascii_case("alter")
-}
-
 fn strip_tidb_create_table_options(sql: &str, ctx: &ParseContext) -> Result<String> {
     let lower = sql.to_ascii_lowercase();
     let start = [
@@ -4997,28 +4865,9 @@ fn strip_tidb_create_table_options(sql: &str, ctx: &ParseContext) -> Result<Stri
                     }
                     continue;
                 }
-                // `ALTER TABLE … ALTER INDEX idx [IN]VISIBLE` is normalized at
-                // the token level (not an index option); leave both keywords
-                // in place so the parser sees them.
-                let alter_index_visibility = word == "invisible" || word == "visible";
-                if alter_index_visibility && out_ends_with_alter_index_name(&out) {
-                    out.push_str(&sql[word_start..i]);
-                    continue;
-                }
-                // `UNIQUE KEY uk (c) /*!80000 INVISIBLE */` — MySQL index
-                // visibility. sqlparser has no VISIBLE option, so the flag
-                // rides along as a COMMENT marker recovered in
-                // `index_def_invisible`; `VISIBLE` is the default and drops.
-                if word == "invisible" {
-                    out.push_str(" COMMENT '");
-                    out.push_str(INVISIBLE_INDEX_MARKER);
-                    out.push('\'');
-                    continue;
-                }
-                if word == "visible" {
-                    out.push(' ');
-                    continue;
-                }
+                // MySQL index visibility (`[IN]VISIBLE`) and
+                // `ALTER TABLE … ALTER INDEX idx [IN]VISIBLE` are normalized on
+                // the token stream (comments are expanded by the tokenizer).
                 // `UNIQUE INDEX idx(id) GLOBAL` — partition-independent index.
                 // sqlparser has no GLOBAL index option, so pass it through as an
                 // index COMMENT marker recovered in `index_def_global`. A
@@ -22396,6 +22245,42 @@ mod token_normalization_tests {
         )
         .unwrap();
         assert_eq!(stmts.len(), 1);
+    }
+
+    #[test]
+    fn mysql_version_comments_expand_at_token_level() {
+        // MySQL `/*!NNNNN … */` executable comments are expanded by the
+        // MySQL-dialect tokenizer, so no pre-parse text rewrite is needed.
+        let stmts = parse_sql("SELECT /*!50000 1 + 2 */").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(select.fields.len(), 1);
+
+        let stmts =
+            parse_sql("CREATE TABLE t (a INT) /*!50100 PARTITION BY HASH (a) PARTITIONS 2 */")
+                .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert!(create.partition.is_some());
+
+        let stmts = parse_sql(
+            "CREATE TABLE UK (COL1 bigint, UNIQUE KEY UK_COL1 (COL1) /*!80000 INVISIBLE */) ENGINE=InnoDB PARTITION BY HASH (COL1)",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert!(create.indices.iter().any(|idx| idx.invisible));
+
+        parse_sql("CREATE UNIQUE INDEX c1 ON t (a) INVISIBLE").unwrap();
+        // `VISIBLE` is the default and accepted as an index option.
+        let stmts = parse_sql("CREATE TABLE v (c INT, KEY k (c) /*!80000 VISIBLE */)").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert!(create.indices.iter().all(|idx| !idx.invisible));
     }
 
     #[test]

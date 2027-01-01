@@ -557,3 +557,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `view_check_option_normalizes_at_token_level` 覆盖 `LOCAL`、裸 `WITH CHECK OPTION`、多语句混合（有/无选项对齐）及字符串字面量内文本不误判。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（161 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_mysql_paren_from`、`extract_begin_as_of` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 57. 修复记录（2027-01-02，AU-025 部分：MySQL `/*!NNNNN … */` 版本注释与索引 `[IN]VISIBLE` token 级规范化）
+
+- **问题**：`rewrite_mysql_version_comments` 以手写引号/反引号状态机把 `/*!NNNNN … */` 展开为纯文本，而 sqlparser 的 MySQL tokenizer 本身已支持 multiline comment hint 展开（`supports_multiline_comment_hints` + `tokenize_comment_hints`）；`strip_tidb_create_table_options` 中文本层面把 `[IN]VISIBLE` 改写为索引 `COMMENT` 标记，依赖版本注释先被展开，并用 `out_ends_with_alter_index_name` 手工排除 `ALTER INDEX`。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_index_visibility_tokens`（放在 `normalize_alter_spec_tokens` 之后，后者已把 `ALTER TABLE … ALTER INDEX … [IN]VISIBLE` 消费为标记）：未加引号 `INVISIBLE` 改写为 `COMMENT 'sealdb_invisible_index'`，`VISIBLE` 丢弃为空白 token；`INVISIBLE_INDEX_MARKER` 常量迁入 `dialect.rs` 共享。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_mysql_version_comments` 及流水线调用（版本注释交由 tokenizer 展开），删除 `strip_tidb_create_table_options` 中的 `invisible`/`visible` 文本分支、`out_ends_with_alter_index_name` 与本地标记常量；`lower.rs` 改为导入共享 `INVISIBLE_INDEX_MARKER`。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `mysql_version_comments_expand_at_token_level` 覆盖 SELECT 内版本注释表达式、`/*!50100 PARTITION BY … */`、`/*!80000 INVISIBLE */`（含 PARTITION 组合）、裸 `CREATE UNIQUE INDEX … INVISIBLE` 与 `/*!80000 VISIBLE */`。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（162 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（643 passed / 0 failed）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_mysql_paren_from`、`extract_begin_as_of` 等）、会话态线程局部广播与 34k 行单体仍 open。

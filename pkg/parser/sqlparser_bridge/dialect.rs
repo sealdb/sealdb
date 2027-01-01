@@ -3229,6 +3229,38 @@ fn rewrite_hypo_create_index_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<Toke
     Some(out)
 }
 
+/// Marker smuggled through sqlparser's index `COMMENT` option to record a
+/// MySQL `INVISIBLE` index; sqlparser has no index visibility option.
+pub(crate) const INVISIBLE_INDEX_MARKER: &str = "sealdb_invisible_index";
+
+/// MySQL index visibility (`VISIBLE`/`INVISIBLE`) is not modeled by
+/// sqlparser's index options: carry `INVISIBLE` on a `COMMENT` marker that
+/// lowering recovers, and drop `VISIBLE` (the default). `ALTER TABLE …
+/// ALTER INDEX idx [IN]VISIBLE` is already consumed by
+/// [`normalize_alter_spec_tokens`] before this pass runs.
+fn normalize_index_visibility_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        if token_is_unquoted_word(&token.token, "INVISIBLE") {
+            let span = token.span;
+            out.push(space_token(span));
+            out.push(replacement_word("COMMENT", &token));
+            out.push(space_token(span));
+            out.push(TokenWithSpan {
+                token: Token::SingleQuotedString(INVISIBLE_INDEX_MARKER.to_string()),
+                span,
+            });
+            continue;
+        }
+        if token_is_unquoted_word(&token.token, "VISIBLE") {
+            out.push(space_token(token.span));
+            continue;
+        }
+        out.push(token);
+    }
+    out
+}
+
 /// Index just past a possibly qualified `` `db`.`table` ``-style identifier.
 fn qualified_ident_tokens_end(tokens: &[TokenWithSpan], start: usize) -> Option<usize> {
     if !matches!(tokens.get(start)?.token, Token::Word(_)) {
@@ -4355,6 +4387,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_alter_table_comment_tokens(tokens);
     let tokens = normalize_alter_table_mixed_options_tokens(tokens);
     let tokens = normalize_alter_spec_tokens(tokens);
+    let tokens = normalize_index_visibility_tokens(tokens);
     let tokens = normalize_table_statement_tokens(tokens);
     let (tokens, into_outfile) = normalize_into_outfile_tokens(tokens);
     let (tokens, cte_materialize_hints) = normalize_cte_materialized_tokens(tokens);
