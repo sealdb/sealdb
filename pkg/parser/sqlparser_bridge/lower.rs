@@ -1,4 +1,3 @@
-pub use super::dialect::BINARY_ELEM_MARKER;
 use super::dialect::{
     ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, CLUSTERED_MARKER,
     DESC_COL_MARKER, DML_IGNORE_HINT, HYPO_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP,
@@ -10,6 +9,7 @@ use super::dialect::{
     SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA,
     SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect, parse_sql_statements, starts_statement,
 };
+pub use super::dialect::{BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
     ColumnDefault, ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt,
@@ -666,8 +666,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // Validate temporal function fractional precision arguments on the
     // original text so the TiDB parse-error column matches.
     validate_temporal_precision_calls(&rewritten)?;
-    // TiDB `db.table.column` column names in CREATE TABLE / ALTER … MODIFY.
-    let rewritten = rewrite_qualified_column_names(&rewritten);
     // Expand TiDB `/*T![auto_rand] AUTO_RANDOM … */` comments into bare column
     // options; `TiDBDialect::parse_column_option` parses them structurally.
     let rewritten = expand_tidb_auto_random_comments(&rewritten);
@@ -2529,264 +2527,6 @@ fn split_table_token(s: &str) -> Option<(&str, &str)> {
         break;
     }
     Some((&s[..i], &s[i..]))
-}
-
-/// Private separator joining the parts of a `[db.]table.column` name written in
-/// a `CREATE TABLE` column definition or `ALTER TABLE … MODIFY/CHANGE COLUMN`.
-/// DDL splits on it to reproduce TiDB's `checkContainDotColumn` errors
-/// (1102 / 1103) using the resolved target schema and table.
-pub const QUALIFIED_COLUMN_SEP: char = '\u{1}';
-
-/// TiDB accepts `db.table.column` / `table.column` as a column name in
-/// `CREATE TABLE` and `ALTER TABLE … MODIFY/CHANGE`; sqlparser's grammar takes
-/// a single identifier there, so join the dotted parts into one quoted
-/// identifier and let DDL validate the namespace.
-fn rewrite_qualified_column_names(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if let Some(end) = skip_comment_or_literal(bytes, i) {
-            i = end;
-            continue;
-        }
-        if keyword_at(bytes, i, "CREATE")
-            && let Some(end) = scan_create_table_column_names(bytes, i, &mut edits)
-        {
-            i = end;
-            continue;
-        } else if keyword_at(bytes, i, "ALTER")
-            && let Some(end) = scan_alter_table_column_names(bytes, i, &mut edits)
-        {
-            i = end;
-            continue;
-        }
-        i += 1;
-    }
-    if edits.is_empty() {
-        return sql.to_string();
-    }
-    let mut out = String::with_capacity(sql.len() + edits.len() * 4);
-    let mut cursor = 0usize;
-    for (start, end, replacement) in edits {
-        if start < cursor {
-            continue;
-        }
-        out.push_str(&sql[cursor..start]);
-        out.push_str(&replacement);
-        cursor = end;
-    }
-    out.push_str(&sql[cursor..]);
-    out
-}
-
-/// Read a dotted identifier chain starting at `start`.
-fn read_name_chain(bytes: &[u8], start: usize) -> Option<(usize, usize, Vec<String>)> {
-    let mut parts = Vec::new();
-    let mut i = start;
-    loop {
-        let (name, after) = read_ident(bytes, i);
-        if name.is_empty() {
-            return None;
-        }
-        parts.push(name);
-        let dot = skip_ws_and_comments(bytes, after);
-        if dot < bytes.len() && bytes[dot] == b'.' {
-            let next = skip_ws_and_comments(bytes, dot + 1);
-            if next >= bytes.len()
-                || !(bytes[next].is_ascii_alphanumeric()
-                    || bytes[next] == b'_'
-                    || matches!(bytes[next], b'`' | b'\'' | b'"'))
-            {
-                return None;
-            }
-            i = next;
-            continue;
-        }
-        return Some((start, after, parts));
-    }
-}
-
-/// Record an edit collapsing a multi-part name; no edit for a plain identifier.
-fn note_name_chain(
-    bytes: &[u8],
-    start: usize,
-    edits: &mut Vec<(usize, usize, String)>,
-) -> Option<usize> {
-    let (begin, end, parts) = read_name_chain(bytes, start)?;
-    if parts.len() < 2 {
-        return Some(end);
-    }
-    let joined = parts.join(&QUALIFIED_COLUMN_SEP.to_string());
-    edits.push((begin, end, format!("`{joined}`")));
-    Some(end)
-}
-
-/// Is this the first word of a table-level constraint inside a column list?
-fn is_column_list_constraint(bytes: &[u8], i: usize) -> bool {
-    [
-        "PRIMARY",
-        "UNIQUE",
-        "KEY",
-        "INDEX",
-        "CONSTRAINT",
-        "FOREIGN",
-        "CHECK",
-        "FULLTEXT",
-        "SPATIAL",
-        "LIKE",
-    ]
-    .iter()
-    .any(|kw| keyword_at(bytes, i, kw))
-}
-
-/// Scan a `CREATE TABLE` statement, rewriting qualified column names inside its
-/// column list. Returns the position after the list, or `None` if this is not a
-/// `CREATE TABLE` with a column list.
-fn scan_create_table_column_names(
-    bytes: &[u8],
-    create_at: usize,
-    edits: &mut Vec<(usize, usize, String)>,
-) -> Option<usize> {
-    let mut i = skip_ws_and_comments(bytes, create_at + "CREATE".len());
-    if keyword_at(bytes, i, "OR") {
-        i = skip_ws_and_comments(bytes, i + "OR".len());
-        if !keyword_at(bytes, i, "REPLACE") {
-            return None;
-        }
-        i = skip_ws_and_comments(bytes, i + "REPLACE".len());
-    }
-    if keyword_at(bytes, i, "TEMPORARY") {
-        i = skip_ws_and_comments(bytes, i + "TEMPORARY".len());
-    }
-    if !keyword_at(bytes, i, "TABLE") {
-        return None;
-    }
-    i = skip_ws_and_comments(bytes, i + "TABLE".len());
-    if keyword_at(bytes, i, "IF") {
-        i = skip_ws_and_comments(bytes, i + "IF".len());
-        if keyword_at(bytes, i, "NOT") {
-            i = skip_ws_and_comments(bytes, i + "NOT".len());
-        }
-        if !keyword_at(bytes, i, "EXISTS") {
-            return None;
-        }
-        i = skip_ws_and_comments(bytes, i + "EXISTS".len());
-    }
-    let (_, after_table, _) = read_name_chain(bytes, i)?;
-    i = skip_ws_and_comments(bytes, after_table);
-    if i >= bytes.len() || bytes[i] != b'(' {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut at_def_start = true;
-    while i < bytes.len() {
-        if let Some(end) = skip_comment_or_literal(bytes, i) {
-            i = end;
-            continue;
-        }
-        let b = bytes[i];
-        if b == b'(' {
-            depth += 1;
-            i += 1;
-            if depth > 1 {
-                at_def_start = false;
-            }
-            continue;
-        }
-        if b == b')' {
-            depth = depth.saturating_sub(1);
-            i += 1;
-            if depth == 0 {
-                return Some(i);
-            }
-            at_def_start = false;
-            continue;
-        }
-        if depth == 1 && b == b',' {
-            at_def_start = true;
-            i += 1;
-            continue;
-        }
-        if depth == 1 && at_def_start {
-            let start = skip_ws_and_comments(bytes, i);
-            if start != i {
-                i = start;
-                continue;
-            }
-            at_def_start = false;
-            if !is_column_list_constraint(bytes, i)
-                && let Some(end) = note_name_chain(bytes, i, edits)
-            {
-                i = end;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Scan an `ALTER TABLE` statement, rewriting qualified names after
-/// `MODIFY [COLUMN]` / `CHANGE [COLUMN]`. Returns the end of the statement.
-fn scan_alter_table_column_names(
-    bytes: &[u8],
-    alter_at: usize,
-    edits: &mut Vec<(usize, usize, String)>,
-) -> Option<usize> {
-    let mut i = skip_ws_and_comments(bytes, alter_at + "ALTER".len());
-    if !keyword_at(bytes, i, "TABLE") {
-        return None;
-    }
-    i = skip_ws_and_comments(bytes, i + "TABLE".len());
-    let (_, after_table, _) = read_name_chain(bytes, i)?;
-    i = after_table;
-    let mut depth = 0usize;
-    while i < bytes.len() {
-        if let Some(end) = skip_comment_or_literal(bytes, i) {
-            i = end;
-            continue;
-        }
-        match bytes[i] {
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            b';' if depth == 0 => return Some(i + 1),
-            _ => {
-                if depth == 0 && keyword_at(bytes, i, "MODIFY") {
-                    let mut j = skip_ws_and_comments(bytes, i + "MODIFY".len());
-                    if keyword_at(bytes, j, "COLUMN") {
-                        j = skip_ws_and_comments(bytes, j + "COLUMN".len());
-                    }
-                    if let Some(end) = note_name_chain(bytes, j, edits) {
-                        i = end;
-                        continue;
-                    }
-                } else if depth == 0 && keyword_at(bytes, i, "CHANGE") {
-                    let mut j = skip_ws_and_comments(bytes, i + "CHANGE".len());
-                    if keyword_at(bytes, j, "COLUMN") {
-                        j = skip_ws_and_comments(bytes, j + "COLUMN".len());
-                    }
-                    if let Some(end) = note_name_chain(bytes, j, edits) {
-                        let next = skip_ws_and_comments(bytes, end);
-                        if let Some(end) = note_name_chain(bytes, next, edits) {
-                            i = end;
-                            continue;
-                        }
-                        i = next;
-                        continue;
-                    }
-                }
-                i += 1;
-            }
-        }
-    }
-    Some(i)
 }
 
 /// TiDB default shard bits for a bare `AUTO_RANDOM`.
@@ -22950,6 +22690,61 @@ mod token_normalization_tests {
             panic!("expected CREATE DATABASE");
         };
         assert_eq!(create.name, "PLACEMENT");
+    }
+
+    #[test]
+    fn qualified_column_names_normalize_at_token_level() {
+        let sep = QUALIFIED_COLUMN_SEP;
+        let joined = |parts: &[&str]| parts.join(&sep.to_string());
+
+        let stmts = parse_sql("CREATE TABLE t (db.tbl.a bigint, b int)").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.cols[0].name, joined(&["db", "tbl", "a"]));
+        assert_eq!(create.cols[1].name, "b");
+
+        // Whitespace and quoted parts around dots still join.
+        let stmts = parse_sql("CREATE TABLE t (`db` . `tbl` . `a` bigint)").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.cols[0].name, joined(&["db", "tbl", "a"]));
+
+        // `ALTER TABLE … MODIFY/CHANGE` names.
+        let stmts = parse_sql("ALTER TABLE t MODIFY COLUMN db.t.c bigint").unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            alter.specs.as_slice(),
+            [AlterTableSpec::ModifyColumn { name, .. }] if *name == joined(&["db", "t", "c"])
+        ));
+
+        let stmts = parse_sql("ALTER TABLE t CHANGE a.b c.d int").unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            alter.specs.as_slice(),
+            [AlterTableSpec::ChangeColumn { old_name, new_name, .. }]
+                if *old_name == joined(&["a", "b"]) && *new_name == joined(&["c", "d"])
+        ));
+
+        // Table constraints at a definition start are not column names.
+        let stmts = parse_sql("CREATE TABLE t (a int, PRIMARY KEY (a))").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.cols.len(), 1);
+        assert_eq!(create.indices.len(), 1);
+
+        // Dotted text inside a string literal is never rewritten.
+        let stmts = parse_sql("CREATE TABLE t (a varchar(20) DEFAULT 'db.tbl.col')").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.cols[0].name, "a");
     }
 
     #[test]

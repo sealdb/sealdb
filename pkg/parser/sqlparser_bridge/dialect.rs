@@ -2373,6 +2373,332 @@ fn rewrite_create_database_placement_tokens(tokens: &[TokenWithSpan]) -> Vec<Tok
     tokens.to_vec()
 }
 
+/// Private separator joining the parts of a `[db.]table.column` name written in
+/// a `CREATE TABLE` column definition or `ALTER TABLE … MODIFY/CHANGE COLUMN`.
+/// DDL splits on it to reproduce TiDB's `checkContainDotColumn` errors
+/// (1102 / 1103) using the resolved target schema and table.
+pub const QUALIFIED_COLUMN_SEP: char = '\u{1}';
+
+/// TiDB accepts `db.table.column` / `table.column` as a column name in
+/// `CREATE TABLE` and `ALTER TABLE … MODIFY/CHANGE`; sqlparser's grammar takes
+/// a single identifier there, so join the dotted parts into one backtick-quoted
+/// identifier and let DDL validate the namespace. Strings and comments are
+/// already distinct tokens, so they can never be mistaken for identifiers.
+fn normalize_qualified_column_names_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if token_is_unquoted_word(&tokens[i].token, "CREATE")
+            && let Some(open) = create_table_column_list_open(&tokens, i)
+        {
+            let after = collect_create_table_column_edits(&tokens, open, &mut edits);
+            i = after;
+            continue;
+        }
+        if token_is_unquoted_word(&tokens[i].token, "ALTER")
+            && let Some(end) = alter_table_statement_end(&tokens, i)
+        {
+            collect_alter_table_column_edits(&tokens, i, end, &mut edits);
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    if edits.is_empty() {
+        return tokens;
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut edits = edits.into_iter().peekable();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let Some(&(start, end, ref joined)) = edits.peek()
+            && start == i
+        {
+            let span = tokens[start].span;
+            out.push(TokenWithSpan {
+                token: Token::make_word(joined, Some('`')),
+                span,
+            });
+            i = end;
+            edits.next();
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Token value of an identifier part (plain or quoted) usable in a dotted
+/// column-name chain.
+fn identifier_token_value(token: &Token) -> Option<String> {
+    match token {
+        Token::Word(word) => Some(word.value.clone()),
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => Some(value.clone()),
+        Token::Number(value, _)
+            if !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+        {
+            Some(value.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Read a dotted identifier chain starting at `start`. Returns the index right
+/// after the chain and the joined name when the chain has two or more parts
+/// (separated by [`QUALIFIED_COLUMN_SEP`]). A single-part chain returns
+/// `(end, None)`; a dangling dot or non-identifier after a dot returns `None`
+/// so the caller leaves the original tokens untouched.
+fn qualified_column_chain(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Option<(usize, Option<String>)> {
+    let mut parts = vec![identifier_token_value(&tokens.get(start)?.token)?];
+    let mut end = start + 1;
+    loop {
+        let dot = next_non_trivia_token(tokens, end);
+        if !matches!(tokens.get(dot).map(|t| &t.token), Some(Token::Period)) {
+            break;
+        }
+        let next = next_non_trivia_token(tokens, dot + 1);
+        let value = tokens
+            .get(next)
+            .and_then(|token| identifier_token_value(&token.token))?;
+        parts.push(value);
+        end = next + 1;
+    }
+    let joined = (parts.len() >= 2).then(|| parts.join(&QUALIFIED_COLUMN_SEP.to_string()));
+    Some((end, joined))
+}
+
+/// Index of the `(` opening a `CREATE TABLE` column list at `create`, or
+/// `None` when the statement is not `CREATE [OR REPLACE] [TEMPORARY] TABLE
+/// [IF [NOT] EXISTS] <name> (…)`.
+fn create_table_column_list_open(tokens: &[TokenWithSpan], create: usize) -> Option<usize> {
+    let mut i = next_non_trivia_token(tokens, create + 1);
+    if tokens
+        .get(i)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "OR"))
+    {
+        i = next_non_trivia_token(tokens, i + 1);
+        if !tokens
+            .get(i)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "REPLACE"))
+        {
+            return None;
+        }
+        i = next_non_trivia_token(tokens, i + 1);
+    }
+    if tokens
+        .get(i)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "TEMPORARY"))
+    {
+        i = next_non_trivia_token(tokens, i + 1);
+    }
+    if !tokens
+        .get(i)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+    {
+        return None;
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    if tokens
+        .get(i)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "IF"))
+    {
+        i = next_non_trivia_token(tokens, i + 1);
+        if tokens
+            .get(i)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "NOT"))
+        {
+            i = next_non_trivia_token(tokens, i + 1);
+        }
+        if !tokens
+            .get(i)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "EXISTS"))
+        {
+            return None;
+        }
+        i = next_non_trivia_token(tokens, i + 1);
+    }
+    let after_name = qualified_ident_tokens_end(tokens, i)?;
+    let open = next_non_trivia_token(tokens, after_name);
+    matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen)).then_some(open)
+}
+
+fn is_column_list_constraint_token(token: &Token) -> bool {
+    [
+        "PRIMARY",
+        "UNIQUE",
+        "KEY",
+        "INDEX",
+        "CONSTRAINT",
+        "FOREIGN",
+        "CHECK",
+        "FULLTEXT",
+        "SPATIAL",
+        "LIKE",
+    ]
+    .iter()
+    .any(|kw| token_is_unquoted_word(token, kw))
+}
+
+/// Collect qualified column-name edits inside a `CREATE TABLE` column list.
+/// Returns the index right after the matching `)` (or the end of the token
+/// stream for an unterminated list).
+fn collect_create_table_column_edits(
+    tokens: &[TokenWithSpan],
+    open: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) -> usize {
+    let mut i = open + 1;
+    let mut depth = 1i32;
+    let mut at_def_start = true;
+    while i < tokens.len() {
+        match &tokens[i].token {
+            Token::Whitespace(_) => {
+                i += 1;
+                continue;
+            }
+            Token::LParen => {
+                depth += 1;
+                at_def_start = false;
+                i += 1;
+                continue;
+            }
+            Token::RParen => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return i;
+                }
+                at_def_start = false;
+                continue;
+            }
+            Token::Comma if depth == 1 => {
+                at_def_start = true;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 1 && at_def_start {
+            at_def_start = false;
+            if !is_column_list_constraint_token(&tokens[i].token)
+                && let Some((end, joined)) = qualified_column_chain(tokens, i)
+            {
+                if let Some(joined) = joined {
+                    edits.push((i, end, joined));
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    tokens.len()
+}
+
+/// End index (after the `;`, or the end of the stream) of an `ALTER TABLE`
+/// statement starting at `alter`, or `None` when it is not `ALTER TABLE
+/// <name>`.
+fn alter_table_statement_end(tokens: &[TokenWithSpan], alter: usize) -> Option<usize> {
+    let table = next_non_trivia_token(tokens, alter + 1);
+    if !tokens
+        .get(table)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+    {
+        return None;
+    }
+    let name = next_non_trivia_token(tokens, table + 1);
+    let mut i = qualified_ident_tokens_end(tokens, name)?;
+    let mut depth = 0i32;
+    while i < tokens.len() {
+        match &tokens[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::SemiColon if depth == 0 => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(tokens.len())
+}
+
+/// Collect qualified column-name edits after `MODIFY [COLUMN]` and `CHANGE
+/// [COLUMN] old new` at top level of an `ALTER TABLE` statement.
+fn collect_alter_table_column_edits(
+    tokens: &[TokenWithSpan],
+    alter: usize,
+    end: usize,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let table = next_non_trivia_token(tokens, alter + 1);
+    let name = next_non_trivia_token(tokens, table + 1);
+    let Some(mut i) = qualified_ident_tokens_end(tokens, name) else {
+        return;
+    };
+    let mut depth = 0i32;
+    while i < end {
+        match &tokens[i].token {
+            Token::LParen => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            Token::RParen => {
+                depth -= 1;
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 && token_is_unquoted_word(&tokens[i].token, "MODIFY") {
+            let mut j = next_non_trivia_token(tokens, i + 1);
+            if tokens
+                .get(j)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "COLUMN"))
+            {
+                j = next_non_trivia_token(tokens, j + 1);
+            }
+            if let Some((chain_end, joined)) = qualified_column_chain(tokens, j) {
+                if let Some(joined) = joined {
+                    edits.push((j, chain_end, joined));
+                }
+                i = chain_end;
+                continue;
+            }
+        } else if depth == 0 && token_is_unquoted_word(&tokens[i].token, "CHANGE") {
+            let mut j = next_non_trivia_token(tokens, i + 1);
+            if tokens
+                .get(j)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "COLUMN"))
+            {
+                j = next_non_trivia_token(tokens, j + 1);
+            }
+            if let Some((chain_end, joined)) = qualified_column_chain(tokens, j) {
+                if let Some(joined) = joined {
+                    edits.push((j, chain_end, joined));
+                }
+                let next = next_non_trivia_token(tokens, chain_end);
+                if let Some((next_end, next_joined)) = qualified_column_chain(tokens, next) {
+                    if let Some(joined) = next_joined {
+                        edits.push((next, next_end, joined));
+                    }
+                    i = next_end;
+                } else {
+                    i = next;
+                }
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
 /// Marker comment for TiDB hypothetical indexes (`CREATE INDEX … TYPE HYPO`).
 pub(crate) const HYPO_INDEX_MARKER: &str = "sealdb_hypo_index";
 
@@ -3227,6 +3553,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_enum_set_tokens(tokens);
     let tokens = normalize_insert_partition_columns_tokens(tokens);
     let tokens = normalize_create_database_placement_tokens(tokens);
+    let tokens = normalize_qualified_column_names_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;

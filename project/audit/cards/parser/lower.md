@@ -496,3 +496,13 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `create_database_placement_normalizes_at_token_level` 覆盖 `CREATE DATABASE db2 PLACEMENT POLICY x`、带 `CHARACTER SET` 前缀与 `=` 形式、多语句分隔、字符串字面量内含该子句、反引号 `` `PLACEMENT` `` 表名。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（155 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 51. 修复记录（2027-01-02，AU-025 部分：`[db.]table.column` 限定列名 token 级规范化）
+
+- **问题**：`rewrite_qualified_column_names` 以逐字节扫描器在全文任意位置匹配 `CREATE`/`ALTER`（未限制语句边界），`read_name_chain`/`note_name_chain`/`scan_create_table_column_names`/`scan_alter_table_column_names` 手写引号/注释/括号配对与 `CREATE [OR REPLACE] [TEMPORARY] TABLE [IF [NOT] EXISTS]` 头解析，再把点分列名拼回反引号文本（`QUALIFIED_COLUMN_SEP` 常量位于 `lower.rs`）。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_qualified_column_names_tokens`，仅在 token 流上匹配 `CREATE [OR REPLACE] [TEMPORARY] TABLE [IF [NOT] EXISTS] <name> (`（`create_table_column_list_open`）与 `ALTER TABLE <name> …` 语句（`alter_table_statement_end` 按 `;` 界定）；`collect_create_table_column_edits` 在列清单深度 1 的定义起始处（跳过表级约束关键字 token）调用 `qualified_column_chain`；`collect_alter_table_column_edits` 处理顶层 `MODIFY [COLUMN]` 与 `CHANGE [COLUMN] old new` 两个名称位；点分链（支持未加引号/反引号/引号标识符与点两侧空白）合并为单个反引号标识符 token，内容以 `QUALIFIED_COLUMN_SEP` 连接并保留首个 token 的 Span；悬空点或点后非标识符时不改写；字符串/注释由 tokenizer 区分；`QUALIFIED_COLUMN_SEP` 常量迁入 `dialect.rs`（`lower.rs` 以 `pub use` 保持公开导出路径）。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_qualified_column_names`、`read_name_chain`、`note_name_chain`、`is_column_list_constraint`、`scan_create_table_column_names`、`scan_alter_table_column_names` 与流水线调用。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `qualified_column_names_normalize_at_token_level` 覆盖 `CREATE TABLE t (db.tbl.a bigint, b int)`、点两侧空白与反引号部件、`ALTER TABLE … MODIFY COLUMN db.t.c`、`CHANGE a.b c.d`、表级约束起始不被误判、字符串字面量中的点分文本不受影响。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（156 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options` 等）、会话态线程局部广播与 34k 行单体仍 open。
