@@ -426,8 +426,20 @@ impl SelectStmt {
     }
 
     pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
+        self.restore_with_where(ctx, None)
+    }
+
+    /// Restore the select, substituting `selection_override` for its own
+    /// `WHERE` condition when present. Used by non-transactional DML split
+    /// statements, which replace the outer condition without inserting a
+    /// sentinel column into the AST.
+    pub fn restore_with_where(
+        &self,
+        ctx: &mut RestoreCtx,
+        selection_override: Option<&str>,
+    ) -> Result<()> {
         if ctx.in_view() {
-            return self.restore_view(ctx);
+            return self.restore_view(ctx, selection_override);
         }
         if ctx.in_bind() {
             // Binding text shares the view renderer's shape (qualified tables,
@@ -445,7 +457,7 @@ impl SelectStmt {
                 .as_ref()
                 .map(|with| with.ctes.iter().collect())
                 .unwrap_or_default();
-            let restored = self.restore_view_body(ctx, &ctes);
+            let restored = self.restore_view_body(ctx, &ctes, selection_override);
             ctx.truncate_cte_names(before);
             return restored;
         }
@@ -480,7 +492,10 @@ impl SelectStmt {
             ctx.write_str(" FROM ");
             from.restore(ctx)?;
         }
-        if let Some(selection) = &self.selection {
+        if let Some(condition) = selection_override {
+            ctx.write_str(" WHERE ");
+            ctx.write_str(condition);
+        } else if let Some(selection) = &self.selection {
             ctx.write_str(" WHERE ");
             selection.restore(ctx)?;
         }
@@ -536,7 +551,7 @@ impl SelectStmt {
     /// TiDB `SHOW CREATE VIEW` rendering of the stored query: schema-qualified
     /// tables, an explicit `AS` alias on every select field, and derived tables
     /// (flattened into CTEs by the bridge) inlined back into the `FROM` clause.
-    fn restore_view(&self, ctx: &mut RestoreCtx) -> Result<()> {
+    fn restore_view(&self, ctx: &mut RestoreCtx, selection_override: Option<&str>) -> Result<()> {
         // `WITH` names are visible to their bodies (sibling references) and to
         // the select itself, so restore everything under their scope.
         let before = ctx.cte_name_scope_len();
@@ -551,7 +566,7 @@ impl SelectStmt {
             .as_ref()
             .map(|with| with.ctes.iter().collect())
             .unwrap_or_default();
-        let restored = self.restore_view_body(ctx, &ctes);
+        let restored = self.restore_view_body(ctx, &ctes, selection_override);
         ctx.truncate_cte_names(before);
         restored
     }
@@ -563,8 +578,9 @@ impl SelectStmt {
         &self,
         ctx: &mut RestoreCtx,
         ctes: &[&CommonTableExpression],
+        selection_override: Option<&str>,
     ) -> Result<()> {
-        self.restore_view_body_scoped(ctx, ctes, &[])
+        self.restore_view_body_scoped(ctx, ctes, &[], selection_override)
     }
 
     fn restore_view_body_scoped(
@@ -572,6 +588,7 @@ impl SelectStmt {
         ctx: &mut RestoreCtx,
         ctes: &[&CommonTableExpression],
         inlining: &[&str],
+        selection_override: Option<&str>,
     ) -> Result<()> {
         if let Some(with) = &self.with {
             let normal: Vec<&CommonTableExpression> =
@@ -626,7 +643,10 @@ impl SelectStmt {
             ctx.write_str(" FROM ");
             restore_view_from_item_scoped(item, ctx, ctes, inlining)?;
         }
-        if let Some(selection) = &self.selection {
+        if let Some(condition) = selection_override {
+            ctx.write_str(" WHERE ");
+            ctx.write_str(condition);
+        } else if let Some(selection) = &self.selection {
             ctx.write_str(" WHERE ");
             selection.restore(ctx)?;
         }
@@ -732,12 +752,13 @@ fn restore_view_table_scoped(
         let mut nested = inlining.to_vec();
         nested.push(cte.name.as_str());
         ctx.write_str("(");
-        cte.query.restore_view_body_scoped(ctx, ctes, &nested)?;
+        cte.query
+            .restore_view_body_scoped(ctx, ctes, &nested, None)?;
         for (op, select) in &cte.set_rest {
             ctx.write_str(" ");
             ctx.write_str(op.restore());
             ctx.write_str(" ");
-            select.restore_view_body_scoped(ctx, ctes, &nested)?;
+            select.restore_view_body_scoped(ctx, ctes, &nested, None)?;
         }
         ctx.write_str(") AS ");
         ctx.write_name(&cte.name);
@@ -821,6 +842,16 @@ pub struct InsertStmt {
 
 impl InsertStmt {
     pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
+        self.restore_inner(ctx, None)
+    }
+
+    /// Restore the insert, substituting `condition` for the `WHERE` clause of
+    /// its `SELECT` source. Used by non-transactional DML split statements.
+    pub fn restore_with_select_where(&self, ctx: &mut RestoreCtx, condition: &str) -> Result<()> {
+        self.restore_inner(ctx, Some(condition))
+    }
+
+    fn restore_inner(&self, ctx: &mut RestoreCtx, select_where: Option<&str>) -> Result<()> {
         if let Some(with) = &self.with {
             with.restore(ctx)?;
         }
@@ -854,7 +885,7 @@ impl InsertStmt {
         }
         if let Some(select) = &self.select {
             ctx.write_str(" ");
-            select.restore(ctx)?;
+            select.restore_with_where(ctx, select_where)?;
             self.restore_on_duplicate(ctx)?;
             return Ok(());
         }
@@ -944,6 +975,16 @@ pub struct UpdateStmt {
 
 impl UpdateStmt {
     pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
+        self.restore_with_where(ctx, None)
+    }
+
+    /// Restore the update, substituting `selection_override` for its `WHERE`
+    /// condition when present (non-transactional DML split statements).
+    pub fn restore_with_where(
+        &self,
+        ctx: &mut RestoreCtx,
+        selection_override: Option<&str>,
+    ) -> Result<()> {
         if let Some(with) = &self.with {
             with.restore(ctx)?;
         }
@@ -965,7 +1006,10 @@ impl UpdateStmt {
             }
             item.restore(ctx)?;
         }
-        if let Some(selection) = &self.selection {
+        if let Some(condition) = selection_override {
+            ctx.write_str(" WHERE ");
+            ctx.write_str(condition);
+        } else if let Some(selection) = &self.selection {
             ctx.write_str(" WHERE ");
             selection.restore(ctx)?;
         }
@@ -1047,6 +1091,16 @@ pub struct DeleteStmt {
 
 impl DeleteStmt {
     pub fn restore(&self, ctx: &mut RestoreCtx) -> Result<()> {
+        self.restore_with_where(ctx, None)
+    }
+
+    /// Restore the delete, substituting `selection_override` for its `WHERE`
+    /// condition when present (non-transactional DML split statements).
+    pub fn restore_with_where(
+        &self,
+        ctx: &mut RestoreCtx,
+        selection_override: Option<&str>,
+    ) -> Result<()> {
         if let Some(with) = &self.with {
             with.restore(ctx)?;
         }
@@ -1080,7 +1134,10 @@ impl DeleteStmt {
                 join.on.restore(ctx)?;
             }
         }
-        if let Some(selection) = &self.selection {
+        if let Some(condition) = selection_override {
+            ctx.write_str(" WHERE ");
+            ctx.write_str(condition);
+        } else if let Some(selection) = &self.selection {
             ctx.write_str(" WHERE ");
             selection.restore(ctx)?;
         }
@@ -1589,6 +1646,70 @@ mod recursive_ref_tests {
                 "with recursive cte(n) as (select 1 union select n + 1 from cte where n in (select n from cte)) select * from cte"
             ),
             Some(sealdb_errno::ERR_INVALID_REQUIRES_SINGLE_REFERENCE)
+        );
+    }
+}
+
+#[cfg(test)]
+mod selection_override_tests {
+    use crate::Parser;
+    use crate::ast::Statement;
+    use crate::format::RestoreCtx;
+
+    fn restored(sql: &str, condition: &str) -> String {
+        let stmt = Parser::new().parse_one_stmt(sql).expect("parse");
+        let mut ctx = RestoreCtx::new_batch("test");
+        match &stmt {
+            Statement::Update(update) => update
+                .restore_with_where(&mut ctx, Some(condition))
+                .unwrap(),
+            Statement::Delete(delete) => delete
+                .restore_with_where(&mut ctx, Some(condition))
+                .unwrap(),
+            Statement::Insert(insert) => insert
+                .restore_with_select_where(&mut ctx, condition)
+                .unwrap(),
+            other => panic!("unexpected statement: {other:?}"),
+        }
+        ctx.into_string()
+    }
+
+    #[test]
+    fn dml_split_condition_replaces_where_without_marker_column() {
+        let condition = "`id` >= 1 AND `id` <= 10";
+
+        let update = restored("update t set a = 1 where a > 0", condition);
+        assert_eq!(
+            update,
+            "UPDATE `test`.`t` SET `a`=1 WHERE `id` >= 1 AND `id` <= 10"
+        );
+        assert!(!update.contains("__sealdb_batch_where"));
+
+        let delete = restored("delete from t where a > 0", condition);
+        assert_eq!(
+            delete,
+            "DELETE FROM `test`.`t` WHERE `id` >= 1 AND `id` <= 10"
+        );
+        assert!(!delete.contains("__sealdb_batch_where"));
+
+        let insert = restored("insert into t select a from s where a > 0", condition);
+        assert_eq!(
+            insert,
+            "INSERT INTO `test`.`t` SELECT `a` AS `a` FROM `test`.`s` WHERE `id` >= 1 AND `id` <= 10"
+        );
+        assert!(!insert.contains("__sealdb_batch_where"));
+    }
+
+    #[test]
+    fn dml_split_condition_keeps_real_marker_named_column() {
+        let condition = "`id` >= 1 AND `id` <= 10";
+        let update = restored(
+            "update t set __sealdb_batch_where = 5 where a > 0",
+            condition,
+        );
+        assert_eq!(
+            update,
+            "UPDATE `test`.`t` SET `__sealdb_batch_where`=5 WHERE `id` >= 1 AND `id` <= 10"
         );
     }
 }

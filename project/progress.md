@@ -6885,3 +6885,13 @@ SEALDB_ITEST_RUN_PENDING=1 ./tests/integrationtest/run-tests.sh -s memory -t sta
   - `project/audit/ledger.md` AU-019、`audit/cards/session/session.md` §10、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 同步。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **边界/残留**：AU-019 仍为 open——`__sealdb_temporary` schema、`__sealdb_corr_agg_`、`__sealdb_batch_where`、会话态线程局部广播与 34k 行单体未动。
+
+### 2027-01-01 — 非事务批量 DML 拆分条件改走 AST 恢复覆盖（AU-019 内部标记部分）
+
+- **改动**：
+  - `pkg/parser/ast/dml.rs`：`SelectStmt` 新增 `restore_with_where(&self, ctx, selection_override)` 并贯穿标准/bind/view 恢复路径；`UpdateStmt`、`DeleteStmt` 新增 `restore_with_where`；`InsertStmt` 新增 `restore_with_select_where` 及内部 `restore_inner`，拆分条件直接覆盖原 `WHERE` 输出而非注入哨兵列。
+  - `pkg/session/session.rs`：`batch_split_sql` 改用上述 AST API，删除 `__sealdb_batch_where` 哨兵列注入及 `sql.replace(...)` 字符串替换。
+  - 新增 `selection_override_tests`：验证 UPDATE/DELETE/INSERT SELECT 的拆分条件替换、输出不含哨兵列，以及用户真实名为 `__sealdb_batch_where` 的列保持完好。
+  - `project/audit/ledger.md` AU-019、`audit/cards/session/session.md`、`reports/rewrite-audit/rewrite-audit-report.md` §5.4 同步。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **边界/残留**：AU-019 仍为 open——`__sealdb_temporary` schema、`__sealdb_corr_agg_`、线程局部会话态广播与 34k 行单体未动。

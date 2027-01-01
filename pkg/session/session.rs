@@ -8564,7 +8564,7 @@ impl Session {
                 "Non-transactional DML, expecting exactly one statement",
             ));
         }
-        let mut stmt = stmts.into_iter().next().expect("checked length");
+        let stmt = stmts.into_iter().next().expect("checked length");
         let current_db = if current_db.is_empty() {
             match &stmt {
                 Statement::Update(update) => update
@@ -8772,7 +8772,7 @@ impl Session {
                 original.restore(&mut ctx)?;
                 condition = format!("{condition} AND {}", ctx.into_string());
             }
-            let mut sql = batch_split_sql(&mut stmt, &condition, &current_db)?;
+            let mut sql = batch_split_sql(&stmt, &condition, &current_db)?;
             if let Some(hint) = &hint {
                 sql = insert_batch_hint(&sql, hint);
             }
@@ -9070,32 +9070,19 @@ fn insert_batch_hint(sql: &str, hint: &str) -> String {
 }
 
 /// Restore the inner DML with `condition` substituted for its `WHERE` clause.
-fn batch_split_sql(stmt: &mut Statement, condition: &str, current_db: &str) -> Result<String> {
-    const MARKER: &str = "__sealdb_batch_where";
-    let marker = ExprNode::Column(ColumnNameExpr {
-        schema: None,
-        table: None,
-        name: MARKER.to_string(),
-    });
+fn batch_split_sql(stmt: &Statement, condition: &str, current_db: &str) -> Result<String> {
     let mut ctx = RestoreCtx::new_batch(current_db);
     match stmt {
-        Statement::Update(update) => {
-            update.selection = Some(marker);
-            update.restore(&mut ctx)?;
-        }
-        Statement::Delete(delete) => {
-            delete.selection = Some(marker);
-            delete.restore(&mut ctx)?;
-        }
+        Statement::Update(update) => update.restore_with_where(&mut ctx, Some(condition))?,
+        Statement::Delete(delete) => delete.restore_with_where(&mut ctx, Some(condition))?,
         Statement::Insert(insert) => {
-            let select = insert.select.as_mut().ok_or_else(|| {
+            insert.select.as_ref().ok_or_else(|| {
                 Error::new(
                     ERR_UNKNOWN_ERROR,
                     "Non-transactional insert supports insert select stmt only",
                 )
             })?;
-            select.selection = Some(marker);
-            insert.restore(&mut ctx)?;
+            insert.restore_with_select_where(&mut ctx, condition)?;
         }
         _ => {
             return Err(Error::new(
@@ -9104,8 +9091,7 @@ fn batch_split_sql(stmt: &mut Statement, condition: &str, current_db: &str) -> R
             ));
         }
     }
-    let sql = ctx.into_string();
-    Ok(sql.replace(&format!("`{MARKER}`"), condition))
+    Ok(ctx.into_string())
 }
 
 fn show_warnings_result(session: &Session) -> QueryResult {

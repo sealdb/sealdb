@@ -24,7 +24,7 @@
 |---|---|---|---|---|
 | 会话状态 | `SessionVars`/`StmtCtx` 显式结构体，随执行上下文传递 | `Session` 内大量 `Mutex<...>` 字段 + 将部分会话态发布到 `sealdb_expression`/`sealdb_privilege` 的**线程局部**（collation、charset、week_format、block_encryption_mode、window/merge concurrency、current user/role 等，见 :1940-2010） | S2 | 隐式线程局部状态要求“每语句钉在同线程”；多线程/并行执行器无法可靠继承（见 AU-016 MPP/Apply worker 风险） |
 | 主流程 | 预处理 → 权限 → 规划 → 执行 → 后处理 | `execute_one_inner` 前插 4 个 golden 拦截器（AU-018）；之后展开 `GROUP BY` 序号、发布会话态、权限检查、schema lease 检查、`IMPORT INTO`/临时表/TRUNCATE 分支、DDL 走 `domain.execute_ddl`、DML/查询走 planner+executor | S2/S3 | 见 AU-018/AU-019 |
-| 合成符号 | 无 | 10 处 `__sealdb_*`/`__SEALDB_*`：`__sealdb_temporary`（:29 临时表 schema）、`__sealdb_batch_where`（:8797）、`__sealdb_corr_agg_`（:14822）、`__SEALDB_VARCOLL`/`__SEALDB_ASSIGN`/`__SEALDB_GETVAR`；`__sealdb_stale_txn` 与 `__sealdb_character_set__` 已分别迁出至会话字段与专用 AST 语句 | S2 / D1,D8 | 属 AU-004 哨兵模式 |
+| 合成符号 | 无 | 10 处 `__sealdb_*`/`__SEALDB_*`：`__sealdb_temporary`（:29 临时表 schema）、`__sealdb_corr_agg_`（:14822）、`__SEALDB_VARCOLL`/`__SEALDB_ASSIGN`/`__SEALDB_GETVAR`；`__sealdb_stale_txn`、`__sealdb_character_set__` 与 `__sealdb_batch_where` 已分别迁出至会话字段、专用 AST 语句与显式 restore API | S2 / D1,D8 | 属 AU-004 哨兵模式 |
 | DDL | DDL 通过 job 队列异步执行（owner 调度、多 schema state） | 会话内直接调用 `domain.execute_ddl`（同步、单 schema state，见 `ddl/*.md`） | S2 | 见 AU-020 |
 | 错误分支 | errno + warnings 累积在 `StmtCtx` | 本地 `last_warnings`/`last_error`；**执行后被 golden `override_warnings` 覆盖**（:867-883） | S2/S3 | 见 AU-018 |
 | 边界语义 | 系统变量按作用域（GLOBAL/SESSION/会话态）分层 | `sysvar_overrides` + `stmt_sysvar_overrides`（`SET_VAR` 提示）+ 类型化 getter 三级回退（:21652-21675） | S1 | 对齐语义较细致 |
@@ -50,7 +50,7 @@
 |---|---|---|---|---|
 | 4 个 golden 拦截器接入 `execute_one_inner` + warning 覆盖 | `session.rs:1883-1913,862-883` | S3 / D8 | P0 | E1（AU-018） |
 | 会话态经线程局部隐式广播（collation/charset/user/week_format/并发度等） | `session.rs:1940-2010,21652-21675` | S2 / D2,D7 | P1 | E1 |
-| `__sealdb_*` 内部标记（stale_txn 混入 sysvar_overrides、batch_where、corr_agg、temporary schema；stale_txn 与 character_set 已消除） | `session.rs:29,2820,3191-3274,8797,14822,18291` | S2 / D1,D8 | P2 | E1 |
+| `__sealdb_*` 内部标记（stale_txn 混入 sysvar_overrides、corr_agg、temporary schema；stale_txn、character_set 与 batch_where 已消除） | `session.rs:29,2820,3191-3274,14822,18291` | S2 / D1,D8 | P2 | E1 |
 | 单文件 34,571 行（包 37,681 行）承担过多职责 | `session.rs` 全文 | S2 / D11,D12 | P2 | E1+E2 |
 | 调试/跟踪 env 读取（`SEALDB_DBG_PLAN` 等） | `session.rs:816,3709,4097,4116,4220,4893,8504,9679-9764` | S1 / D11 | P3 | E1 |
 
@@ -98,4 +98,13 @@
 - `pkg/session/session.rs`：`execute_one_inner` 增加 `Statement::SetCharacterSet` 分支，新增 `apply_set_character_set` 直接校验字符集并更新 `character_set_client`/`character_set_results` 与 collation；删除 `apply_set` 的 `__sealdb_character_set__` 分支，旧私有赋值名回归普通未知 SET 变量；`pkg/planner/core/planbuilder.rs` 补 `Statement::SetCharacterSet` 计划分支。
 - 新增 `set_character_set_lowers_to_dedicated_statement`（覆盖多语句、引号、关键字间注释、`#` 前导注释及旧标记普通语法）与 `set_character_set_uses_dedicated_statement_not_marker`（旧标记返回 1235 且不改变字符集/排序规则）。
 - **验证**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace --exclude sealdb-integrationtest`、`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`、`python3 project/scripts/audit_gate.py` PASS。
-- **残余**：`__sealdb_temporary` schema、`__sealdb_corr_agg_`、`__sealdb_batch_where`、会话态线程局部广播与 34k 行单体仍 open。
+- **残余**：`__sealdb_temporary` schema、`__sealdb_corr_agg_`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 11. 修复记录（2027-01-01，AU-019 内部标记部分：batch_where）
+
+- **问题**：非事务 DML 拆分（`BATCH … LIMIT n <DML>`）通过向 AST 临时插入 `__sealdb_batch_where` 标记列、restore 后全局字符串替换生成拆分语句，既依赖内部标记，也可能误改同名列。
+- **修复**：
+  - `pkg/parser/ast/dml.rs`：`SelectStmt`/`UpdateStmt`/`DeleteStmt` 新增 `restore_with_where(ctx, Option<&str>)`，`InsertStmt` 新增 `restore_with_select_where(ctx, &str)`，在 WHERE 位置直接写入批处理条件；bind 恢复路径（`restore_view`/`restore_view_body_scoped`）同样支持条件覆盖，普通 `restore()` 行为不变。
+  - `pkg/session/session.rs`：`batch_split_sql` 改为只读 AST 并调用显式 restore API，删除 `__sealdb_batch_where` 标记列与字符串替换；`execute_batch_dml` 不再需要可变语句。
+  - 新增 parser 单测 `dml_split_condition_replaces_where_without_marker_column`、`dml_split_condition_keeps_real_marker_named_column`。
+- **残余**：`__sealdb_temporary` schema、`__sealdb_corr_agg_`、会话态线程局部广播与 34k 行单体仍 open。
