@@ -23,14 +23,12 @@
 
 /// Marker for `CAST(x AS CHAR CHARSET cs)`, which sqlparser cannot parse.
 pub const CAST_CHARSET: &str = "__sealdb_cast_charset";
-/// Marker for composite `INTERVAL '…' MINUTE_SECOND` literals.
-pub const INTERVAL_COMPOSITE: &str = "__sealdb_interval_composite";
 
 /// Names injected into rewritten SQL text by `parse_sql`'s rewrite passes.
 ///
 /// They are parsed back as functions and recognized by lowering; user SQL can
 /// never contain them because the pre-parse scan rejects the original text.
-pub const REWRITER_FUNCTIONS: &[&str] = &[CAST_CHARSET, INTERVAL_COMPOSITE];
+pub const REWRITER_FUNCTIONS: &[&str] = &[CAST_CHARSET];
 
 /// User-variable read (`@v`) evaluated per row.
 pub const VAR_READ: &str = "__sealdb_getvar";

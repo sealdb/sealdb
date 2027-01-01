@@ -1,8 +1,9 @@
 use std::any::TypeId;
 
 use sqlparser::ast::{
-    BinaryOperator, ColumnOption, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, ObjectName, Statement, UnaryOperator, Value,
+    BinaryOperator, ColumnOption, DateTimeField, Expr, ExtractSyntax, Function, FunctionArg,
+    FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, Interval, ObjectName,
+    Statement, UnaryOperator, Value,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
@@ -28,7 +29,9 @@ use crate::ast::internal;
 ///   precedence (same as unary `-`);
 /// - MySQL `CHARSET(expr)` and `INTERVAL(N, …)` calls (both reserved words in
 ///   sqlparser) and `CHAR(expr … USING charset)` parsed directly into function
-///   calls instead of pre-parse text renames.
+///   calls instead of pre-parse text renames;
+/// - MySQL composite interval units (`INTERVAL '2:30' MINUTE_SECOND`,
+///   `EXTRACT(DAY_SECOND FROM …)`) as `DateTimeField::Custom`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
     mysql: MySqlDialect,
@@ -101,6 +104,94 @@ fn paren_has_top_level_word(parser: &Parser, open_index: usize, expected: &str) 
         }
         index += 1;
     }
+}
+
+/// MySQL composite interval units (longest first so prefixes cannot win).
+const COMPOSITE_INTERVAL_UNITS: [&str; 11] = [
+    "SECOND_MICROSECOND",
+    "MINUTE_MICROSECOND",
+    "HOUR_MICROSECOND",
+    "DAY_MICROSECOND",
+    "MINUTE_SECOND",
+    "HOUR_SECOND",
+    "HOUR_MINUTE",
+    "DAY_SECOND",
+    "DAY_MINUTE",
+    "YEAR_MONTH",
+    "DAY_HOUR",
+];
+
+fn is_composite_interval_unit(word: &str) -> bool {
+    COMPOSITE_INTERVAL_UNITS
+        .iter()
+        .any(|unit| unit.eq_ignore_ascii_case(word))
+}
+
+/// Scans past the value expression of `INTERVAL <value>` (tokens after the
+/// `INTERVAL` keyword) and returns the composite unit that terminates it, if
+/// any. Stops at a single-field unit or an expression boundary.
+fn composite_interval_unit_ahead(parser: &Parser) -> Option<String> {
+    let mut depth = 0i32;
+    let mut index = 1usize;
+    loop {
+        match &parser.peek_nth_token_ref(index).token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+            }
+            Token::Comma if depth == 0 => return None,
+            Token::SemiColon | Token::EOF => return None,
+            Token::Word(word) if depth == 0 && word.quote_style.is_none() => {
+                if is_composite_interval_unit(&word.value) {
+                    return Some(word.value.to_ascii_uppercase());
+                }
+                if is_interval_unit_word(&word.value) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
+/// Parse `INTERVAL <expr> <composite unit>`.
+fn parse_composite_interval(parser: &mut Parser, unit: String) -> Result<Expr, ParserError> {
+    parser.next_token(); // INTERVAL
+    let value = parser.parse_expr()?;
+    parser.next_token(); // composite unit
+    Ok(Expr::Interval(Interval {
+        value: Box::new(value),
+        leading_field: Some(DateTimeField::Custom(Ident::new(unit))),
+        leading_precision: None,
+        last_field: None,
+        fractional_seconds_precision: None,
+    }))
+}
+
+/// Parse `EXTRACT(<composite unit> FROM <expr>)`.
+fn parse_composite_extract(parser: &mut Parser) -> Result<Expr, ParserError> {
+    parser.next_token(); // EXTRACT
+    parser.expect_token(&Token::LParen)?;
+    let unit = match parser.next_token().token {
+        Token::Word(word) => word.value.to_ascii_uppercase(),
+        token => {
+            return Err(ParserError::ParserError(format!(
+                "expected composite interval unit, found {token}"
+            )));
+        }
+    };
+    parser.expect_keyword(Keyword::FROM)?;
+    let expr = parser.parse_expr()?;
+    parser.expect_token(&Token::RParen)?;
+    Ok(Expr::Extract {
+        field: DateTimeField::Custom(Ident::new(unit)),
+        expr: Box::new(expr),
+        syntax: ExtractSyntax::From,
+    })
 }
 
 /// keywords that may follow a parenthesised `INTERVAL (expr)` value, making
@@ -297,20 +388,36 @@ impl Dialect for TiDBDialect {
         }
         // MySQL `INTERVAL(N, …)` function call; `INTERVAL (expr) DAY` stays an
         // interval literal and falls through to sqlparser.
-        if peek_unquoted_word_is(parser, "INTERVAL")
-            && matches!(parser.peek_nth_token_ref(1).token, Token::LParen)
-        {
-            let followed_by_unit = matching_paren_index(parser, 1).is_some_and(|close| {
-                matches!(
-                    &parser.peek_nth_token_ref(close + 1).token,
-                    Token::Word(word)
-                        if word.quote_style.is_none() && is_interval_unit_word(&word.value)
-                )
-            });
-            if !followed_by_unit {
-                parser.next_token();
-                return Some(parser.parse_function(ObjectName::from(vec![Ident::new("interval")])));
+        if peek_unquoted_word_is(parser, "INTERVAL") {
+            if matches!(parser.peek_nth_token_ref(1).token, Token::LParen) {
+                let followed_by_unit = matching_paren_index(parser, 1).is_some_and(|close| {
+                    matches!(
+                        &parser.peek_nth_token_ref(close + 1).token,
+                        Token::Word(word)
+                            if word.quote_style.is_none() && is_interval_unit_word(&word.value)
+                    )
+                });
+                if !followed_by_unit {
+                    parser.next_token();
+                    return Some(
+                        parser.parse_function(ObjectName::from(vec![Ident::new("interval")])),
+                    );
+                }
+            } else if let Some(unit) = composite_interval_unit_ahead(parser) {
+                return Some(parse_composite_interval(parser, unit));
             }
+        }
+        // MySQL `EXTRACT(<composite unit> FROM <expr>)`: sqlparser's
+        // `DateTimeField` only knows single-field units.
+        if peek_unquoted_word_is(parser, "EXTRACT")
+            && matches!(parser.peek_nth_token_ref(1).token, Token::LParen)
+            && matches!(
+                &parser.peek_nth_token_ref(2).token,
+                Token::Word(word)
+                    if word.quote_style.is_none() && is_composite_interval_unit(&word.value)
+            )
+        {
+            return Some(parse_composite_extract(parser));
         }
         // MySQL `CHAR(expr, … USING charset)`: sqlparser's function grammar has
         // no `USING` clause.

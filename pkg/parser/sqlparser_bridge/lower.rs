@@ -942,11 +942,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // Extract TiDB `TTL = expr` before the composite-interval rewrite below so
     // the stored TTL expression keeps its original unit spelling.
     let (rewritten, ttls, create_affinities) = extract_create_table_ttl(&rewritten)?;
-    // sqlparser rejects `INTERVAL '2:30' MINUTE_SECOND`; rewrite for parse and
-    // recover TiDB ExplainInfo in frame lowering.
-    let rewritten = rewrite_mysql_interval_minute_second(&rewritten);
-    // sqlparser's `EXTRACT` only knows single-field units.
-    let rewritten = rewrite_extract_composite_units(&rewritten);
     // MySQL `WEIGHT_STRING(expr AS CHAR(n)|BINARY(n))`: sqlparser has no `AS`
     // clause inside a function call, so encode the padding as extra arguments.
     let rewritten = rewrite_weight_string_padding(&rewritten);
@@ -8146,259 +8141,8 @@ fn weight_string_padding_args(inner: &str) -> Option<String> {
     Some(format!("{expr}, '{kind}', {length}"))
 }
 
-/// Composite MySQL interval units (`SECOND_MICROSECOND`, `DAY_SECOND`, …) are
-/// absent from sqlparser's grammar. Rewrite
-/// `INTERVAL <value> HOUR_MINUTE` as
-/// `INTERVAL __sealdb_interval_composite(<value>, 'HOUR_MINUTE') MICROSECOND`
-/// so the statement parses; `lower_interval_parts` recovers the real unit.
-fn rewrite_mysql_interval_minute_second(sql: &str) -> String {
-    let lower = sql.to_ascii_lowercase();
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        if let Some(q) = quote {
-            let b = bytes[i];
-            // Copy whole UTF-8 scalars so non-ASCII literals survive verbatim.
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            quote = Some(bytes[i]);
-            out.push(bytes[i] as char);
-            i += 1;
-            continue;
-        }
-        let at_word_start = i == 0 || !is_word_byte(bytes[i - 1]);
-        if at_word_start && lower[i..].starts_with("interval") && word_boundary_at(bytes, i + 8) {
-            out.push_str(&sql[i..i + 8]);
-            i += 8;
-            if let Some((unit, unit_start)) = find_composite_interval_unit(&lower, bytes, i) {
-                let value_start = skip_ws_and_comments(bytes, i);
-                out.push_str(&sql[i..value_start]);
-                let value = sql[value_start..unit_start].trim();
-                out.push_str("__sealdb_interval_composite(");
-                out.push_str(value);
-                out.push_str(", '");
-                out.push_str(&unit.to_ascii_uppercase());
-                out.push_str("') MICROSECOND");
-                i = unit_start + unit.len();
-            }
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// MySQL composite interval units, longest first so prefixes cannot win.
-const COMPOSITE_INTERVAL_UNITS: [&str; 11] = [
-    "second_microsecond",
-    "minute_microsecond",
-    "hour_microsecond",
-    "day_microsecond",
-    "minute_second",
-    "hour_second",
-    "hour_minute",
-    "day_second",
-    "day_minute",
-    "year_month",
-    "day_hour",
-];
-
-/// `EXTRACT(<composite unit> FROM <expr>)` → `extract('<unit>', <expr>)`.
-///
-/// sqlparser's `DateTimeField` only knows the single-field units, so the
-/// composite ones (`DAY_HOUR`, `DAY_MICROSECOND`, …) must be spelled as a
-/// function call before parsing. The `extract` builtin keeps the unit as a
-/// literal and restores as `extract(<unit> from <expr>)`.
-fn rewrite_extract_composite_units(sql: &str) -> String {
-    let lower = sql.to_ascii_lowercase();
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        if let Some(q) = quote {
-            let b = bytes[i];
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            if b == b'\\' && i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            quote = Some(bytes[i]);
-            out.push(bytes[i] as char);
-            i += 1;
-            continue;
-        }
-        let at_word_start = i == 0 || !is_word_byte(bytes[i - 1]);
-        if at_word_start && lower[i..].starts_with("extract") && word_boundary_at(bytes, i + 7) {
-            let open = skip_ws_and_comments(bytes, i + 7);
-            if open < bytes.len() && bytes[open] == b'(' {
-                if let Some((unit, inner_start, close)) =
-                    composite_extract_unit(&lower, bytes, open + 1)
-                {
-                    out.push_str(&sql[i..open + 1]);
-                    out.push('\'');
-                    out.push_str(unit);
-                    out.push_str("', ");
-                    out.push_str(&sql[inner_start..close]);
-                    out.push(')');
-                    i = close + 1;
-                    continue;
-                }
-                // Leave a single-field `EXTRACT(...)` for sqlparser.
-                out.push_str(&sql[i..open + 1]);
-                i = open + 1;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Recognise `<composite unit> FROM <expr>)` starting just inside an
-/// `EXTRACT(`. Returns the unit, the offset of the value expression and the
-/// offset of the closing paren.
-fn composite_extract_unit(
-    lower: &str,
-    bytes: &[u8],
-    start: usize,
-) -> Option<(&'static str, usize, usize)> {
-    let unit_start = skip_ws_and_comments(bytes, start);
-    if unit_start >= bytes.len()
-        || !(bytes[unit_start].is_ascii_alphabetic() || bytes[unit_start] == b'_')
-    {
-        return None;
-    }
-    let mut unit_end = unit_start;
-    while unit_end < bytes.len() && is_word_byte(bytes[unit_end]) {
-        unit_end += 1;
-    }
-    let unit = COMPOSITE_INTERVAL_UNITS
-        .iter()
-        .find(|candidate| lower[unit_start..unit_end].eq_ignore_ascii_case(candidate))?;
-    let from_start = skip_ws_and_comments(bytes, unit_end);
-    if from_start + 4 > bytes.len() || !lower[from_start..].starts_with("from") {
-        return None;
-    }
-    if !word_boundary_at(bytes, from_start + 4) {
-        return None;
-    }
-    let value_start = skip_ws_and_comments(bytes, from_start + 4);
-    let mut i = value_start;
-    let mut depth = 0i32;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => quote = Some(b),
-            b'(' => depth += 1,
-            b')' if depth == 0 => return Some((unit, value_start, i)),
-            b')' => depth -= 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
-}
-
-fn word_boundary_at(bytes: &[u8], at: usize) -> bool {
-    at >= bytes.len() || !is_word_byte(bytes[at])
-}
-
-/// Find a composite interval unit that terminates an `INTERVAL <value>`.
-fn find_composite_interval_unit(
-    lower: &str,
-    bytes: &[u8],
-    start: usize,
-) -> Option<(&'static str, usize)> {
-    let mut i = start;
-    let mut depth = 0i32;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' | b'"' | b'`' => {
-                quote = Some(b);
-                i += 1;
-                continue;
-            }
-            b'(' => {
-                depth += 1;
-                i += 1;
-                continue;
-            }
-            b')' => {
-                if depth == 0 {
-                    return None;
-                }
-                depth -= 1;
-                i += 1;
-                continue;
-            }
-            b',' if depth == 0 => return None,
-            _ => {}
-        }
-        if depth == 0 && b.is_ascii_alphabetic() {
-            for unit in COMPOSITE_INTERVAL_UNITS {
-                if lower[i..].starts_with(unit) && word_boundary_at(bytes, i + unit.len()) {
-                    return Some((unit, i));
-                }
-            }
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Unwrap `((SELECT …) UNION [ALL] (SELECT …))` → `(SELECT … UNION [ALL] SELECT …)`
@@ -22549,52 +22293,13 @@ fn between_node(inner: ExprNode, low: ExprNode, high: ExprNode, negated: bool) -
 }
 
 /// Split an `INTERVAL` spec into (value, unit).
-///
-/// `rewrite_mysql_interval_minute_second` tags every quoted literal with
-/// `SEALDB_MS:` and turns composite units into
-/// `__sealdb_interval_composite(<value>, 'HOUR_MINUTE') MICROSECOND`, which
-/// sqlparser parses as an `Interval` on a call with unit `MICROSECOND`.
 fn lower_interval_parts(iv: &Interval, ctx: &ParseContext) -> Result<(ExprNode, String)> {
     let unit = iv
         .leading_field
         .as_ref()
-        .map(|f| f.to_string())
+        .map(|f| f.to_string().to_ascii_uppercase())
         .unwrap_or_else(|| "DAY".to_string());
-    if let Expr::Function(f) = iv.value.as_ref()
-        && f.name
-            .to_string()
-            .eq_ignore_ascii_case(internal::INTERVAL_COMPOSITE)
-        && let FunctionArguments::List(list) = &f.args
-        && let [
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(arg)),
-            FunctionArg::Unnamed(FunctionArgExpr::Expr(unit_expr)),
-        ] = list.args.as_slice()
-    {
-        let unit = match unit_expr {
-            Expr::Value(v) => match &v.value {
-                Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => {
-                    s.to_ascii_uppercase()
-                }
-                _ => unit_expr.to_string().to_ascii_uppercase(),
-            },
-            _ => unit_expr.to_string().to_ascii_uppercase(),
-        };
-        return Ok((lower_expr(arg, ctx)?, unit));
-    }
-    let value = match iv.value.as_ref() {
-        Expr::Value(v) => match &v.value {
-            Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => {
-                match s.strip_prefix("SEALDB_MS:") {
-                    Some(rest) => ExprNode::Value(ValueExpr {
-                        datum: Datum::Bytes(rest.as_bytes().to_vec()),
-                    }),
-                    None => lower_expr(&iv.value, ctx)?,
-                }
-            }
-            _ => lower_expr(&iv.value, ctx)?,
-        },
-        _ => lower_expr(&iv.value, ctx)?,
-    };
+    let value = lower_expr(&iv.value, ctx)?;
     Ok((value, unit))
 }
 
@@ -23862,41 +23567,6 @@ fn lower_frame_offset(
 ) -> Result<WindowFrameBound> {
     // INTERVAL '2:30' MINUTE_SECOND
     if let Expr::Interval(iv) = expr {
-        // Composite units were rewritten to
-        // `__sealdb_interval_composite(<value>, 'MINUTE_SECOND') MICROSECOND`.
-        if let Expr::Function(f) = iv.value.as_ref()
-            && f.name
-                .to_string()
-                .eq_ignore_ascii_case(internal::INTERVAL_COMPOSITE)
-            && let FunctionArguments::List(list) = &f.args
-            && let [
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(first)),
-                FunctionArg::Unnamed(FunctionArgExpr::Expr(second)),
-            ] = list.args.as_slice()
-        {
-            let quoted = |expr: &Expr| -> String {
-                match expr {
-                    Expr::Value(v) => match &v.value {
-                        Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => {
-                            format!("\"{s}\"")
-                        }
-                        other => format!("\"{other}\""),
-                    },
-                    other => format!("\"{other}\""),
-                }
-            };
-            return Ok(if preceding {
-                WindowFrameBound::IntervalPreceding {
-                    value: quoted(first),
-                    unit: quoted(second),
-                }
-            } else {
-                WindowFrameBound::IntervalFollowing {
-                    value: quoted(first),
-                    unit: quoted(second),
-                }
-            });
-        }
         let raw = match iv.value.as_ref() {
             Expr::Value(v) => match &v.value {
                 Value::SingleQuotedString(s) | Value::DoubleQuotedString(s) => s.clone(),
@@ -23904,18 +23574,13 @@ fn lower_frame_offset(
             },
             other => format!("{other:?}"),
         };
-        // Recover `INTERVAL '2:30' MINUTE_SECOND` from SEALDB_MS rewrite.
-        let (value, unit) = if let Some(rest) = raw.strip_prefix("SEALDB_MS:") {
-            (format!("\"{rest}\""), "\"MINUTE_SECOND\"".to_string())
-        } else {
-            let unit = format!("{:?}", iv.leading_field).to_ascii_uppercase();
-            let unit = match unit.as_str() {
-                "MINUTE" => "\"MINUTE\"".into(),
-                "SECOND" => "\"SECOND\"".into(),
-                other => format!("\"{}\"", other.trim_matches('"')),
-            };
-            (format!("\"{raw}\""), unit)
-        };
+        let unit = iv
+            .leading_field
+            .as_ref()
+            .map(|f| f.to_string().to_ascii_uppercase())
+            .unwrap_or_else(|| "DAY".to_string());
+        let value = format!("\"{raw}\"");
+        let unit = format!("\"{unit}\"");
         return Ok(if preceding {
             WindowFrameBound::IntervalPreceding { value, unit }
         } else {
@@ -25860,5 +25525,60 @@ mod internal_function_namespace_tests {
             parse_sql(&format!("SELECT {restored}"))
                 .unwrap_or_else(|e| panic!("{sql} -> {restored}: {e:?}"));
         }
+    }
+
+    #[test]
+    fn composite_interval_and_extract_parse_structurally() {
+        for (sql, expected) in [
+            (
+                "SELECT DATE_ADD('2007-03-28 22:08:28', INTERVAL 2.2 MINUTE_SECOND)",
+                "DATE_ADD('2007-03-28 22:08:28', 2.2, 'MINUTE_SECOND')",
+            ),
+            (
+                "SELECT DATE_ADD(d, INTERVAL -2.2 DAY_SECOND)",
+                "DATE_ADD(`d`, -2.2, 'DAY_SECOND')",
+            ),
+            (
+                "SELECT EXTRACT(DAY_SECOND FROM '2003-01-02 10:30:40')",
+                "extract(day_second from '2003-01-02 10:30:40')",
+            ),
+            (
+                "SELECT EXTRACT(YEAR_MONTH FROM t)",
+                "extract(year_month from `t`)",
+            ),
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::Select(sel) = &stmts[0] else {
+                panic!("select expected")
+            };
+            let restored = sel.fields[0].expr.restore_string();
+            assert_eq!(restored, expected, "{sql}");
+            assert!(!restored.contains("__sealdb"), "{sql}: {restored}");
+            parse_sql(&format!("SELECT {restored}"))
+                .unwrap_or_else(|e| panic!("{sql} -> {restored}: {e:?}"));
+        }
+
+        // Standard interval literals and the `INTERVAL(N, …)` function keep
+        // their existing parses.
+        let stmts = parse_sql("SELECT DATE_ADD(d, INTERVAL 1 DAY)").unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("select expected")
+        };
+        assert_eq!(
+            sel.fields[0].expr.restore_string(),
+            "DATE_ADD(`d`, 1, 'DAY')"
+        );
+        let stmts = parse_sql("SELECT INTERVAL(1 + 2) DAY").unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("select expected")
+        };
+        assert_eq!(sel.fields[0].expr.restore_string(), "interval 1 + 2 day");
+
+        // Composite interval units also survive a window frame.
+        let stmts = parse_sql(
+            "SELECT SUM(a) OVER (ORDER BY b RANGE BETWEEN INTERVAL '2:30' MINUTE_SECOND PRECEDING AND CURRENT ROW) FROM t",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 1);
     }
 }
