@@ -302,4 +302,12 @@
   - `pkg/parser/sqlparser_bridge/lower.rs`：`parse_sql` 接收 `group_by_order_seen` 并写入 `ctx.pending_group_by_order`；删除 `rewrite_delete_star_targets`、`rewrite_one_delete_star_targets`、`top_level_word_position`、`split_top_level_statements`、`take_leading_word`、`is_word_byte`、`rewrite_lock_in_share_mode`、`rewrite_group_by_order`、`rewrite_tablesample`、`rewrite_backslash_null` 及其流水线调用。
   - 新增 parser 单测 `token_normalization_tests`，覆盖 `LOCK IN SHARE MODE` 与 `FOR SHARE` 等价及字符串不误改、`DELETE t1.*, t2.*` 等价与非法字面量不被剥离、`GROUP BY … DESC/ASC` 丢弃与 `ORDER BY`/字符串不受影响、`TABLESAMPLE REGIONS()` 置位与其它方法 8128 拒绝、`\N` NULL 字面量与字符串保留。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（134 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+## 31. 修复记录（2027-01-01，AU-025 部分：ALTER `DROP KEY` 与 SHOW catalog 语句 token 级规范化）
+
+- **问题**：`rewrite_alter_drop_key` 用逐字节扫描把 `ALTER … DROP KEY` 改写为 `DROP INDEX`；`rewrite_show_engines`、`rewrite_show_master_status`、`rewrite_show_privileges` 分别用 `keyword_at`/`push_sql_char` 全文扫描把三条 catalog SHOW 语句改写为伪 schema 的 `SHOW TABLES FROM <marker>`。这些扫描器不区分字符串/注释/引号标识符，亦未限制语句起始位置，且重复实现词法处理。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：在单次 `Tokenizer` 输出的 token 流新增两个规范化 pass——`normalize_alter_drop_key_tokens`（仅语句起始 `ALTER` 语句内将 `DROP KEY` 改写为 `DROP INDEX`，保留原 `Span`）与 `normalize_show_catalog_tokens`（仅语句起始 `SHOW` 后随 `ENGINES`/`MASTER STATUS`/`PRIVILEGES` 时规范化为 `SHOW TABLES FROM <marker>` 由 lowering 解码）；将三个 `SHOW_*_SCHEMA` 常量移至 `dialect.rs` 以 `pub(crate)` 共享；字符串/注释/引号标识符由 tokenizer 区分。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_alter_drop_key`、`rewrite_show_engines`、`rewrite_show_master_status`、`rewrite_show_privileges` 四个文本扫描改写器及流水线调用，改为引用共享常量。
+  - 扩展 parser 单测 `token_normalization_tests`：`alter_drop_key_normalizes_to_drop_index`（比较 `DROP KEY`/`DROP INDEX` lowering 结果与字符串字面量不被改写）、`show_catalog_statements_decode_kinds`（三条 SHOW 解码为对应 `ShowStmtKind` 且清空 `db_name`，字符串不误改）。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（136 passed）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_lock_of_list` 等）、会话态线程局部广播与 34k 行单体仍 open。

@@ -56,7 +56,9 @@ use crate::ast::internal;
 /// - MySQL type aliases (`int1`…`int4`, `SERIAL`, `NATIONAL CHAR*`,
 ///   `UNSIGNED|SIGNED INT` and `REAL(M,D)`), `DELETE t.* FROM`, `LOCK IN
 ///   SHARE MODE`, `GROUP BY … ASC|DESC`, `TABLESAMPLE …` and `\N` normalized
-///   at the token level after tokenization, before parsing.
+///   at the token level after tokenization, before parsing; `ALTER … DROP KEY`
+///   → `DROP INDEX` and `SHOW ENGINES|MASTER STATUS|PRIVILEGES` catalog
+///   statements normalized the same way.
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
@@ -607,6 +609,127 @@ fn normalize_backslash_null_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithS
     out
 }
 
+pub(crate) const SHOW_ENGINES_SCHEMA: &str = "__sealdb_show_engines__";
+pub(crate) const SHOW_MASTER_STATUS_SCHEMA: &str = "__sealdb_show_master_status__";
+pub(crate) const SHOW_PRIVILEGES_SCHEMA: &str = "__sealdb_show_privileges__";
+
+/// TiDB accepts `ALTER TABLE … DROP KEY name` as a synonym for `DROP INDEX`.
+/// sqlparser only parses `DROP INDEX`, so normalize the two-word operation
+/// inside `ALTER` statements on the token stream.
+fn normalize_alter_drop_key_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    let mut in_alter = false;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            in_alter = false;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            in_alter = token_is_unquoted_word(&token.token, "ALTER");
+        }
+        if in_alter
+            && token_is_unquoted_word(&token.token, "DROP")
+            && let key_index = next_non_trivia_token(&tokens, i + 1)
+            && key_index > i + 1
+            && tokens
+                .get(key_index)
+                .is_some_and(|next| token_is_unquoted_word(&next.token, "KEY"))
+        {
+            out.push(token.clone());
+            out.extend(tokens[i + 1..key_index].iter().cloned());
+            out.push(replacement_word("INDEX", &tokens[key_index]));
+            i = key_index + 1;
+            continue;
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
+/// TiDB `SHOW ENGINES` / `SHOW MASTER STATUS` / `SHOW PRIVILEGES`: sqlparser
+/// has no dedicated statement variants, so canonicalize them to a
+/// `SHOW TABLES FROM <marker>` statement that lowering decodes back.
+fn normalize_show_catalog_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len() + 8);
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        let is_start = at_statement_start;
+        at_statement_start = false;
+        if is_start && token_is_unquoted_word(&token.token, "SHOW") {
+            let after = next_non_trivia_token(&tokens, i + 1);
+            let matched = if tokens
+                .get(after)
+                .is_some_and(|next| token_is_unquoted_word(&next.token, "ENGINES"))
+            {
+                Some((after, SHOW_ENGINES_SCHEMA))
+            } else if tokens
+                .get(after)
+                .is_some_and(|next| token_is_unquoted_word(&next.token, "PRIVILEGES"))
+            {
+                Some((after, SHOW_PRIVILEGES_SCHEMA))
+            } else if tokens
+                .get(after)
+                .is_some_and(|next| token_is_unquoted_word(&next.token, "MASTER"))
+            {
+                let status = next_non_trivia_token(&tokens, after + 1);
+                if tokens
+                    .get(status)
+                    .is_some_and(|next| token_is_unquoted_word(&next.token, "STATUS"))
+                {
+                    Some((status, SHOW_MASTER_STATUS_SCHEMA))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((last, schema)) = matched {
+                out.push(token.clone());
+                out.push(space_token(token.span));
+                out.push(replacement_word("TABLES", token));
+                out.push(space_token(token.span));
+                out.push(replacement_word("FROM", token));
+                out.push(space_token(token.span));
+                out.push(TokenWithSpan {
+                    token: Token::make_word(schema, Some('`')),
+                    span: tokens[last].span,
+                });
+                i = last + 1;
+                continue;
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
 /// Parse SQL with the TiDB dialect after normalizing type aliases and
 /// token-level syntax extensions on the token stream.
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), ParserError> {
@@ -620,6 +743,8 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<(Vec<Statement>, bool), 
     let (tokens, group_by_order_seen) = normalize_group_by_order_tokens(tokens);
     let tokens = normalize_tablesample_tokens(tokens);
     let tokens = normalize_backslash_null_tokens(tokens);
+    let tokens = normalize_alter_drop_key_tokens(tokens);
+    let tokens = normalize_show_catalog_tokens(tokens);
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;

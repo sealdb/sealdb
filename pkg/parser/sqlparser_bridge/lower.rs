@@ -1,4 +1,7 @@
-use super::dialect::{DML_IGNORE_HINT, cast_charset_type, dialect, parse_sql_statements};
+use super::dialect::{
+    DML_IGNORE_HINT, SHOW_ENGINES_SCHEMA, SHOW_MASTER_STATUS_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
+    cast_charset_type, dialect, parse_sql_statements,
+};
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
     ColumnDefault, ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt,
@@ -680,7 +683,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_alter_index_visibility(&rewritten)?;
     // `ALTER CONSTRAINT name [NOT] ENFORCED` → marked RENAME COLUMN.
     let rewritten = rewrite_alter_constraint(&rewritten);
-    let rewritten = rewrite_alter_drop_key(&rewritten);
     // `DROP GLOBAL TEMPORARY TABLE` → `DROP TEMPORARY TABLE` + GLOBAL marker.
     let rewritten = rewrite_drop_global_temporary(&rewritten, ctx);
     // Expand TiDB `/*T![auto_rand] AUTO_RANDOM … */` comments into bare column
@@ -729,9 +731,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_show_builtins(&rewritten);
     let rewritten = rewrite_show_table_status(&rewritten);
     let rewritten = rewrite_show_next_row_id(&rewritten, ctx);
-    let rewritten = rewrite_show_engines(&rewritten);
-    let rewritten = rewrite_show_master_status(&rewritten);
-    let rewritten = rewrite_show_privileges(&rewritten);
     let rewritten = rewrite_alter_add_columns_paren(&rewritten);
     let rewritten = rewrite_rename_index(&rewritten);
     let (rewritten, explain_formats) = rewrite_explain_format(&rewritten);
@@ -2369,9 +2368,6 @@ const SHOW_STATS_BUCKETS_SCHEMA: &str = "__sealdb_stats_buckets__";
 /// Marker schema for `SHOW TABLE <tbl> NEXT_ROW_ID` (rewritten to SHOW TABLES).
 const SHOW_NEXT_ROW_ID_SCHEMA: &str = "__sealdb_next_row_id__";
 const SHOW_STATS_HISTOGRAMS_SCHEMA: &str = "__sealdb_stats_histograms__";
-const SHOW_ENGINES_SCHEMA: &str = "__sealdb_show_engines__";
-const SHOW_MASTER_STATUS_SCHEMA: &str = "__sealdb_show_master_status__";
-const SHOW_PRIVILEGES_SCHEMA: &str = "__sealdb_show_privileges__";
 const RENAME_INDEX_MARKER: &str = "__sealdb_rename_index__";
 const RENAME_INDEX_SEP: char = '\u{1f}';
 
@@ -3700,27 +3696,6 @@ const ALTER_CHECK_MARKER: &str = "__sealdb_alter_check__";
 
 /// MySQL `ALTER TABLE t DROP KEY name` is a synonym of `DROP INDEX name`;
 /// sqlparser only knows the latter.
-fn rewrite_alter_drop_key(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    if !keyword_at(bytes, skip_ws(bytes, 0), "ALTER") {
-        return sql.to_string();
-    }
-    let mut out = String::with_capacity(sql.len() + 2);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "DROP") {
-            let after_drop = skip_ws(bytes, i + "DROP".len());
-            if after_drop > i + "DROP".len() && keyword_at(bytes, after_drop, "KEY") {
-                out.push_str("DROP INDEX");
-                i = after_drop + "KEY".len();
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
 /// sqlparser has no `ALTER TABLE t ALTER CONSTRAINT name [NOT] ENFORCED`.
 /// Rewrite to a marked `RENAME COLUMN` that `lower_alter_spec` turns back into
 /// AlterCheck.
@@ -4148,26 +4123,6 @@ fn decode_show_ddl_jobs(show: &mut ShowStmt) {
     }
 }
 
-fn rewrite_show_engines(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "ENGINES") {
-                out.push_str("SHOW TABLES FROM `");
-                out.push_str(SHOW_ENGINES_SCHEMA);
-                out.push('`');
-                i = after_show + "ENGINES".len();
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
 fn decode_show_engines(show: &mut ShowStmt) {
     if show.kind == ShowStmtKind::Tables
         && show
@@ -4180,29 +4135,6 @@ fn decode_show_engines(show: &mut ShowStmt) {
     }
 }
 
-fn rewrite_show_master_status(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "MASTER") {
-                let after_master = skip_ws(bytes, after_show + "MASTER".len());
-                if keyword_at(bytes, after_master, "STATUS") {
-                    out.push_str("SHOW TABLES FROM `");
-                    out.push_str(SHOW_MASTER_STATUS_SCHEMA);
-                    out.push('`');
-                    i = after_master + "STATUS".len();
-                    continue;
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
 fn decode_show_master_status(show: &mut ShowStmt) {
     if show.kind == ShowStmtKind::Tables
         && show
@@ -4213,26 +4145,6 @@ fn decode_show_master_status(show: &mut ShowStmt) {
         show.kind = ShowStmtKind::MasterStatus;
         show.db_name = None;
     }
-}
-
-fn rewrite_show_privileges(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 32);
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "PRIVILEGES") {
-                out.push_str("SHOW TABLES FROM `");
-                out.push_str(SHOW_PRIVILEGES_SCHEMA);
-                out.push('`');
-                i = after_show + "PRIVILEGES".len();
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
 }
 
 fn decode_show_privileges(show: &mut ShowStmt) {
@@ -24783,5 +24695,57 @@ mod token_normalization_tests {
         // The string literal is a string (sqlparser unescapes `\N` to `N`),
         // not a NULL literal.
         assert_eq!(value.datum, Datum::Bytes(b"N".to_vec()));
+    }
+
+    #[test]
+    fn alter_drop_key_normalizes_to_drop_index() {
+        let stmts = parse_sql("ALTER TABLE t DROP KEY k").unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            alter.specs.as_slice(),
+            [AlterTableSpec::DropIndex { name, .. }] if name == "k"
+        ));
+        assert_eq!(
+            restored("ALTER TABLE t DROP KEY k"),
+            restored("ALTER TABLE t DROP INDEX k")
+        );
+
+        // The keyword pair inside a string literal is not rewritten.
+        let stmts = parse_sql("SELECT 'DROP KEY'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"DROP KEY".to_vec()));
+    }
+
+    #[test]
+    fn show_catalog_statements_decode_kinds() {
+        for (sql, kind) in [
+            ("SHOW ENGINES", ShowStmtKind::Engines),
+            ("SHOW MASTER STATUS", ShowStmtKind::MasterStatus),
+            ("SHOW PRIVILEGES", ShowStmtKind::Privileges),
+        ] {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::Show(show) = &stmts[0] else {
+                panic!("expected SHOW for {sql}");
+            };
+            assert_eq!(show.kind, kind);
+            assert_eq!(show.db_name, None);
+        }
+
+        // SHOW inside a string literal is untouched.
+        let stmts = parse_sql("SELECT 'SHOW ENGINES'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"SHOW ENGINES".to_vec()));
     }
 }
