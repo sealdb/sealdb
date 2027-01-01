@@ -10,7 +10,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Whitespace};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, TokenizerError, Whitespace};
 
 use crate::ast::ExplainFormat;
 use crate::ast::dml::CteMaterialize;
@@ -3285,6 +3285,114 @@ fn qualified_ident_tokens_end(tokens: &[TokenWithSpan], start: usize) -> Option<
 /// of the first key part so lowering recovers the flag from the parsed index.
 pub(crate) const NONCLUSTERED_MARKER: &str = "__sealdb_nonclustered__";
 pub(crate) const CLUSTERED_MARKER: &str = "__sealdb_clustered__";
+/// Marker smuggled through sqlparser's index `COMMENT` option to record a TiDB
+/// `GLOBAL` index (sqlparser has no GLOBAL index option).
+pub(crate) const GLOBAL_INDEX_MARKER: &str = "sealdb_global_index";
+
+/// Split a `/*T![flag] body */` TiDB "T" comment into its flag, body and the
+/// body's byte offset inside the comment content.
+fn split_tidb_comment_hint(content: &str) -> Option<(&str, &str, usize)> {
+    if !content.get(..3)?.eq_ignore_ascii_case("T![") {
+        return None;
+    }
+    let close = content[3..].find(']')? + 3;
+    let body_start = close + 1;
+    Some((&content[3..close], &content[body_start..], body_start))
+}
+
+/// Map a location relative to a hint body onto the enclosing SQL text.
+fn map_hint_location(body_start: Location, relative: Location) -> Location {
+    if relative.line == 0 || relative.column == 0 {
+        return body_start;
+    }
+    if relative.line == 1 {
+        Location::new(body_start.line, body_start.column + relative.column - 1)
+    } else {
+        Location::new(body_start.line + relative.line - 1, relative.column)
+    }
+}
+
+/// Expand TiDB `/*T![flag] body */` comments whose body feeds token-level
+/// parsers into real tokens (other MySQL clients ignore the comment, so the
+/// syntax stays dialect-only):
+/// - `clustered_index` → `CLUSTERED` / `NONCLUSTERED`, consumed by
+///   [`normalize_primary_key_clustered_tokens`];
+/// - `global_index` → the [`GLOBAL_INDEX_MARKER`] index option when it follows
+///   an index definition (bare `GLOBAL` options are stripped from the text);
+/// - `auto_rand` → the re-tokenized body (`AUTO_RANDOM[(shard[, range])]`),
+///   parsed by `TiDBDialect::parse_column_option`.
+fn expand_tidb_comment_hints_tokens(
+    dialect: &TiDBDialect,
+    tokens: Vec<TokenWithSpan>,
+) -> Result<Vec<TokenWithSpan>, TokenizerError> {
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let Token::Whitespace(Whitespace::MultiLineComment(content)) = &token.token else {
+            out.push(token);
+            continue;
+        };
+        let Some((flag, body, body_offset)) = split_tidb_comment_hint(content) else {
+            out.push(token);
+            continue;
+        };
+        if flag.eq_ignore_ascii_case("clustered_index") {
+            let word = if body.to_ascii_lowercase().contains("nonclustered") {
+                "NONCLUSTERED"
+            } else {
+                "CLUSTERED"
+            };
+            out.push(replacement_word(word, &token));
+            continue;
+        }
+        if flag.eq_ignore_ascii_case("global_index") {
+            let follows_index = prev_non_trivia_token(&out, out.len()).is_some_and(|previous| {
+                matches!(out[previous].token, Token::RParen)
+                    || token_is_unquoted_word(&out[previous].token, "KEY")
+                    || token_is_unquoted_word(&out[previous].token, "CLUSTERED")
+                    || token_is_unquoted_word(&out[previous].token, "NONCLUSTERED")
+            });
+            if follows_index {
+                out.push(replacement_word("COMMENT", &token));
+                out.push(space_token(token.span));
+                out.push(TokenWithSpan {
+                    token: Token::SingleQuotedString(GLOBAL_INDEX_MARKER.to_string()),
+                    span: token.span,
+                });
+            } else {
+                out.push(replacement_word("GLOBAL", &token));
+            }
+            continue;
+        }
+        if flag.eq_ignore_ascii_case("auto_rand") {
+            let trimmed = body.trim();
+            if trimmed.is_empty() {
+                out.push(token);
+                continue;
+            }
+            let lead_chars = body[..body.len() - body.trim_start().len()].chars().count();
+            let body_col = token.span.start.column
+                + 2
+                + content[..body_offset].chars().count() as u64
+                + lead_chars as u64;
+            let body_start = Location::new(token.span.start.line, body_col);
+            let mut body_tokens = Tokenizer::new(dialect, trimmed)
+                .with_unescape(true)
+                .tokenize_with_location()
+                .map_err(|mut error| {
+                    error.location = map_hint_location(body_start, error.location);
+                    error
+                })?;
+            for inner in &mut body_tokens {
+                inner.span.start = map_hint_location(body_start, inner.span.start);
+                inner.span.end = map_hint_location(body_start, inner.span.end);
+            }
+            out.append(&mut body_tokens);
+            continue;
+        }
+        out.push(token);
+    }
+    Ok(out)
+}
 
 /// `ALTER INDEX` takes an identifier; `PRIMARY` is reserved, so TiDB reports
 /// a syntax error at that token. Validation stays on the original text; valid
@@ -4757,6 +4865,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = Tokenizer::new(&dialect, sql)
         .with_unescape(true)
         .tokenize_with_location()?;
+    let tokens = expand_tidb_comment_hints_tokens(&dialect, tokens)?;
     let tokens = normalize_type_alias_tokens(tokens);
     let tokens = strip_delete_star_targets_tokens(tokens);
     let tokens = normalize_lock_in_share_mode_tokens(tokens);

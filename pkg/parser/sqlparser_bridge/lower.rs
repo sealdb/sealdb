@@ -1,14 +1,14 @@
 use super::dialect::{
     ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER,
     ALTER_TABLE_OPTION_KEYWORDS, CLUSTERED_MARKER, DESC_COL_MARKER, DML_IGNORE_HINT,
-    HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER,
-    RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA,
-    SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA, SHOW_GRANT_CURRENT_MARKER,
-    SHOW_GRANT_MARKER, SHOW_GRANT_PREFIX, SHOW_GRANT_USING_MARKER, SHOW_INDEX_SCHEMA,
-    SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA,
-    SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA,
-    SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, cast_charset_type,
-    dialect, parse_sql_statements, starts_statement,
+    GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP,
+    NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA,
+    SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA,
+    SHOW_GRANT_CURRENT_MARKER, SHOW_GRANT_MARKER, SHOW_GRANT_PREFIX, SHOW_GRANT_USING_MARKER,
+    SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA,
+    SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA,
+    SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA,
+    SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect, parse_sql_statements, starts_statement,
 };
 pub use super::dialect::{BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -656,18 +656,14 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // sqlparser mis-tokenizes a trailing `e` as the start of an exponent. Quote
     // such tokens as identifiers before parsing.
     let rewritten = rewrite_numeric_prefixed_identifiers(sql);
-    // TiDB `/*T![clustered_index] clustered */` → keyword (the "T" comment is an
-    // ordinary comment to the tokenizer; MySQL `/*!NNNNN … */` version comments
-    // are expanded by the MySQL-dialect tokenizer itself).
-    let rewritten = rewrite_tidb_clustered_comment(&rewritten);
-    let rewritten = rewrite_tidb_global_index_comment(&rewritten);
+    // TiDB `/*T![clustered_index] … */`, `/*T![global_index] … */` and
+    // `/*T![auto_rand] … */` comments are expanded on the token stream in
+    // `dialect.rs` (MySQL `/*!NNNNN … */` version comments are expanded by the
+    // MySQL-dialect tokenizer itself).
     let rewritten = rewrite_tidb_affinity_comment(&rewritten);
     // Validate temporal function fractional precision arguments on the
     // original text so the TiDB parse-error column matches.
     validate_temporal_precision_calls(&rewritten)?;
-    // Expand TiDB `/*T![auto_rand] AUTO_RANDOM … */` comments into bare column
-    // options; `TiDBDialect::parse_column_option` parses them structurally.
-    let rewritten = expand_tidb_auto_random_comments(&rewritten);
     // TiDB `CREATE TABLE (... PRIMARY KEY (c) CLUSTERED) pre_split_regions=2`:
     // drop index-option/table-option clauses sqlparser rejects.
     let rewritten = strip_tidb_create_table_options(&rewritten, ctx)?;
@@ -2433,60 +2429,6 @@ fn split_top_level_ranges_quoted(body: &str) -> Vec<(usize, usize)> {
 /// TiDB default shard bits for a bare `AUTO_RANDOM`.
 const DEFAULT_AUTO_RANDOM_SHARD_BITS: u32 = 5;
 
-/// Expand TiDB `/*T![auto_rand] AUTO_RANDOM … */` column options into bare
-/// `AUTO_RANDOM` syntax so `TiDBDialect::parse_column_option` sees them.
-fn expand_tidb_auto_random_comments(sql: &str) -> String {
-    const PREFIX: &str = "/*T![auto_rand]";
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            let q = bytes[i];
-            out.push(q as char);
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == q {
-                    out.push(q as char);
-                    i += 1;
-                    break;
-                }
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-            continue;
-        }
-        if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            if sql[i..]
-                .get(..PREFIX.len())
-                .is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
-                && let Some(rel_end) = sql[i + PREFIX.len()..].find("*/")
-            {
-                let end = i + PREFIX.len() + rel_end;
-                let body = sql[i + PREFIX.len()..end].trim();
-                out.push(' ');
-                out.push_str(body);
-                out.push(' ');
-                i = end + 2;
-                continue;
-            }
-            let start = i;
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 /// Decode structured `AUTO_RANDOM[(shard_bits[, range_bits])]` tokens from
 /// `TiDBDialect::parse_column_option` into `(shard_bits, range_bits)`; the
 /// range is absent when the clause only spelled the shard bits.
@@ -4167,121 +4109,6 @@ fn apply_with_materialize(
     }
 }
 
-/// Expand MySQL executable version comments `/*!NNNNN body */` → ` body `.
-/// Conditionally-compiled MySQL options (e.g. `PARTITION BY`) must be real SQL
-/// for sqlparser; SealDB always enables them (TiDB/MySQL ≥ 5.1 behavior).
-/// TiDB stores clustered-index choices for a primary key as a "T" comment
-/// (`/*T![clustered_index] clustered */`) rather than a keyword. Expand it into
-/// the keyword that `dialect::normalize_primary_key_clustered_tokens` reads.
-fn rewrite_tidb_clustered_comment(sql: &str) -> String {
-    const PREFIX: &str = "/*T![clustered_index]";
-    let lower = sql.to_ascii_lowercase();
-    if !lower.contains(&PREFIX.to_ascii_lowercase()) {
-        return sql.to_string();
-    }
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            let q = bytes[i];
-            out.push(q as char);
-            i += 1;
-            while i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                if q == b'\'' && ch == '\\' {
-                    if let Some(next) = sql[i..].chars().next() {
-                        out.push(next);
-                        i += next.len_utf8();
-                    }
-                    continue;
-                }
-                if ch == q as char {
-                    if i < bytes.len() && bytes[i] == q {
-                        out.push(q as char);
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            continue;
-        }
-        if lower[i..].starts_with(&PREFIX.to_ascii_lowercase())
-            && let Some(end) = lower[i..].find("*/")
-        {
-            let body = &lower[i + PREFIX.len()..i + end];
-            if body.contains("nonclustered") {
-                out.push_str(" NONCLUSTERED ");
-            } else {
-                out.push_str(" CLUSTERED ");
-            }
-            i += end + 2;
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Expand TiDB `/*T![global_index] GLOBAL */` into the bare index option so
-/// [`strip_tidb_create_table_options`] records the GLOBAL marker again (SHOW
-/// CREATE TABLE round-trips indexes this way).
-fn rewrite_tidb_global_index_comment(sql: &str) -> String {
-    const PREFIX: &str = "/*T![global_index]";
-    let lower = sql.to_ascii_lowercase();
-    if !lower.contains(&PREFIX.to_ascii_lowercase()) {
-        return sql.to_string();
-    }
-    let prefix = PREFIX.to_ascii_lowercase();
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            let q = bytes[i];
-            out.push(q as char);
-            i += 1;
-            while i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                if q == b'\'' && ch == '\\' {
-                    if let Some(next) = sql[i..].chars().next() {
-                        out.push(next);
-                        i += next.len_utf8();
-                    }
-                    continue;
-                }
-                if ch == q as char {
-                    if i < bytes.len() && bytes[i] == q {
-                        out.push(q as char);
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            continue;
-        }
-        if lower[i..].starts_with(&prefix)
-            && let Some(end) = lower[i..].find("*/")
-        {
-            out.push_str(" GLOBAL ");
-            i += end + 2;
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 /// Expand TiDB `/*T![affinity] AFFINITY='table' */` into the bare table option
 /// so the CREATE/ALTER option extractors can capture it.
 fn rewrite_tidb_affinity_comment(sql: &str) -> String {
@@ -4335,10 +4162,6 @@ fn rewrite_tidb_affinity_comment(sql: &str) -> String {
     }
     out
 }
-
-/// Marker smuggled through sqlparser's index `COMMENT` option to record a TiDB
-/// `GLOBAL` index (sqlparser has no GLOBAL index option).
-const GLOBAL_INDEX_MARKER: &str = "sealdb_global_index";
 
 /// True when the index options carry [`GLOBAL_INDEX_MARKER`].
 fn index_def_global(options: &[sqlparser::ast::IndexOption]) -> bool {
@@ -4562,6 +4385,11 @@ fn validate_clustered_in_table_body(
                 }
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                // A TiDB `/*T![clustered_index] CLUSTERED */` comment carries
+                // the same suffix rules as the bare keyword.
+                if depth == 0 && lower[i..].starts_with("/*t![clustered_index]") {
+                    validate_clustered_item(sql, &lower[item_start..i], i)?;
+                }
                 i += 2;
                 while i + 1 < close && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                     i += 1;
@@ -4596,28 +4424,7 @@ fn validate_clustered_in_table_body(
                 let word = &lower[start..i];
                 let item = &lower[item_start..start];
                 if clustered_keyword(word) {
-                    match clustered_item_kind(item) {
-                        ClusteredItemKind::PrimaryKey => {}
-                        ClusteredItemKind::SecondaryIndex => {
-                            return Err(Error::new(
-                                ERR_UNSUPPORTED_DDL_OPERATION,
-                                "CLUSTERED/NONCLUSTERED keyword is only supported for primary key",
-                            ));
-                        }
-                        ClusteredItemKind::ForeignKey => {
-                            return Err(tidb_syntax_error_at(sql, start));
-                        }
-                        ClusteredItemKind::Column => {
-                            // Inline `PRIMARY KEY`, or MySQL's `KEY` synonym
-                            // for it; `UNIQUE [KEY]` is a secondary index and
-                            // never takes the suffix.
-                            let inline_primary = contains_word(item, "primary")
-                                || (contains_word(item, "key") && !contains_word(item, "unique"));
-                            if !inline_primary {
-                                return Err(tidb_syntax_error_at(sql, start));
-                            }
-                        }
-                    }
+                    validate_clustered_item(sql, item, start)?;
                 } else if word == "reference"
                     && clustered_item_kind(item) == ClusteredItemKind::ForeignKey
                 {
@@ -4630,6 +4437,30 @@ fn validate_clustered_in_table_body(
         }
     }
     Ok(())
+}
+
+/// Apply the `CLUSTERED`/`NONCLUSTERED` suffix rules to one `CREATE TABLE`
+/// body item (a bare keyword or a TiDB `T` comment).
+fn validate_clustered_item(sql: &str, item: &str, start: usize) -> Result<()> {
+    match clustered_item_kind(item) {
+        ClusteredItemKind::PrimaryKey => Ok(()),
+        ClusteredItemKind::SecondaryIndex => Err(Error::new(
+            ERR_UNSUPPORTED_DDL_OPERATION,
+            "CLUSTERED/NONCLUSTERED keyword is only supported for primary key",
+        )),
+        ClusteredItemKind::ForeignKey => Err(tidb_syntax_error_at(sql, start)),
+        ClusteredItemKind::Column => {
+            // Inline `PRIMARY KEY`, or MySQL's `KEY` synonym for it;
+            // `UNIQUE [KEY]` is a secondary index and never takes the suffix.
+            let inline_primary = contains_word(item, "primary")
+                || (contains_word(item, "key") && !contains_word(item, "unique"));
+            if inline_primary {
+                Ok(())
+            } else {
+                Err(tidb_syntax_error_at(sql, start))
+            }
+        }
+    }
 }
 
 /// Drops TiDB `CREATE TABLE` extension clauses sqlparser rejects:
@@ -4650,6 +4481,17 @@ fn item_mentions_primary_key(item: &str) -> bool {
 /// True when the emitted SQL so far ends with `ALTER INDEX <name>`, i.e. the
 /// next word is the visibility option of an `ALTER INDEX` operation rather
 /// than an index definition option.
+/// `text` without trailing whitespace and `/* … */` block comments.
+fn trim_trailing_ws_and_comments(mut text: &str) -> &str {
+    text = text.trim_end();
+    while let Some(prefix) = text.strip_suffix("*/")
+        && let Some(start) = prefix.rfind("/*")
+    {
+        text = prefix[..start].trim_end();
+    }
+    text
+}
+
 fn strip_tidb_create_table_options(sql: &str, ctx: &ParseContext) -> Result<String> {
     let lower = sql.to_ascii_lowercase();
     let start = [
@@ -4870,12 +4712,13 @@ fn strip_tidb_create_table_options(sql: &str, ctx: &ParseContext) -> Result<Stri
                 // index COMMENT marker recovered in `index_def_global`. A
                 // column-level `KEY GLOBAL` carries the same option on the
                 // column's implicit PRIMARY KEY constraint.
-                if word == "global"
-                    && (out.trim_end().ends_with(')')
-                        || out.trim_end().to_ascii_lowercase().ends_with("key")
-                        // A kept `CLUSTERED`/`NONCLUSTERED` suffix follows `)`.
-                        || out.trim_end().to_ascii_lowercase().ends_with("clustered"))
-                {
+                if word == "global" && {
+                    // `/*T![clustered_index] … */` stays a comment in the text
+                    // (it is expanded on the token stream), so look through a
+                    // trailing comment before matching the index shape.
+                    let tail = trim_trailing_ws_and_comments(&out).to_ascii_lowercase();
+                    tail.ends_with(')') || tail.ends_with("key") || tail.ends_with("clustered")
+                } {
                     out.push_str(" COMMENT '");
                     out.push_str(GLOBAL_INDEX_MARKER);
                     out.push('\'');
@@ -21797,6 +21640,150 @@ mod token_normalization_tests {
             assert!(!e.to_string().contains("joined table"), "{e}");
         }
         parse_sql("select 'from (t)'").unwrap();
+    }
+
+    #[test]
+    fn tidb_t_comment_hints_expand_at_token_level() {
+        // `/*T![clustered_index] … */` feeds the PRIMARY KEY marker.
+        for (body, clustered, nonclustered) in [
+            ("CLUSTERED", true, false),
+            ("clustered", true, false),
+            ("NONCLUSTERED", false, true),
+            ("nonclustered", false, true),
+        ] {
+            let sql =
+                format!("CREATE TABLE t (a INT, PRIMARY KEY (a) /*T![clustered_index] {body} */)");
+            let stmts = parse_sql(&sql).unwrap();
+            let Statement::CreateTable(create) = &stmts[0] else {
+                panic!("expected CREATE TABLE for {sql}");
+            };
+            let pk = create
+                .indices
+                .iter()
+                .find(|i| i.primary)
+                .expect("primary index");
+            assert_eq!(pk.clustered, clustered, "{sql}");
+            assert_eq!(pk.nonclustered, nonclustered, "{sql}");
+        }
+        // Column-level inline primary key.
+        let stmts = parse_sql(
+            "create table t (a varchar(255) primary key /*T![clustered_index] clustered */, b int)",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let pk = create
+            .indices
+            .iter()
+            .find(|i| i.primary)
+            .expect("primary index");
+        assert!(pk.clustered);
+
+        // `/*T![global_index] GLOBAL */` records the GLOBAL index option, also
+        // after a clustered suffix; the bare `GLOBAL` form still works.
+        let stmts =
+            parse_sql("CREATE TABLE t (a INT, UNIQUE KEY i (a) /*T![global_index] GLOBAL */)")
+                .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert!(create.indices[0].global);
+
+        let stmts = parse_sql(
+            "CREATE TABLE t (a INT, PRIMARY KEY p (a) /*T![clustered_index] CLUSTERED */ \
+             /*T![global_index] GLOBAL */)",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let pk = create
+            .indices
+            .iter()
+            .find(|i| i.primary)
+            .expect("primary index");
+        assert!(pk.clustered);
+        assert!(pk.global);
+
+        let stmts = parse_sql("CREATE TABLE t (a INT, UNIQUE KEY i (a) GLOBAL)").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert!(create.indices[0].global);
+
+        // The bare `GLOBAL` option after a clustered T comment is still
+        // recognized (the comment stays in the text for the strip pass).
+        let stmts = parse_sql(
+            "CREATE TABLE t (a INT, PRIMARY KEY p (a) /*T![clustered_index] NONCLUSTERED */ \
+             GLOBAL) PARTITION BY HASH (a) PARTITIONS 2",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let pk = create
+            .indices
+            .iter()
+            .find(|i| i.primary)
+            .expect("primary index");
+        assert!(pk.nonclustered);
+        assert!(pk.global);
+
+        // Clustered primary key + bare `GLOBAL`: lowering keeps both flags for
+        // the DDL layer to reject (8200).
+        let stmts = parse_sql(
+            "CREATE TABLE t (a INT, PRIMARY KEY p (a) /*T![clustered_index] CLUSTERED */ GLOBAL)",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let pk = create
+            .indices
+            .iter()
+            .find(|i| i.primary)
+            .expect("primary index");
+        assert!(pk.clustered);
+        assert!(pk.global);
+
+        // `/*T![auto_rand] … */` expands into the column's AUTO_RANDOM option.
+        for (body, shard, range) in [
+            ("auto_random", Some(5), None),
+            ("AUTO_RANDOM(2)", Some(2), None),
+            ("AUTO_RANDOM(2, 3)", Some(2), Some(3)),
+        ] {
+            let sql = format!("CREATE TABLE t (a BIGINT /*T![auto_rand] {body} */)");
+            let stmts = parse_sql(&sql).unwrap();
+            let Statement::CreateTable(create) = &stmts[0] else {
+                panic!("expected CREATE TABLE for {sql}");
+            };
+            assert_eq!(create.cols[0].auto_random, shard, "{sql}");
+            assert_eq!(create.cols[0].auto_random_range, range, "{sql}");
+        }
+
+        // Hint-looking text inside string literals is untouched.
+        let stmts = parse_sql(
+            "SELECT '/*T![clustered_index] CLUSTERED */', '/*T![auto_rand] AUTO_RANDOM(2) */'",
+        )
+        .unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"/*T![clustered_index] CLUSTERED */".to_vec())
+        );
+        let ExprNode::Value(value) = &select.fields[1].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"/*T![auto_rand] AUTO_RANDOM(2) */".to_vec())
+        );
     }
 
     #[test]
