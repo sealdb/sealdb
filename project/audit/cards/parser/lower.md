@@ -232,3 +232,14 @@
   - 扩展 parser 单测 `test_parse_for_update_and_begin_pessimistic`，覆盖正反序混合语句（`BEGIN PESSIMISTIC; BEGIN`）、两种 `OPTIMISTIC` 写法、`BEGIN PESSIMISTIC WORK`、`BEGIN PESSIMISTIC READ ONLY` 与字符串字面量不被改写。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（116 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 24. 修复记录（2027-01-01，AU-025 部分：`SET @v := expr` 赋值运算符结构化解析）
+
+- **问题**：MySQL `SET @v := expr` 的赋值运算符 `:=` 不在 sqlparser 的 SET 文法内（`parse_set_assignment` 只接受 `=`/`TO`）；桥接通过 `rewrite_set_assign_operator` 全文拆分语句并调用 `replace_assign_operator` 扫描每个 SET 语句的所有 `:=` 替换为 `=`，既多一次全文扫描/分配，又把右值表达式中的 `:=`（如 `SET @a = @b := 1`）一并拍平为 `=` 语义。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect::parse_statement` 在 token 层识别语句起始 `SET` 且当前语句顶层存在 `Token::Assignment` 时，直接按 MySQL 赋值文法解析单/多赋值（支持 `GLOBAL`/`SESSION`/`LOCAL` 作用域、`parse_object_name` 变量名与 `=`/`:=`/`TO` 运算符），分别构造 `Set::SingleAssignment` / `Set::MultipleAssignments`；右值仍由 `parse_expr` 解析，嵌套 `:=` 保持 `BinaryOperator::Assignment` 语义，字符串/注释中的 `:=` 不受影响。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_set_assign_operator`、`replace_assign_operator`、`statement_is_set` 及 `parse_sql` 流水线调用。
+  - 新增 parser 单测 `set_assign_tests`，覆盖 `SET @a := 1`、逗号多赋值、`NOW()` 右值、嵌套 `SET @a = @b := 1`、字符串内 `:=` 不误改以及 `SELECT @v := 1` 非 SET 表达式保持赋值运算符。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（118 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -t ddl/default_as_expression|session/common|planner/core/plan_cache -s memory` 与全量 `-s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
+

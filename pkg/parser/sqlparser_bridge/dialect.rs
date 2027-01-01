@@ -1,9 +1,10 @@
 use std::any::TypeId;
 
 use sqlparser::ast::{
-    BeginTransactionKind, BinaryOperator, CastKind, ColumnOption, DataType, DateTimeField, Expr,
-    ExtractSyntax, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments,
-    Ident, Interval, ObjectName, Statement, TransactionModifier, UnaryOperator, Value,
+    BeginTransactionKind, BinaryOperator, CastKind, ColumnOption, ContextModifier, DataType,
+    DateTimeField, Expr, ExtractSyntax, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentList, FunctionArguments, Ident, Interval, ObjectName, Set, SetAssignment,
+    Statement, TransactionModifier, UnaryOperator, Value,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
@@ -40,7 +41,9 @@ use crate::ast::internal;
 ///   `Value::HexStringLiteral` instead of being treated as identifiers;
 /// - TiDB `BEGIN PESSIMISTIC|OPTIMISTIC` and
 ///   `START TRANSACTION PESSIMISTIC|OPTIMISTIC` transaction modes parsed
-///   structurally.
+///   structurally;
+/// - MySQL `SET @v := expr` assignments parsed with the `:=` operator instead
+///   of text replacing it with `=`.
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
@@ -257,6 +260,77 @@ fn parse_composite_interval(parser: &mut Parser, unit: String) -> Result<Expr, P
         last_field: None,
         fractional_seconds_precision: None,
     }))
+}
+
+/// Whether the current statement starts with `SET` and has a top-level `:=`
+/// assignment operator before the statement terminator.
+fn tidb_set_has_assign_operator(parser: &Parser) -> bool {
+    if !peek_unquoted_word_is(parser, "SET") {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut index = 0usize;
+    loop {
+        match &parser.peek_nth_token_ref(index).token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Assignment if depth == 0 => return true,
+            Token::SemiColon | Token::EOF => return false,
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
+fn parse_tidb_set_assignment(parser: &mut Parser) -> Result<SetAssignment, ParserError> {
+    let scope =
+        match parser.parse_one_of_keywords(&[Keyword::GLOBAL, Keyword::SESSION, Keyword::LOCAL]) {
+            Some(Keyword::GLOBAL) => Some(ContextModifier::Global),
+            Some(Keyword::SESSION) => Some(ContextModifier::Session),
+            Some(Keyword::LOCAL) => Some(ContextModifier::Local),
+            _ => None,
+        };
+    let name = parser.parse_object_name(false)?;
+    if !(parser.consume_token(&Token::Eq)
+        || parser.consume_token(&Token::Assignment)
+        || parser.parse_keyword(Keyword::TO))
+    {
+        return parser.expected_ref("assignment operator", parser.peek_token_ref());
+    }
+    let value = parser.parse_expr()?;
+    Ok(SetAssignment { scope, name, value })
+}
+
+/// Parse MySQL `SET` statements that use the `:=` assignment operator.
+fn parse_tidb_set(parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
+    if !tidb_set_has_assign_operator(parser) {
+        return None;
+    }
+    parser.next_token(); // SET
+    let mut assignments = Vec::new();
+    loop {
+        match parse_tidb_set_assignment(parser) {
+            Ok(assignment) => assignments.push(assignment),
+            Err(err) => return Some(Err(err)),
+        }
+        if matches!(parser.peek_token_ref().token, Token::Comma) {
+            parser.next_token();
+            continue;
+        }
+        break;
+    }
+    let statement = if assignments.len() == 1 {
+        let SetAssignment { scope, name, value } = assignments.remove(0);
+        Set::SingleAssignment {
+            scope,
+            hivevar: false,
+            variable: name,
+            values: vec![value],
+        }
+    } else {
+        Set::MultipleAssignments { assignments }
+    };
+    Some(Ok(statement.into()))
 }
 
 /// Parse `EXTRACT(<composite unit> FROM <expr>)`.
@@ -654,6 +728,9 @@ impl Dialect for TiDBDialect {
 
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
         if let Some(statement) = parse_tidb_transaction(parser) {
+            return Some(statement);
+        }
+        if let Some(statement) = parse_tidb_set(parser) {
             return Some(statement);
         }
         self.mysql.parse_statement(parser)

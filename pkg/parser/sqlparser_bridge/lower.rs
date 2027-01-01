@@ -772,8 +772,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // such tokens as identifiers before parsing.
     let rewritten = rewrite_numeric_prefixed_identifiers(sql);
     let rewritten = quote_definer_accounts(&rewritten);
-    // MySQL `SET @v := expr`: sqlparser's SET grammar only knows `=` / `TO`.
-    let rewritten = rewrite_set_assign_operator(&rewritten);
     // TiDB `/*T![clustered_index] clustered */` → keyword before MySQL version
     // comments are expanded (the "T" comment is otherwise an ordinary comment).
     let rewritten = rewrite_tidb_clustered_comment(&rewritten);
@@ -19747,28 +19745,6 @@ fn is_sql_space(c: char) -> bool {
 }
 
 /// Split into statements on `;` outside quotes and comments.
-/// MySQL `SET @v := expr` (assignment operator) — sqlparser's SET grammar
-/// only accepts `=` / `TO`, so rewrite `:=` to `=` inside SET statements.
-/// `:=` in any other statement stays for the expression lowering.
-fn rewrite_set_assign_operator(sql: &str) -> String {
-    if !sql.contains(":=") {
-        return sql.to_string();
-    }
-    let stmts = split_top_level_statements(sql);
-    let mut out = String::with_capacity(sql.len());
-    for (idx, stmt) in stmts.iter().enumerate() {
-        if idx > 0 {
-            out.push(';');
-        }
-        if statement_is_set(stmt) {
-            out.push_str(&replace_assign_operator(stmt));
-        } else {
-            out.push_str(stmt);
-        }
-    }
-    out
-}
-
 /// sqlparser has no grammar for `SET CHARACTER SET <charset>`; capture it into
 /// a dedicated statement and leave a `SET NAMES` placeholder for parsing.
 fn at_statement_start_skipping_comments(bytes: &[u8], target: usize) -> bool {
@@ -19868,80 +19844,6 @@ fn parse_set_character_set(bytes: &[u8], set_end: usize) -> Option<(Statement, u
         Statement::SetCharacterSet(SetCharacterSetStmt { charset: value }),
         end,
     ))
-}
-
-/// Whether the statement text (comments / whitespace skipped) starts with SET.
-fn statement_is_set(stmt: &str) -> bool {
-    let bytes = stmt.as_bytes();
-    let mut i = 0;
-    loop {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if bytes.get(i) == Some(&b'-') && bytes.get(i + 1) == Some(&b'-') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-            continue;
-        }
-        break;
-    }
-    let rest = &stmt[i..];
-    let word: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    word.eq_ignore_ascii_case("set")
-}
-
-/// Replace `:=` with `=` outside quoted strings / comments.
-fn replace_assign_operator(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            quote @ (b'\'' | b'"' | b'`') => {
-                out.push(quote as char);
-                i += 1;
-                while i < bytes.len() {
-                    let ch = bytes[i];
-                    out.push(ch as char);
-                    if ch == b'\\' && quote != b'`' && i + 1 < bytes.len() {
-                        out.push(bytes[i + 1] as char);
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    if ch == quote {
-                        if i < bytes.len() && bytes[i] == quote {
-                            out.push(quote as char);
-                            i += 1;
-                            continue;
-                        }
-                        break;
-                    }
-                }
-            }
-            b':' if bytes.get(i + 1) == Some(&b'=') => {
-                out.push('=');
-                i += 2;
-            }
-            other => {
-                out.push(other as char);
-                i += 1;
-            }
-        }
-    }
-    out
 }
 
 fn split_top_level_statements(sql: &str) -> Vec<&str> {
@@ -25337,5 +25239,60 @@ mod internal_function_namespace_tests {
         )
         .unwrap();
         assert_eq!(stmts.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod set_assign_tests {
+    use super::*;
+
+    fn set_assignments(sql: &str) -> Vec<(String, String)> {
+        let stmts = parse_sql(sql).unwrap();
+        let Statement::Set(set) = &stmts[0] else {
+            panic!("expected SET, got {:?}", stmts[0]);
+        };
+        set.assignments
+            .iter()
+            .map(|a| (a.name.clone(), a.value.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn set_assignment_operator_parses_structurally() {
+        assert_eq!(
+            set_assignments("SET @a := 1"),
+            vec![("@a".to_string(), "1".to_string())]
+        );
+        assert_eq!(
+            set_assignments("set @x:=1, @y := @x + 1"),
+            vec![
+                ("@x".to_string(), "1".to_string()),
+                ("@y".to_string(), "@x + 1".to_string()),
+            ]
+        );
+        assert_eq!(
+            set_assignments("SET @x := NOW()"),
+            vec![("@x".to_string(), "NOW()".to_string())]
+        );
+        // A `:=` nested in the assigned expression stays an assignment
+        // expression rather than being flattened into the SET operator.
+        assert_eq!(
+            set_assignments("SET @a = @b := 1"),
+            vec![("@a".to_string(), "@b := 1".to_string())]
+        );
+        // The assignment operator inside a string literal is untouched.
+        assert_eq!(
+            set_assignments("SET @s = 'a := b'"),
+            vec![("@s".to_string(), "'a := b'".to_string())]
+        );
+    }
+
+    #[test]
+    fn colon_equal_outside_set_remains_expression_operator() {
+        let stmts = parse_sql("SELECT @v := 1").unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("expected select");
+        };
+        assert_eq!(sel.fields[0].expr.restore_string(), "@v := 1");
     }
 }
