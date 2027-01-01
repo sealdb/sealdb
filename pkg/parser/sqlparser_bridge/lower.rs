@@ -583,50 +583,6 @@ fn tidb_error_after_digit_led_call(sql: &str, found: &str) -> Option<usize> {
     None
 }
 
-/// TiDB `ErrParse` message for the token starting at `pos`: the reported
-/// column is the position just past that token, and `near` is the rest of the
-/// statement from the token.
-/// sqlparser's MySQL dialect has no `USE|FORCE|IGNORE INDEX FOR JOIN|ORDER BY|GROUP BY`;
-/// drop the `FOR …` scope so the hint lowers through the ordinary index hint AST.
-fn rewrite_index_hint_for(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        for kw in ["USE", "FORCE", "IGNORE"] {
-            if keyword_at(bytes, i, kw) {
-                let after = skip_ws(bytes, i + kw.len());
-                if keyword_at(bytes, after, "INDEX") {
-                    let after_index = after + "INDEX".len();
-                    let after_ws = skip_ws(bytes, after_index);
-                    if keyword_at(bytes, after_ws, "FOR") {
-                        let after_for = skip_ws(bytes, after_ws + "FOR".len());
-                        let end = if keyword_at(bytes, after_for, "JOIN") {
-                            Some(after_for + "JOIN".len())
-                        } else if keyword_at(bytes, after_for, "ORDER") {
-                            let b = skip_ws(bytes, after_for + "ORDER".len());
-                            keyword_at(bytes, b, "BY").then_some(b + 2)
-                        } else if keyword_at(bytes, after_for, "GROUP") {
-                            let b = skip_ws(bytes, after_for + "GROUP".len());
-                            keyword_at(bytes, b, "BY").then_some(b + 2)
-                        } else {
-                            None
-                        };
-                        if let Some(end) = end {
-                            out.push_str(&sql[i..after_index]);
-                            out.push(' ');
-                            i = end;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
 /// MySQL/TiDB `\N` (outside strings) is the NULL literal; sqlparser rejects it.
 fn rewrite_backslash_null(sql: &str) -> String {
     let bytes = sql.as_bytes();
@@ -972,7 +928,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_as_of_timestamp(&rewritten, ctx);
     // TiDB `TABLESAMPLE REGIONS()` has no sqlparser grammar.
     let rewritten = rewrite_tablesample(&rewritten);
-    let rewritten = rewrite_index_hint_for(&rewritten);
     let rewritten = rewrite_backslash_null(&rewritten);
     let stmts =
         Parser::parse_sql(&dialect(), &rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
@@ -25000,12 +24955,41 @@ mod clustered_suffix_tests {
     }
 
     #[test]
-    fn temp_index_hint_for() {
-        assert_eq!(
-            rewrite_index_hint_for("select * from t use index for join(idx)"),
-            "select * from t use index (idx)"
-        );
-        parse_sql("select * from t use index for join(idx)").unwrap();
+    fn index_hint_for_clause_parses_natively() {
+        let stmts = parse_sql("select * from t use index for join(idx)").unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("select expected")
+        };
+        let table = sel.from.as_ref().expect("table");
+        assert!(table.use_index_hint);
+        assert_eq!(table.use_indexes, vec!["idx"]);
+        assert!(sel.text.contains("FOR JOIN"), "{}", sel.text);
+
+        let stmts = parse_sql("select * from t force index for order by (idx)").unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("select expected")
+        };
+        let table = sel.from.as_ref().expect("table");
+        assert!(table.use_index_hint);
+        assert_eq!(table.use_indexes, vec!["idx"]);
+        assert!(sel.text.contains("FOR ORDER BY"), "{}", sel.text);
+
+        let stmts = parse_sql("select * from t ignore index for group by (idx)").unwrap();
+        let Statement::Select(sel) = &stmts[0] else {
+            panic!("select expected")
+        };
+        let table = sel.from.as_ref().expect("table");
+        assert!(table.ignore_index_hint);
+        assert_eq!(table.ignore_indexes, vec!["idx"]);
+        assert!(sel.text.contains("FOR GROUP BY"), "{}", sel.text);
+
+        for sql in [
+            "select * from t use index for join()",
+            "select * from t use key for join(idx, idx2)",
+            "select * from t as a use index for join(idx) join u use index for join(uid)",
+        ] {
+            parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
     }
 
     #[test]

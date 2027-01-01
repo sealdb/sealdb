@@ -203,3 +203,12 @@
   - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_trim_missing_pattern` 全文扫描器及 `parse_sql` 流水线调用；新增 parser 单测 `trim_without_pattern_parses_structurally`、`trim_with_pattern_still_uses_native_grammar`、`trim_restores_user_syntax`，覆盖无方向/`LEADING`/`TRAILING`/`BOTH`、复合表达式、显式模式与 restore 无内部标记泄漏。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets`；`cargo test -p sealdb-parser --lib`（114 passed）；`./tests/integrationtest/run-tests.sh -t expression/builtin -s memory`、`-t executor/issues -s memory`、`-t expression/charset_and_collation -s memory`；全量 `-s memory` 与 `audit_gate.py` 见提交前验证。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 21. 修复记录（2027-01-01，AU-025 部分：`INDEX ... FOR JOIN|ORDER BY|GROUP BY` 原生解析）
+
+- **问题**：`rewrite_index_hint_for` 全文扫描 `USE|FORCE|IGNORE INDEX FOR JOIN|ORDER BY|GROUP BY` 并删除 `FOR ...` 作用域，理由是旧版 sqlparser MySQL 方言不支持该文法；sqlparser 0.63 已在 `parse_table_index_hints` 原生解析 `TableIndexHintForClause`，该扫描使每条 SQL 多一次全文遍历与分配，且会误改字符串/注释中类似文本的语义。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_index_hint_for` 及其在 `parse_sql_with_context` 的调用；现有 lowering 继续忽略 `for_clause`（按表级 `USE/FORCE`、`IGNORE` 收集索引名，行为与改写后一致）。
+  - 将 `clustered_suffix_tests::temp_index_hint_for` 改为 `index_hint_for_clause_parses_natively`，校验 `USE INDEX FOR JOIN`、`FORCE INDEX FOR ORDER BY`、`IGNORE INDEX FOR GROUP BY` 的索引列表/标志、`SelectStmt.text` 保留 `FOR ...` 子句，以及空列表、`KEY` 形式与 JOIN 两侧提示均可解析。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（115 passed）；`./tests/integrationtest/run-tests.sh -t executor/executor -s memory`；全量 `-s memory` 与 `audit_gate.py` 见提交前验证。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
