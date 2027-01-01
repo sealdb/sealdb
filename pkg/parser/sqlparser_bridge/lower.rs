@@ -1,13 +1,14 @@
 use super::dialect::{
-    ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER, CLUSTERED_MARKER,
-    DESC_COL_MARKER, DML_IGNORE_HINT, HYPO_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP,
-    NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA,
-    SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA,
-    SHOW_GRANT_CURRENT_MARKER, SHOW_GRANT_MARKER, SHOW_GRANT_PREFIX, SHOW_GRANT_USING_MARKER,
-    SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA,
-    SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA,
-    SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA,
-    SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect, parse_sql_statements, starts_statement,
+    ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER,
+    ALTER_TABLE_OPTION_KEYWORDS, CLUSTERED_MARKER, DESC_COL_MARKER, DML_IGNORE_HINT,
+    HYPO_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER, RENAME_INDEX_MARKER,
+    RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA,
+    SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA, SHOW_GRANT_CURRENT_MARKER, SHOW_GRANT_MARKER,
+    SHOW_GRANT_PREFIX, SHOW_GRANT_USING_MARKER, SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP,
+    SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA,
+    SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA,
+    SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, cast_charset_type,
+    dialect, parse_sql_statements, starts_statement,
 };
 pub use super::dialect::{BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -687,10 +688,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let (rewritten, create_placement) = extract_create_table_placement(&rewritten)?;
     let (rewritten, partitions) = extract_create_table_partitions(&rewritten)?;
     let (rewritten, alter_parts) = extract_alter_partitions(&rewritten)?;
-    // TiDB accepts table options anywhere in an `ALTER TABLE` spec list
-    // (`MODIFY COLUMN … , COMMENT = '…', CHARSET = utf8mb4`); sqlparser only
-    // knows `AUTO_INCREMENT`, so rewrite them to internal `SET (…)` markers.
-    let rewritten = rewrite_alter_table_mixed_options(&rewritten);
     // sqlparser rejects `GRANT … IDENTIFIED BY|REQUIRE …`; strip it before the
     // role/grant text splitter would consume the statement up to the grantees.
     let (rewritten, grant_suffix_ops) = extract_grant_auth_suffix(&rewritten)?;
@@ -2395,55 +2392,6 @@ fn validate_temporal_precision_calls(sql: &str) -> Result<()> {
     Ok(())
 }
 
-/// Identifier byte, used to tell a type keyword from part of a longer word.
-fn is_ident_char(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
-/// Rewrite table options mixed into an `ALTER TABLE` spec list
-/// (`MODIFY COLUMN …, COMMENT = 'x', CHARSET = utf8mb4`) into the internal
-/// `SET (sealdb_alter_option_…)` marker the lowering step turns back into
-/// `AlterTableSpec::TableOption`. Whole-option statements were already pulled
-/// out by `extract_alter_partitions`, so only mixed lists reach here.
-fn rewrite_alter_table_mixed_options(sql: &str) -> String {
-    let trimmed = sql.trim();
-    let body = trimmed.strip_suffix(';').unwrap_or(trimmed);
-    if !body
-        .get(..11)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("alter table"))
-    {
-        return sql.to_string();
-    }
-    let rest = body[11..].trim_start();
-    let Some((table, after_table)) = split_table_token(rest) else {
-        return sql.to_string();
-    };
-    let specs = after_table.trim_start();
-    let ranges = split_top_level_ranges_quoted(specs);
-    if ranges.len() < 2 {
-        return sql.to_string();
-    }
-    let mut changed = false;
-    let mut parts: Vec<String> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        let item = &specs[start..end];
-        if let Some(options) = parse_alter_table_options(item) {
-            changed = true;
-            for (name, value) in options {
-                let key = format!("sealdb_alter_option_{}", name.to_ascii_lowercase());
-                let escaped = value.replace('\\', "\\\\").replace('\'', "''");
-                parts.push(format!("SET ({key} = '{escaped}')"));
-            }
-        } else {
-            parts.push(item.trim().to_string());
-        }
-    }
-    if !changed {
-        return sql.to_string();
-    }
-    format!("ALTER TABLE {table} {}", parts.join(", "))
-}
-
 /// Byte ranges of a comma-separated spec list, ignoring commas inside
 /// parentheses and inside quoted strings/identifiers (a table comment may
 /// contain any of them).
@@ -2487,37 +2435,6 @@ fn split_top_level_ranges_quoted(body: &str) -> Vec<(usize, usize)> {
         out.push((start, bytes.len()));
     }
     out
-}
-
-/// Reads a possibly backtick-quoted `[db.]table` token off the front of `s`.
-fn split_table_token(s: &str) -> Option<(&str, &str)> {
-    let b = s.as_bytes();
-    let mut i = 0;
-    loop {
-        if i >= b.len() {
-            return None;
-        }
-        if b[i] == b'`' {
-            i += 1;
-            while i < b.len() && b[i] != b'`' {
-                i += 1;
-            }
-            if i >= b.len() {
-                return None;
-            }
-            i += 1;
-        } else {
-            while i < b.len() && (is_ident_char(b[i]) || b[i] == b'$') {
-                i += 1;
-            }
-        }
-        if b.get(i) == Some(&b'.') {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    Some((&s[..i], &s[i..]))
 }
 
 /// TiDB default shard bits for a bare `AUTO_RANDOM`.
@@ -10353,37 +10270,6 @@ enum AlterPartOp {
     /// `ANALYZE PARTITION p0, p1` — accepted by TiDB as a no-op.
     AnalyzePartition(Vec<String>),
 }
-
-/// `ALTER TABLE` table options TiDB accepts in the spec list
-/// (`engine=innodb, ROW_FORMAT=DYNAMIC, …`); sqlparser only knows DDL ops.
-const ALTER_TABLE_OPTION_KEYWORDS: &[&str] = &[
-    "ENGINE",
-    "ROW_FORMAT",
-    "CHARSET",
-    "COLLATE",
-    "AUTO_INCREMENT",
-    "COMMENT",
-    "COMPRESSION",
-    "AVG_ROW_LENGTH",
-    "CHECKSUM",
-    "DELAY_KEY_WRITE",
-    "STATS_PERSISTENT",
-    "STATS_AUTO_RECALC",
-    "PACK_KEYS",
-    "PASSWORD",
-    "ENCRYPTION",
-    "INSERT_METHOD",
-    "UNION",
-    "KEY_BLOCK_SIZE",
-    "MAX_ROWS",
-    "MIN_ROWS",
-    "SECONDARY_ENGINE",
-    "SHARD_ROW_ID_BITS",
-    "PRE_SPLIT_REGIONS",
-    "AUTO_ID_CACHE",
-    "AUTO_RANDOM_BASE",
-    "TIFLASH_REPLICA",
-];
 
 /// Parse a raw `ALTER TABLE` spec list consisting only of table options:
 /// `engine=innodb, ROW_FORMAT=DYNAMIC`. Returns `None` when any part is not a
@@ -19990,8 +19876,8 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
                     };
                     return Ok(AlterTableSpec::TableComment(text));
                 }
-                // Marker emitted by `rewrite_alter_table_mixed_options`: a table
-                // option (COMMENT / CHARSET / COLLATE / AUTO_INCREMENT / …)
+                // Marker emitted by `normalize_alter_table_mixed_options_tokens`:
+                // a table option (COMMENT / CHARSET / COLLATE / AUTO_INCREMENT / …)
                 // written inside a multi-spec ALTER TABLE.
                 if let Some(name) = key
                     .value
@@ -22613,6 +22499,69 @@ mod token_normalization_tests {
             parse_sql("SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW(6) - INTERVAL 0.05 SECOND")
                 .unwrap();
         assert!(matches!(&stmts[0], Statement::SetTxn(_)));
+    }
+
+    #[test]
+    fn alter_table_mixed_options_normalize_at_token_level() {
+        let stmts =
+            parse_sql("ALTER TABLE t MODIFY COLUMN a TINYINT, COMMENT = 'abc', CHARSET = utf8mb4")
+                .unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert_eq!(alter.specs.len(), 3);
+        assert!(matches!(
+            &alter.specs[0],
+            AlterTableSpec::ModifyColumn { .. }
+        ));
+        assert!(matches!(
+            &alter.specs[1],
+            AlterTableSpec::TableOption { name, value } if name == "COMMENT" && value == "'abc'"
+        ));
+        assert!(matches!(
+            &alter.specs[2],
+            AlterTableSpec::TableOption { name, value } if name == "CHARSET" && value == "utf8mb4"
+        ));
+
+        // Several options in one comma-separated item (`DEFAULT` noise,
+        // `CHARACTER SET` alias, `COLLATE x CHARSET y` ordering).
+        let stmts = parse_sql(
+            "ALTER TABLE t MODIFY COLUMN a INT, DEFAULT COLLATE utf8mb4_bin CHARACTER SET utf8mb4",
+        )
+        .unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert_eq!(alter.specs.len(), 3);
+        assert!(matches!(
+            &alter.specs[1],
+            AlterTableSpec::TableOption { name, value }
+                if name == "COLLATE" && value == "utf8mb4_bin"
+        ));
+        assert!(matches!(
+            &alter.specs[2],
+            AlterTableSpec::TableOption { name, value } if name == "CHARSET" && value == "utf8mb4"
+        ));
+
+        // Multi-statement input: the option rewrite stays scoped to the ALTER.
+        let stmts =
+            parse_sql("ALTER TABLE t MODIFY COLUMN a TINYINT, AUTO_INCREMENT = 200; SELECT 1")
+                .unwrap();
+        assert_eq!(stmts.len(), 2);
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            &alter.specs[1],
+            AlterTableSpec::TableOption { name, value }
+                if name == "AUTO_INCREMENT" && value == "200"
+        ));
+        assert!(matches!(&stmts[1], Statement::Select(_)));
+
+        // Option-like text inside a string literal is not rewritten.
+        let stmts =
+            parse_sql("SELECT 'ALTER TABLE t MODIFY COLUMN a TINYINT, COMMENT = ''x'''").unwrap();
+        assert_eq!(stmts.len(), 1);
     }
 
     #[test]

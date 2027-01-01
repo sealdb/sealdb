@@ -525,4 +525,15 @@
   - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_as_of_timestamp`、`strip_set_txn_as_of` 与流水线调用；`parse_sql_with_context` 将 `parsed.as_of_count` 写入 `ctx.pending_as_of_count`（`extract_begin_as_of` 与共享 `scan_as_of_*` 仍保留用于 `START TRANSACTION` 原始操作数回传）。
   - 扩展 parser 单测 `token_normalization_tests`：新增 `as_of_timestamp_normalizes_at_token_level` 覆盖 `@a`、`NOW(6) - INTERVAL 0.05 SECOND` 与 `SET TRANSACTION READ ONLY AS OF TIMESTAMP …` 子句删除。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（158 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
-- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_alter_table_mixed_options`、`rewrite_mysql_paren_from`、`extract_begin_as_of` 等）、会话态线程局部广播与 34k 行单体仍 open。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_mysql_paren_from`、`extract_begin_as_of` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 54. 修复记录（2027-01-02，AU-025 部分：`ALTER TABLE` 混合表选项 token 级规范化）
+
+- **问题**：`rewrite_alter_table_mixed_options` 前置文本改写器手工按引号/括号状态机切分 `ALTER TABLE` spec 列表，再对每个项复用文本 `parse_alter_table_options` 与 `split_table_token`，把混在 DDL 子句中的表选项（`MODIFY COLUMN …, COMMENT = 'x', CHARSET = utf8mb4`）改写成 `SET (sealdb_alter_option_…)` 文本并重新拼接整条语句；仅当整段 SQL 以 `ALTER TABLE` 开头且单语句时生效，且与其它文本扫描重复做引号/逗号切分。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_alter_table_mixed_options_tokens`，在 token 流上按 `;` 分段、在语句起始识别未加引号 `ALTER` `TABLE` `[db.]table`，按顶层逗号（括号内逗号不切分）切出 spec 项，逐项调用 token 级 `parse_alter_table_options_tokens`（镜像文本解析语义：可选 `DEFAULT`、`CHARACTER SET`→`CHARSET`、可选 `=`、引号字符串/括号清单/裸 token 值，支持单个项内空白分隔的多个选项）；命中的选项项改写为内部 `SET (sealdb_alter_option_<lower(name)> = '<value>')` 标记（保留原值拼写与 Span），非选项项保留 trim 后的原 token；仅当至少两个 spec 且存在命中项时重建整条语句。
+  - `ALTER_TABLE_OPTION_KEYWORDS` 迁入 `dialect.rs`（`lower.rs` 改为导入共享常量）。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_alter_table_mixed_options`、`split_table_token`、已无用的 `is_ident_char` 与流水线调用；`lower_alter_table_operation` 中标记来源注释同步更新（文本 `parse_alter_table_options` 保留供 `extract_alter_partitions` 整句选项快路径使用）。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `alter_table_mixed_options_normalize_at_token_level` 覆盖混合 `MODIFY COLUMN` + `COMMENT` + `CHARSET`、单项多选项（`DEFAULT`/`CHARACTER SET`/`COLLATE`）、多语句作用域与字符串字面量内不误改。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（159 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_mysql_paren_from`、`extract_begin_as_of` 等）、会话态线程局部广播与 34k 行单体仍 open。

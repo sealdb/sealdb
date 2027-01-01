@@ -3689,6 +3689,293 @@ fn alter_table_comment_value(tokens: &[TokenWithSpan], alter: usize) -> Option<(
     Some((table_end, value))
 }
 
+/// `ALTER TABLE` table options TiDB accepts in the spec list
+/// (`engine=innodb, ROW_FORMAT=DYNAMIC, …`); sqlparser only knows DDL ops.
+pub(crate) const ALTER_TABLE_OPTION_KEYWORDS: &[&str] = &[
+    "ENGINE",
+    "ROW_FORMAT",
+    "CHARSET",
+    "COLLATE",
+    "AUTO_INCREMENT",
+    "COMMENT",
+    "COMPRESSION",
+    "AVG_ROW_LENGTH",
+    "CHECKSUM",
+    "DELAY_KEY_WRITE",
+    "STATS_PERSISTENT",
+    "STATS_AUTO_RECALC",
+    "PACK_KEYS",
+    "PASSWORD",
+    "ENCRYPTION",
+    "INSERT_METHOD",
+    "UNION",
+    "KEY_BLOCK_SIZE",
+    "MAX_ROWS",
+    "MIN_ROWS",
+    "SECONDARY_ENGINE",
+    "SHARD_ROW_ID_BITS",
+    "PRE_SPLIT_REGIONS",
+    "AUTO_ID_CACHE",
+    "AUTO_RANDOM_BASE",
+    "TIFLASH_REPLICA",
+];
+
+/// TiDB accepts table options mixed into an `ALTER TABLE` spec list
+/// (`MODIFY COLUMN …, COMMENT = 'x', CHARSET = utf8mb4`); sqlparser only knows
+/// DDL operations. Rewrite each option spec into the internal
+/// `SET (sealdb_alter_option_…)` marker that lowering turns back into
+/// `AlterTableSpec::TableOption`. Whole-option statements are handled by
+/// `extract_alter_partitions` / `normalize_alter_table_comment_tokens`.
+fn normalize_alter_table_mixed_options_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "ALTER")
+                && let Some((end, rewritten)) =
+                    rewrite_alter_table_mixed_specs(&tokens, i, token.span)
+            {
+                out.extend(rewritten);
+                i = end;
+                continue;
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    out
+}
+
+/// Rewrite a mixed `ALTER TABLE` spec list starting at the `ALTER` token
+/// `alter`. Returns the statement end (the `;` index or token count) and the
+/// replacement tokens for the whole statement.
+fn rewrite_alter_table_mixed_specs(
+    tokens: &[TokenWithSpan],
+    alter: usize,
+    span: sqlparser::tokenizer::Span,
+) -> Option<(usize, Vec<TokenWithSpan>)> {
+    let table_kw = next_non_trivia_token(tokens, alter + 1);
+    if !tokens
+        .get(table_kw)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+    {
+        return None;
+    }
+    let name_start = next_non_trivia_token(tokens, table_kw + 1);
+    let after_table = qualified_ident_tokens_end(tokens, name_start)?;
+    let stmt_end = tokens[after_table..]
+        .iter()
+        .position(|t| matches!(t.token, Token::SemiColon))
+        .map_or(tokens.len(), |rel| after_table + rel);
+    let specs = &tokens[after_table..stmt_end];
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (idx, token) in specs.iter().enumerate() {
+        match token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Comma if depth == 0 => {
+                ranges.push((start, idx));
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if specs[start..]
+        .iter()
+        .any(|t| !matches!(t.token, Token::Whitespace(_)))
+    {
+        ranges.push((start, specs.len()));
+    }
+    if ranges.len() < 2 {
+        return None;
+    }
+    let mut parts: Vec<Vec<TokenWithSpan>> = Vec::new();
+    let mut changed = false;
+    for (start, end) in ranges {
+        let item = &specs[start..end];
+        if let Some(options) = parse_alter_table_options_tokens(item) {
+            changed = true;
+            for (name, value) in options {
+                parts.push(alter_table_set_option_tokens(&name, &value, span));
+            }
+        } else {
+            let first = next_non_trivia_token(item, 0);
+            let last = item
+                .iter()
+                .rposition(|t| !matches!(t.token, Token::Whitespace(_)));
+            match last {
+                Some(last) if first <= last => parts.push(item[first..=last].to_vec()),
+                _ => parts.push(Vec::new()),
+            }
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut out = tokens[alter..after_table].to_vec();
+    out.push(space_token(span));
+    for (idx, part) in parts.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(TokenWithSpan {
+                token: Token::Comma,
+                span,
+            });
+            out.push(space_token(span));
+        }
+        out.extend(part);
+    }
+    Some((stmt_end, out))
+}
+
+/// Parse one comma-separated `ALTER TABLE` spec item as a list of table
+/// options (`DEFAULT COLLATE x CHARSET y …`), mirroring the text
+/// `parse_alter_table_options` helper on the token stream.
+fn parse_alter_table_options_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<(String, String)>> {
+    let mut options = Vec::new();
+    let mut pos = next_non_trivia_token(tokens, 0);
+    if pos >= tokens.len() {
+        return None;
+    }
+    loop {
+        if token_is_unquoted_word(&tokens[pos].token, "DEFAULT") {
+            pos = next_non_trivia_token(tokens, pos + 1);
+        }
+        let name_token = tokens.get(pos)?;
+        let mut name = alter_table_option_name(&name_token.token)?;
+        let mut next = next_non_trivia_token(tokens, pos + 1);
+        if name.eq_ignore_ascii_case("CHARACTER")
+            && tokens
+                .get(next)
+                .is_some_and(|t| token_is_unquoted_word(&t.token, "SET"))
+        {
+            name = "CHARSET".to_string();
+            next = next_non_trivia_token(tokens, next + 1);
+        }
+        if !ALTER_TABLE_OPTION_KEYWORDS
+            .iter()
+            .any(|kw| kw.eq_ignore_ascii_case(&name))
+        {
+            return None;
+        }
+        if matches!(tokens.get(next).map(|t| &t.token), Some(Token::Eq)) {
+            next = next_non_trivia_token(tokens, next + 1);
+        }
+        let (value, after_value) = alter_table_option_value_tokens(tokens, next)?;
+        options.push((name.to_ascii_uppercase(), value));
+        pos = next_non_trivia_token(tokens, after_value);
+        if pos >= tokens.len() {
+            break;
+        }
+    }
+    (!options.is_empty()).then_some(options)
+}
+
+/// Unquoted or backtick-quoted option name (the text helper trimmed backticks
+/// but kept other quote styles, which then failed the keyword check).
+fn alter_table_option_name(token: &Token) -> Option<String> {
+    match token {
+        Token::Word(word) if word.quote_style.is_none() || word.quote_style == Some('`') => {
+            Some(word.value.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Read one `ALTER TABLE` option value off the token stream: a quoted string,
+/// a parenthesized list, or bare tokens up to the next whitespace. Returns the
+/// raw value spelling and the token index after it.
+fn alter_table_option_value_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Option<(String, usize)> {
+    let first = tokens.get(start)?;
+    match &first.token {
+        Token::SingleQuotedString(value) => {
+            Some((format!("'{}'", value.replace('\'', "''")), start + 1))
+        }
+        Token::DoubleQuotedString(value) => {
+            Some((format!("\"{}\"", value.replace('"', "\"\"")), start + 1))
+        }
+        Token::Word(word) if word.quote_style == Some('`') => {
+            Some((format!("`{}`", word.value), start + 1))
+        }
+        Token::LParen => {
+            let close = matching_token_paren(tokens, start)?;
+            let mut text = String::new();
+            for token in &tokens[start..=close] {
+                text.push_str(&token.token.to_string());
+            }
+            Some((text, close + 1))
+        }
+        _ => {
+            let mut end = start + 1;
+            while end < tokens.len() && !matches!(tokens[end].token, Token::Whitespace(_)) {
+                end += 1;
+            }
+            let mut text = String::new();
+            for token in &tokens[start..end] {
+                text.push_str(&token.token.to_string());
+            }
+            (!text.is_empty()).then_some((text, end))
+        }
+    }
+}
+
+/// Tokens for the `SET (sealdb_alter_option_<name> = '<value>')` marker that
+/// carries a mixed-in table option through sqlparser's `SET (…)` grammar.
+fn alter_table_set_option_tokens(
+    name: &str,
+    value: &str,
+    span: sqlparser::tokenizer::Span,
+) -> Vec<TokenWithSpan> {
+    let key = format!("sealdb_alter_option_{}", name.to_ascii_lowercase());
+    vec![
+        TokenWithSpan {
+            token: Token::make_word("SET", None),
+            span,
+        },
+        space_token(span),
+        TokenWithSpan {
+            token: Token::LParen,
+            span,
+        },
+        TokenWithSpan {
+            token: Token::make_word(&key, None),
+            span,
+        },
+        space_token(span),
+        TokenWithSpan {
+            token: Token::Eq,
+            span,
+        },
+        space_token(span),
+        TokenWithSpan {
+            token: Token::SingleQuotedString(value.to_string()),
+            span,
+        },
+        TokenWithSpan {
+            token: Token::RParen,
+            span,
+        },
+    ]
+}
+
 /// TiDB `ALTER TABLE …` spec forms sqlparser lacks, normalized at the token
 /// level into a marked `RENAME COLUMN` that `lower_alter_spec` decodes back:
 /// - `RENAME INDEX|KEY old TO new` → `RENAME COLUMN <rename-marker> TO
@@ -3859,6 +4146,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_alter_add_columns_tokens(tokens);
     let tokens = normalize_lock_of_list_tokens(tokens);
     let tokens = normalize_alter_table_comment_tokens(tokens);
+    let tokens = normalize_alter_table_mixed_options_tokens(tokens);
     let tokens = normalize_alter_spec_tokens(tokens);
     let tokens = normalize_table_statement_tokens(tokens);
     let (tokens, into_outfile) = normalize_into_outfile_tokens(tokens);
