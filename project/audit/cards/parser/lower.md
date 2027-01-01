@@ -253,3 +253,13 @@
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（121 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。
 
+
+## 26. 修复记录（2027-01-01，AU-025 部分：`NEXT VALUE FOR <sequence>` 结构化解析）
+
+- **问题**：TiDB 的序列取值语法 `NEXT VALUE FOR <sequence>` 不在 sqlparser 表达式文法内，桥接通过 `rewrite_next_value_for` 全文逐字符扫描（含引号/注释跳过与 `sequence_ref_end`/`ident_part_end` 标识符扫描）把 `NEXT VALUE FOR seq` 改写成 `nextval(seq)`，每条含该语法的 SQL 多一次全文扫描与分配。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`TiDBDialect::parse_prefix` 识别未加引号 `NEXT` + `VALUE` + `FOR` 前缀后，消费三个 token 并调用 `parse_object_name(false)` 解析序列名（支持 `seq`、`db.seq`、反引号），直接构造等价的 `Expr::Function`（`nextval(<arg>)`）——单段名为 `Expr::Identifier`、多段名为 `Expr::CompoundIdentifier`，与 sqlparser 解析 `nextval(seq)`/`nextval(db.seq)` 得到的 AST 完全一致；`NEXT` 作为普通列名（如 `SELECT next value FROM t`）不受影响。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_next_value_for`、`sequence_ref_end`、`ident_part_end` 全文扫描改写器及其 `parse_sql` 流水线调用。
+  - 新增 parser 单测 `next_value_for_tests`，对比 `SELECT`/`INSERT`/`CREATE TABLE ... DEFAULT` 中 `NEXT VALUE FOR` 与 `nextval(...)` 的 lowering 结果一致（忽略投影 `orig_text`），并验证普通 `next` 标识符不被误改。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（123 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_national_types`、`rewrite_integer_type_aliases` 等）、会话态线程局部广播与 34k 行单体仍 open。

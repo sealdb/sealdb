@@ -827,8 +827,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // identifiers, so replace an expression key column with the hidden name
     // TiDB assigns (`_V$_<fk>_<pos>`).
     let rewritten = rewrite_foreign_key_expression_columns(&rewritten);
-    // TiDB `NEXT VALUE FOR seq` is `nextval(seq)` (no sqlparser grammar).
-    let rewritten = rewrite_next_value_for(&rewritten);
     // sqlparser rejects `((SELECT…) UNION ALL (SELECT…)) alias`; unwrap arm parens
     // before paren-from (which would otherwise strip the outer derived parens).
     let rewritten = rewrite_mysql_union_derived_parens(&rewritten);
@@ -8110,79 +8108,6 @@ fn rewrite_as_of_timestamp(sql: &str, ctx: &ParseContext) -> String {
     }
     ctx.pending_as_of_count.set(count);
     out
-}
-
-/// TiDB `NEXT VALUE FOR <sequence>` is a synonym for `nextval(<sequence>)`.
-/// sqlparser has no grammar for it, so spell the call out (the argument stays a
-/// sequence name; the planner never resolves it as a column).
-fn rewrite_next_value_for(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'\'' || c == b'"' || c == b'`' {
-            let end = scan_quoted_end(bytes, i);
-            out.push_str(&sql[i..end]);
-            i = end;
-            continue;
-        }
-        if c == b'-' && bytes.get(i + 1) == Some(&b'-')
-            || c == b'#'
-            || (c == b'/' && bytes.get(i + 1) == Some(&b'*'))
-        {
-            let end = scan_comment_end(sql, i);
-            out.push_str(&sql[i..end]);
-            i = end;
-            continue;
-        }
-        if keyword_at(bytes, i, "NEXT") {
-            let value = skip_ws_and_comments(bytes, i + "NEXT".len());
-            if keyword_at(bytes, value, "VALUE") {
-                let for_kw = skip_ws_and_comments(bytes, value + "VALUE".len());
-                if keyword_at(bytes, for_kw, "FOR") {
-                    let name_start = skip_ws_and_comments(bytes, for_kw + "FOR".len());
-                    if let Some(name_end) = sequence_ref_end(bytes, name_start) {
-                        out.push_str("nextval(");
-                        out.push_str(&sql[name_start..name_end]);
-                        out.push(')');
-                        i = name_end;
-                        continue;
-                    }
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    out
-}
-
-/// End (exclusive) of a `name` / `db.name` sequence reference at `start`.
-fn sequence_ref_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = ident_part_end(bytes, start)?;
-    loop {
-        let dot = skip_ws(bytes, i);
-        if bytes.get(dot) != Some(&b'.') {
-            return Some(i);
-        }
-        let next = skip_ws(bytes, dot + 1);
-        i = ident_part_end(bytes, next)?;
-    }
-}
-
-/// End (exclusive) of one identifier part (bare or backtick-quoted).
-fn ident_part_end(bytes: &[u8], start: usize) -> Option<usize> {
-    match bytes.get(start)? {
-        b'`' => Some(scan_quoted_end(bytes, start)),
-        b if is_ident_byte(*b) => {
-            let mut i = start;
-            while i < bytes.len() && (is_ident_byte(bytes[i]) || bytes[i] == b'$') {
-                i += 1;
-            }
-            Some(i)
-        }
-        _ => None,
-    }
 }
 
 /// End (exclusive) of the quoted token starting at `start`.
@@ -25305,5 +25230,55 @@ mod column_charset_tests {
             panic!("expected SELECT");
         };
         assert!(sel.fields[0].expr.restore_string().contains("charset("));
+    }
+}
+
+#[cfg(test)]
+mod next_value_for_tests {
+    use super::*;
+
+    /// Compare lowered ASTs ignoring projection `orig_text`: capture happens
+    /// on the original text (where the projection ends at `FOR`), before any
+    /// rewrite, so both spellings keep their own source text.
+    fn assert_same_lowering(tidb: &str, canonical: &str) {
+        let strip = |sql: &str| {
+            let lowered = parse_sql(sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+            format!("{lowered:?}")
+                .split("orig_text: Some(\"")
+                .enumerate()
+                .map(|(i, part)| {
+                    if i == 0 {
+                        part.to_string()
+                    } else {
+                        match part.split_once("\")") {
+                            Some((_, rest)) => format!("orig_text: Some(\"\"){rest}"),
+                            None => part.to_string(),
+                        }
+                    }
+                })
+                .collect::<String>()
+        };
+        assert_eq!(strip(tidb), strip(canonical), "{tidb} vs {canonical}");
+    }
+
+    #[test]
+    fn next_value_for_parses_as_nextval_call() {
+        assert_same_lowering("SELECT NEXT VALUE FOR seq", "SELECT nextval(seq)");
+        assert_same_lowering("SELECT next value for db.seq", "SELECT nextval(db.seq)");
+        assert_same_lowering("SELECT NEXT VALUE FOR `seq`", "SELECT nextval(`seq`)");
+        assert_same_lowering(
+            "INSERT INTO t VALUES (NEXT VALUE FOR seq + 1)",
+            "INSERT INTO t VALUES (nextval(seq) + 1)",
+        );
+        assert_same_lowering(
+            "CREATE TABLE t (a INT DEFAULT NEXT VALUE FOR seq)",
+            "CREATE TABLE t (a INT DEFAULT nextval(seq))",
+        );
+    }
+
+    #[test]
+    fn next_identifier_is_not_rewritten() {
+        assert!(parse_sql("SELECT next FROM t").is_ok());
+        assert!(parse_sql("SELECT next value FROM t").is_ok());
     }
 }

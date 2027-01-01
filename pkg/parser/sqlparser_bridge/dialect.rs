@@ -46,7 +46,9 @@ use crate::ast::internal;
 ///   of text replacing it with `=`;
 /// - MySQL column option `CHARSET <name>` parsed as
 ///   `ColumnOption::CharacterSet` (the spelling sqlparser only accepts as
-///   `CHARACTER SET`).
+///   `CHARACTER SET`);
+/// - TiDB `NEXT VALUE FOR <sequence>` parsed as the equivalent `nextval`
+///   function call.
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TiDBDialect {
@@ -123,6 +125,55 @@ fn parse_tidb_transaction(parser: &mut Parser) -> Option<Result<Statement, Parse
         exception: None,
         has_end_keyword: pessimistic,
     }))
+}
+
+/// TiDB `NEXT VALUE FOR <sequence>` is a synonym for `nextval(<sequence>)`.
+/// sqlparser has no grammar for it, so parse it as the function call directly;
+/// the argument stays a sequence name (the planner never resolves it as a
+/// column).
+fn parse_next_value_for(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    if !(peek_unquoted_word_is(parser, "NEXT")
+        && peek_nth_unquoted_word_is(parser, 1, "VALUE")
+        && peek_nth_unquoted_word_is(parser, 2, "FOR"))
+    {
+        return None;
+    }
+    parser.next_token(); // NEXT
+    parser.next_token(); // VALUE
+    parser.next_token(); // FOR
+    let name = match parser.parse_object_name(false) {
+        Ok(name) => name,
+        Err(err) => return Some(Err(err)),
+    };
+    let parts: Vec<Ident> = name
+        .0
+        .iter()
+        .filter_map(|part| part.as_ident().cloned())
+        .collect();
+    if parts.len() != name.0.len() || parts.is_empty() {
+        return Some(Err(ParserError::ParserError(
+            "expected sequence name in NEXT VALUE FOR".to_string(),
+        )));
+    }
+    let arg = if parts.len() == 1 {
+        Expr::Identifier(parts.into_iter().next().expect("single part"))
+    } else {
+        Expr::CompoundIdentifier(parts)
+    };
+    Some(Ok(Expr::Function(Function {
+        name: ObjectName::from(vec![Ident::new("nextval")]),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::List(FunctionArgumentList {
+            duplicate_treatment: None,
+            args: vec![FunctionArg::Unnamed(FunctionArgExpr::Expr(arg))],
+            clauses: Vec::new(),
+        }),
+        within_group: Vec::new(),
+        filter: None,
+        null_treatment: None,
+        over: None,
+    })))
 }
 
 /// Convert a MySQL binary literal word (`0b101`) to the hex digits of its
@@ -704,6 +755,11 @@ impl Dialect for TiDBDialect {
             && paren_has_top_level_word(parser, 1, "USING")
         {
             return Some(parse_char_using(parser));
+        }
+        // TiDB `NEXT VALUE FOR <sequence>`: sqlparser's expression grammar has
+        // no such prefix; it is the `nextval` function call.
+        if let Some(expr) = parse_next_value_for(parser) {
+            return Some(expr);
         }
         // MySQL `TRIM([BOTH|LEADING|TRAILING] FROM <expr>)`: sqlparser's TRIM
         // grammar requires a trim pattern expression before `FROM`.
