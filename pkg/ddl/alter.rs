@@ -3,7 +3,7 @@
 // Completeness wave / not this feature: generated columns, nested subpartition storage,
 // multi-schema-state jobs.
 use crate::create_table::{
-    affinity_setting, field_type_from_name, is_temporal_type, make_check_constraint,
+    affinity_setting, field_type_from_name_with_binary, is_temporal_type, make_check_constraint,
     next_check_constraint_name, normalize_default, referenced_by_foreign_key,
     references_identifier, requote_default, resolve_qualified_column_name, ttl_column_name,
     validate_column_name, validate_default_fsp, validate_default_literal, validate_display_width,
@@ -618,6 +618,7 @@ pub fn alter_table(
                 old_name,
                 new_name,
                 type_name,
+                binary_literal_members,
                 default,
                 generated,
                 auto_random,
@@ -640,6 +641,7 @@ pub fn alter_table(
                     &old_name,
                     &new_name,
                     Some(type_name),
+                    binary_literal_members,
                     default.as_ref(),
                     generated.as_ref(),
                     *auto_random,
@@ -658,6 +660,7 @@ pub fn alter_table(
             AlterTableSpec::ModifyColumn {
                 name,
                 type_name,
+                binary_literal_members,
                 default,
                 generated,
                 auto_random,
@@ -679,6 +682,7 @@ pub fn alter_table(
                     &name,
                     &name,
                     Some(type_name),
+                    binary_literal_members,
                     default.as_ref(),
                     generated.as_ref(),
                     *auto_random,
@@ -701,6 +705,7 @@ pub fn alter_table(
                 old_name,
                 new_name,
                 None,
+                &[],
                 None,
                 None,
                 None,
@@ -1695,7 +1700,7 @@ fn add_column(
         info.max_col_id,
         insert_at as i32,
         column.name.clone(),
-        field_type_from_name(&column.type_name)?,
+        field_type_from_name_with_binary(&column.type_name, &column.binary_literal_members)?,
     );
     // Column charset/collation behave like `CREATE TABLE`: an explicit charset
     // pins its default collation, otherwise the table's charset is inherited.
@@ -2883,6 +2888,7 @@ fn change_column(
     old_name: &str,
     new_name: &str,
     type_name: Option<&str>,
+    binary_literal_members: &[bool],
     default: Option<&sealdb_parser::ast::ColumnDefault>,
     generated: Option<&GeneratedColumn>,
     auto_random: Option<u32>,
@@ -2943,7 +2949,7 @@ fn change_column(
         ));
     }
     let mut new_ft = match type_name {
-        Some(name) => field_type_from_name(name)?,
+        Some(name) => field_type_from_name_with_binary(name, binary_literal_members)?,
         None => info.columns[pos].field_type.clone(),
     };
     match not_null {

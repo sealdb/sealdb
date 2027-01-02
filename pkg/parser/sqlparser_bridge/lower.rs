@@ -7,7 +7,7 @@ use super::dialect::{
     rewrite_misc_allowlist, rewrite_prepare_from_statements, rewrite_role_grants,
     rewrite_update_comma_join, rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
 };
-pub use super::dialect::{AdminOp, AdminReloadKind, BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
+pub use super::dialect::{AdminOp, AdminReloadKind, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
     AlterSequenceStmt, AlterTableSpec, AlterTableStmt, ColumnDef, ColumnDefault, ColumnPosition,
     CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt, CreateTableStmt, CreateViewStmt,
@@ -83,6 +83,10 @@ pub struct ParseContext {
     index_options_cursor: Cell<usize>,
     /// Flags for an inline column-level `PRIMARY KEY` definition.
     inline_primary_key: Cell<InlinePrimaryKeyOverride>,
+    /// Per-statement `ENUM`/`SET` member binary-literal flags consumed as each
+    /// column type lowers.
+    enum_set_binary_members: RefCell<Vec<Vec<bool>>>,
+    enum_set_binary_cursor: Cell<usize>,
 }
 
 impl ParseContext {
@@ -194,6 +198,23 @@ impl ParseContext {
         self.inline_primary_key.get()
     }
 
+    /// Install the `ENUM`/`SET` member binary-literal flags for one statement.
+    fn set_enum_set_binary_members(&self, members: Vec<Vec<bool>>) {
+        *self.enum_set_binary_members.borrow_mut() = members;
+        self.enum_set_binary_cursor.set(0);
+    }
+
+    /// Consume the binary-literal flags of the next `ENUM`/`SET` column type.
+    fn take_enum_set_binary_members(&self) -> Vec<bool> {
+        let index = self.enum_set_binary_cursor.get();
+        self.enum_set_binary_cursor.set(index + 1);
+        self.enum_set_binary_members
+            .borrow()
+            .get(index)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Clear per-statement slots at the start of a parse. The caller-supplied
     /// projection text source is preserved.
     fn reset_pending(&self) {
@@ -201,6 +222,8 @@ impl ParseContext {
         self.index_options_cursor.set(0);
         self.inline_primary_key
             .set(InlinePrimaryKeyOverride::default());
+        self.enum_set_binary_members.borrow_mut().clear();
+        self.enum_set_binary_cursor.set(0);
         self.pending_shard_row_id_bits.set(None);
         self.pending_pre_split_regions.set(None);
         *self.pending_auto_id_cache.borrow_mut() = None;
@@ -760,6 +783,10 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     }
     let inline_primary_key_ops: HashMap<usize, InlinePrimaryKeyOverride> =
         parsed.inline_primary_key_overrides.into_iter().collect();
+    let mut enum_set_binary_ops: HashMap<usize, Vec<Vec<bool>>> = HashMap::new();
+    for (stmt_idx, flags) in parsed.enum_set_binary_overrides {
+        enum_set_binary_ops.entry(stmt_idx).or_default().push(flags);
+    }
     let mut lock_of_ops: HashMap<usize, Vec<Option<Vec<String>>>> = HashMap::new();
     for (stmt_idx, clause_idx, override_targets) in parsed.lock_of_overrides {
         let entry = lock_of_ops.entry(stmt_idx).or_default();
@@ -784,6 +811,9 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
                 .get(&stmt_index)
                 .copied()
                 .unwrap_or_default(),
+        );
+        ctx.set_enum_set_binary_members(
+            enum_set_binary_ops.remove(&stmt_index).unwrap_or_default(),
         );
         let mut lowered = lower_statement(stmt, ctx)?;
         if let Statement::CreateIndex(create) = &mut lowered
@@ -9058,6 +9088,21 @@ fn lower_auto_increment(options: &[sqlparser::ast::ColumnOptionDef]) -> bool {
     })
 }
 
+fn lower_data_type(
+    data_type: &sqlparser::ast::DataType,
+    ctx: &ParseContext,
+) -> (String, Vec<bool>) {
+    let binary = if matches!(
+        data_type,
+        sqlparser::ast::DataType::Enum(..) | sqlparser::ast::DataType::Set(..)
+    ) {
+        ctx.take_enum_set_binary_members()
+    } else {
+        Vec::new()
+    };
+    (data_type.to_string(), binary)
+}
+
 fn lower_create_table(create: &CreateTable, ctx: &ParseContext) -> Result<Statement> {
     // LIKE / AS SELECT. TEMPORARY tables are session-local (handled by the
     // session, not the persisted DDL path).
@@ -9086,9 +9131,11 @@ fn lower_create_table(create: &CreateTable, ctx: &ParseContext) -> Result<Statem
     let mut col_primary: Option<String> = None;
     let inline_pk = ctx.inline_primary_key();
     for col in &create.columns {
+        let (type_name, binary_literal_members) = lower_data_type(&col.data_type, ctx);
         cols.push(ColumnDef {
             name: col.name.value.clone(),
-            type_name: col.data_type.to_string(),
+            type_name,
+            binary_literal_members,
             default: lower_column_default(&col.name.value, &col.options, ctx)?,
             generated: lower_generated_column(&col.options, ctx)?,
             auto_increment: lower_auto_increment(&col.options),
@@ -11330,11 +11377,13 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
             let name = column_def.name.value.clone();
             let if_not_exists = *if_not_exists;
             let default = lower_add_column_default(&name, &column_def.options, ctx)?;
+            let (type_name, binary_literal_members) = lower_data_type(&column_def.data_type, ctx);
             Ok(AlterTableSpec::AddColumn {
                 if_not_exists,
                 column: ColumnDef {
                     name,
-                    type_name: column_def.data_type.to_string(),
+                    type_name,
+                    binary_literal_members,
                     default,
                     generated: lower_generated_column(&column_def.options, ctx)?,
                     auto_increment: lower_auto_increment(&column_def.options),
@@ -11435,10 +11484,12 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
             if has_other_options {
                 return Err(Error::unsupported("CHANGE COLUMN option"));
             }
+            let (type_name, binary_literal_members) = lower_data_type(data_type, ctx);
             Ok(AlterTableSpec::ChangeColumn {
                 old_name: old_name.value.clone(),
                 new_name: new_name.value.clone(),
-                type_name: data_type.to_string(),
+                type_name,
+                binary_literal_members,
                 default: lower_column_option_default(&new_name.value, options, ctx)?,
                 generated: lower_column_option_generated(options, ctx)?,
                 auto_random: lower_column_option_auto_random(options),
@@ -11503,9 +11554,11 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
                 }
                 return Err(Error::unsupported("MODIFY COLUMN option"));
             }
+            let (type_name, binary_literal_members) = lower_data_type(data_type, ctx);
             Ok(AlterTableSpec::ModifyColumn {
                 name: col_name.value.clone(),
-                type_name: data_type.to_string(),
+                type_name,
+                binary_literal_members,
                 default: lower_column_option_default(&col_name.value, options, ctx)?,
                 generated: lower_column_option_generated(options, ctx)?,
                 auto_random: lower_column_option_auto_random(options),
@@ -13982,7 +14035,22 @@ mod token_normalization_tests {
                 panic!("expected CREATE TABLE");
             };
             assert_eq!(l.cols[0].type_name, r.cols[0].type_name, "{bit}");
+            assert!(!l.cols[0].type_name.contains('\u{E000}'), "{bit}");
+            assert_eq!(l.cols[0].binary_literal_members, vec![true], "{bit}");
+            assert_eq!(r.cols[0].binary_literal_members, vec![true], "{bit}");
         }
+
+        // Structured flags distinguish binary members from their byte-identical
+        // string spelling without embedding a synthetic marker in type_name.
+        let stmts =
+            parse_sql("CREATE TABLE t (a ENUM(0x61, 'b'), b INT, c SET(b'1', 'x'))").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.cols[0].binary_literal_members, vec![true, false]);
+        assert!(create.cols[1].binary_literal_members.is_empty());
+        assert_eq!(create.cols[2].binary_literal_members, vec![true, false]);
+        assert!(!create.cols[2].type_name.contains('\u{E000}'));
 
         // A single-quoted member keeps embedded double quotes.
         let stmts = parse_sql(r#"CREATE TABLE t (a ENUM('"q"'))"#).unwrap();
@@ -14000,6 +14068,52 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"ENUM(\"a\")".to_vec()));
+    }
+
+    #[test]
+    fn enum_set_binary_members_align_across_statements() {
+        let stmts = parse_sql(
+            "CREATE TABLE t (a ENUM(0x61));\n\
+             CREATE TABLE u (x INT, y SET(0x62, 'z'));\n\
+             ALTER TABLE t ADD COLUMN b ENUM(0x63), MODIFY COLUMN a SET(0x64, 'w');\n\
+             ALTER TABLE t CHANGE COLUMN a b ENUM(0x65);",
+        )
+        .unwrap();
+        let Statement::CreateTable(t) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(t.cols[0].binary_literal_members, vec![true]);
+        let Statement::CreateTable(u) = &stmts[1] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert!(u.cols[0].binary_literal_members.is_empty());
+        assert_eq!(u.cols[1].binary_literal_members, vec![true, false]);
+        let Statement::AlterTable(alter) = &stmts[2] else {
+            panic!("expected ALTER TABLE");
+        };
+        let AlterTableSpec::AddColumn { column, .. } = &alter.specs[0] else {
+            panic!("expected ADD COLUMN");
+        };
+        assert_eq!(column.binary_literal_members, vec![true]);
+        let AlterTableSpec::ModifyColumn {
+            binary_literal_members,
+            ..
+        } = &alter.specs[1]
+        else {
+            panic!("expected MODIFY COLUMN");
+        };
+        assert_eq!(binary_literal_members, &vec![true, false]);
+        let Statement::AlterTable(change) = &stmts[3] else {
+            panic!("expected ALTER TABLE");
+        };
+        let AlterTableSpec::ChangeColumn {
+            binary_literal_members,
+            ..
+        } = &change.specs[0]
+        else {
+            panic!("expected CHANGE COLUMN");
+        };
+        assert_eq!(binary_literal_members, &vec![true]);
     }
 
     #[test]

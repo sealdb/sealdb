@@ -194,6 +194,10 @@ impl ColumnDefault {
 pub struct ColumnDef {
     pub name: String,
     pub type_name: String,
+    /// Per-member binary-literal flags for `ENUM`/`SET` column types; the
+    /// member labels keep their raw bytes until DDL decodes them from the
+    /// column charset.
+    pub binary_literal_members: Vec<bool>,
     /// `DEFAULT <expr>` kept as restored SQL text (evaluated on insert /
     /// `ALTER TABLE ADD COLUMN` backfill).
     pub default: Option<ColumnDefault>,
@@ -1183,6 +1187,8 @@ pub enum AlterTableSpec {
         old_name: String,
         new_name: String,
         type_name: String,
+        /// Per-member binary-literal flags for `ENUM`/`SET` types.
+        binary_literal_members: Vec<bool>,
         /// `DEFAULT <expr>` given with the new definition.
         default: Option<ColumnDefault>,
         /// `GENERATED ALWAYS AS (expr)` given with the new definition.
@@ -1209,6 +1215,8 @@ pub enum AlterTableSpec {
     ModifyColumn {
         name: String,
         type_name: String,
+        /// Per-member binary-literal flags for `ENUM`/`SET` types.
+        binary_literal_members: Vec<bool>,
         /// `DEFAULT <expr>` given with the new definition.
         default: Option<ColumnDefault>,
         /// `GENERATED ALWAYS AS (expr)` given with the new definition.
@@ -1440,6 +1448,7 @@ impl AlterTableSpec {
                 old_name,
                 new_name,
                 type_name,
+                binary_literal_members: _,
                 default,
                 generated,
                 auto_random,
@@ -1510,6 +1519,7 @@ impl AlterTableSpec {
             AlterTableSpec::ModifyColumn {
                 name,
                 type_name,
+                binary_literal_members: _,
                 default,
                 generated,
                 auto_random,

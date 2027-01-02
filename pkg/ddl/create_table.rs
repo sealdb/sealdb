@@ -2185,7 +2185,7 @@ pub fn build_table_info_with_defaults(
             (offset as i64) + 1,
             offset as i32,
             col.name.clone(),
-            field_type_from_name(&col.type_name)?,
+            field_type_from_name_with_binary(&col.type_name, &col.binary_literal_members)?,
         );
         // Column charset/collation (TiDB `FieldType.Charset/Collate`): a charset
         // option pins its default binary collation unless COLLATE names one.
@@ -3594,6 +3594,7 @@ fn push_select_column(
     cols.push(ColumnDef {
         name: name.to_string(),
         type_name,
+        binary_literal_members: Vec::new(),
         default: None,
         generated: None,
         auto_increment: false,
@@ -3884,6 +3885,13 @@ fn is_star_expr(expr: &ExprNode) -> bool {
 }
 
 pub(crate) fn field_type_from_name(type_name: &str) -> Result<FieldType> {
+    field_type_from_name_with_binary(type_name, &[])
+}
+
+pub(crate) fn field_type_from_name_with_binary(
+    type_name: &str,
+    binary_literal_members: &[bool],
+) -> Result<FieldType> {
     let upper = type_name.to_ascii_uppercase();
     let (base, rest) = split_type(&upper);
     let unsigned = rest.contains("UNSIGNED") || base.ends_with("UNSIGNED");
@@ -3994,7 +4002,7 @@ pub(crate) fn field_type_from_name(type_name: &str) -> Result<FieldType> {
         // ENUM/SET store their member labels as text; comparisons keep the
         // label until numeric-vs-enum coercion lands (TiDB numeric path).
         "ENUM" => {
-            let (elems, binary) = parse_elems_with_binary(type_name)?;
+            let (elems, binary) = parse_enum_set_elems(type_name, binary_literal_members)?;
             FieldType {
                 tp: TYPE_ENUM,
                 flen: -1,
@@ -4004,7 +4012,7 @@ pub(crate) fn field_type_from_name(type_name: &str) -> Result<FieldType> {
             }
         }
         "SET" => {
-            let (elems, binary) = parse_elems_with_binary(type_name)?;
+            let (elems, binary) = parse_enum_set_elems(type_name, binary_literal_members)?;
             FieldType {
                 tp: TYPE_SET,
                 flen: -1,
@@ -4253,7 +4261,10 @@ pub(crate) fn validate_enum_set_members(col_name: &str, ft: &FieldType) -> Resul
 /// Members rewritten from binary literals (`0xBAEC`, `b'101'`) keep their raw
 /// bytes as Latin-1 characters and are flagged for
 /// `decode_enum_set_binary_literals`; TiDB `FieldType.ElemIsBinaryLit`.
-fn parse_elems_with_binary(type_name: &str) -> Result<(Vec<String>, Vec<bool>)> {
+fn parse_enum_set_elems(
+    type_name: &str,
+    binary_literal_members: &[bool],
+) -> Result<(Vec<String>, Vec<bool>)> {
     let start = type_name
         .find('(')
         .ok_or_else(|| Error::unsupported(format!("column type {type_name}")))?;
@@ -4283,10 +4294,15 @@ fn parse_elems_with_binary(type_name: &str) -> Result<(Vec<String>, Vec<bool>)> 
             if raw.is_empty() {
                 continue;
             }
-            let (member, is_binary) = match raw_bytes(raw) {
+            let (member, detected_binary) = match raw_bytes(raw) {
                 Some(bytes) => (latin1_string(&bytes), true),
                 None => (raw.to_string(), false),
             };
+            let is_binary = binary_literal_members
+                .get(out.len())
+                .copied()
+                .unwrap_or(false)
+                || detected_binary;
             out.push(member);
             binary.push(is_binary);
             continue;
@@ -4313,11 +4329,11 @@ fn parse_elems_with_binary(type_name: &str) -> Result<(Vec<String>, Vec<bool>)> 
                 Some(c) => member.push(c),
             }
         }
-        let is_binary =
-            member.starts_with(sealdb_parser::sqlparser_bridge::lower::BINARY_ELEM_MARKER);
-        if is_binary {
-            member.remove(0);
-        } else {
+        let is_binary = binary_literal_members
+            .get(out.len())
+            .copied()
+            .unwrap_or(false);
+        if !is_binary {
             // MySQL strips trailing spaces from ENUM/SET member values.
             while member.ends_with(' ') {
                 member.pop();

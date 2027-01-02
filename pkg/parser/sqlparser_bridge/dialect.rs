@@ -2030,107 +2030,303 @@ fn normalize_comment_double_quotes_tokens(tokens: Vec<TokenWithSpan>) -> Vec<Tok
     out
 }
 
-/// Leading marker of an ENUM/SET member rewritten from a binary literal
-/// (`0xBAEC`, `b'101'`). The member's quoted literal holds the raw bytes as
-/// Latin-1 characters; `ddl` decodes them from the column charset to UTF-8
-/// (TiDB `decodeEnumSetBinaryLiteralToUTF8`) and drops the marker. The marker
-/// is private-use and cannot collide with a byte (all bytes are ≤ `U+00FF`).
-pub const BINARY_ELEM_MARKER: char = '\u{E000}';
+/// Structured binary-literal flags for `ENUM`/`SET` column types, keyed by
+/// statement ordinal and type occurrence order (one flag per member).
+pub(crate) type EnumSetBinaryOverrides = Vec<(usize, Vec<bool>)>;
 
 /// `ENUM("a", "b")` / `SET(b'101', 0x61)`: MySQL accepts double-quoted string
 /// members and bit/hex literals as byte sequences, while sqlparser's type
-/// grammar only takes string literals there.
-fn normalize_enum_set_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// grammar only takes string literals there. Binary members are rewritten to
+/// their raw-byte Latin-1 spelling so the lowered type keeps the existing
+/// column-charset decoding, while their flags are recorded separately instead
+/// of prefixing the literal with a synthetic marker.
+fn normalize_enum_set_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, EnumSetBinaryOverrides) {
+    let mut overrides = Vec::new();
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0usize;
+    let mut stmt_index = 0usize;
+    let mut at_statement_start = true;
     while i < tokens.len() {
         let token = &tokens[i];
-        if token_is_unquoted_word(&token.token, "ENUM")
-            || token_is_unquoted_word(&token.token, "SET")
-        {
-            let open = next_non_trivia_token(&tokens, i + 1);
-            if matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen))
-                && let Some(close) = matching_token_paren(&tokens, open)
-            {
-                out.extend(tokens[i..=open].iter().cloned());
-                out.extend(rewrite_enum_set_member_tokens(&tokens[open + 1..close]));
-                out.push(tokens[close].clone());
-                i = close + 1;
-                continue;
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            let current = stmt_index;
+            stmt_index += 1;
+            let end = statement_end_token(&tokens, i);
+            let positions = enum_set_type_positions(&tokens, i, end);
+            let mut next_pos = 0usize;
+            let mut j = i;
+            while j < end {
+                if let Some(&(type_idx, open, close)) = positions.get(next_pos)
+                    && type_idx == j
+                {
+                    out.extend_from_slice(&tokens[j..=open]);
+                    let (members, flags) = rewrite_enum_set_member_tokens(&tokens[open + 1..close]);
+                    out.extend(members);
+                    out.push(tokens[close].clone());
+                    overrides.push((current, flags));
+                    next_pos += 1;
+                    j = close + 1;
+                    continue;
+                }
+                out.push(tokens[j].clone());
+                j += 1;
             }
+            i = end;
+            continue;
         }
         out.push(token.clone());
         i += 1;
     }
-    out
+    (out, overrides)
 }
 
-fn rewrite_enum_set_member_tokens(tokens: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// `(type_idx, open_paren, close_paren)` of each `ENUM`/`SET` column type in
+/// one statement, in token order.
+fn enum_set_type_positions(
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize, usize)> {
+    if token_is_unquoted_word(&tokens[start].token, "CREATE")
+        && let Some(open) = create_table_affinity_open(tokens, start)
+        && let Some(close) = matching_token_paren(tokens, open)
+    {
+        let mut positions = Vec::new();
+        let mut item_start = open + 1;
+        let mut depth = 0i32;
+        let mut j = open + 1;
+        while j < close {
+            match &tokens[j].token {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    if depth > 0 {
+                        depth -= 1;
+                    }
+                }
+                Token::Comma if depth == 0 => {
+                    if !create_table_item_is_index(tokens, item_start, j)
+                        && let Some(position) = first_enum_set_type_in_range(tokens, item_start, j)
+                    {
+                        positions.push(position);
+                    }
+                    item_start = j + 1;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if item_start < close
+            && !create_table_item_is_index(tokens, item_start, close)
+            && let Some(position) = first_enum_set_type_in_range(tokens, item_start, close)
+        {
+            positions.push(position);
+        }
+        return positions;
+    }
+    if token_is_unquoted_word(&tokens[start].token, "ALTER")
+        && is_alter_table_statement_tokens(tokens, start)
+    {
+        let Some(body_start) = alter_table_body_start_token(tokens, start) else {
+            return Vec::new();
+        };
+        let body_start = body_start.min(end);
+        let mut positions = Vec::new();
+        let mut item_start = body_start;
+        let mut depth = 0i32;
+        let mut j = body_start;
+        while j < end {
+            match &tokens[j].token {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    if depth > 0 {
+                        depth -= 1;
+                    }
+                }
+                Token::Comma if depth == 0 => {
+                    if alter_column_spec_may_have_type(tokens, item_start, j)
+                        && let Some(position) = first_enum_set_type_in_range(tokens, item_start, j)
+                    {
+                        positions.push(position);
+                    }
+                    item_start = j + 1;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        if item_start < end
+            && alter_column_spec_may_have_type(tokens, item_start, end)
+            && let Some(position) = first_enum_set_type_in_range(tokens, item_start, end)
+        {
+            positions.push(position);
+        }
+        return positions;
+    }
+    Vec::new()
+}
+
+fn alter_column_spec_may_have_type(tokens: &[TokenWithSpan], start: usize, end: usize) -> bool {
+    tokens[start..end]
+        .iter()
+        .find(|token| !matches!(token.token, Token::Whitespace(_)))
+        .is_some_and(|token| {
+            ["ADD", "CHANGE", "MODIFY"]
+                .iter()
+                .any(|word| token_is_unquoted_word(&token.token, word))
+        })
+}
+
+fn first_enum_set_type_in_range(
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize, usize)> {
+    let mut depth = 0i32;
+    let mut i = start;
+    while i < end {
+        match &tokens[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            _ if depth == 0
+                && (token_is_unquoted_word(&tokens[i].token, "ENUM")
+                    || token_is_unquoted_word(&tokens[i].token, "SET")) =>
+            {
+                let open = next_non_trivia_token(tokens, i + 1);
+                if open < end
+                    && matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen))
+                    && let Some(close) = matching_token_paren(tokens, open)
+                    && close < end
+                {
+                    return Some((i, open, close));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rewrite_enum_set_member_tokens(tokens: &[TokenWithSpan]) -> (Vec<TokenWithSpan>, Vec<bool>) {
     let mut out = Vec::with_capacity(tokens.len());
+    let mut flags = Vec::new();
     let mut i = 0usize;
+    let mut segment_has_member = false;
+    let mut segment_binary = false;
+    let mut depth = 0i32;
     while i < tokens.len() {
         let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::Comma) && depth == 0 {
+            if segment_has_member {
+                flags.push(segment_binary);
+            }
+            segment_has_member = false;
+            segment_binary = false;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
         match &token.token {
-            Token::DoubleQuotedString(value) => {
-                out.push(TokenWithSpan {
-                    token: Token::SingleQuotedString(value.clone()),
-                    span: token.span,
-                });
-                i += 1;
-            }
-            Token::SingleQuotedByteStringLiteral(bits)
-            | Token::DoubleQuotedByteStringLiteral(bits) => {
-                if let Some(literal) = bit_literal_member(bits) {
-                    out.push(TokenWithSpan {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        segment_has_member = true;
+        let (rewritten, is_binary) = rewrite_enum_set_member_token(tokens, i, token);
+        segment_binary |= is_binary;
+        out.push(rewritten);
+        i += 1;
+    }
+    if segment_has_member {
+        flags.push(segment_binary);
+    }
+    (out, flags)
+}
+
+fn rewrite_enum_set_member_token(
+    tokens: &[TokenWithSpan],
+    i: usize,
+    token: &TokenWithSpan,
+) -> (TokenWithSpan, bool) {
+    match &token.token {
+        Token::DoubleQuotedString(value) => (
+            TokenWithSpan {
+                token: Token::SingleQuotedString(value.clone()),
+                span: token.span,
+            },
+            false,
+        ),
+        Token::SingleQuotedByteStringLiteral(bits) | Token::DoubleQuotedByteStringLiteral(bits) => {
+            match bit_literal_member(bits) {
+                Some(literal) => (
+                    TokenWithSpan {
                         token: Token::SingleQuotedString(literal),
                         span: token.span,
-                    });
-                } else {
-                    out.push(token.clone());
-                }
-                i += 1;
-            }
-            Token::HexStringLiteral(hex) => {
-                let width = token
-                    .span
-                    .end
-                    .column
-                    .saturating_sub(token.span.start.column);
-                let zero_x_prefixed = width == hex.chars().count() as u64 + 2;
-                let attached_ident = zero_x_prefixed
-                    && tokens.get(i + 1).is_some_and(|next| {
-                        token_is_attached(token, next)
-                            && matches!(next.token, Token::Word(_) | Token::Number(..))
-                    });
-                if !attached_ident && let Some(literal) = hex_literal_member(hex) {
-                    out.push(TokenWithSpan {
-                        token: Token::SingleQuotedString(literal),
-                        span: token.span,
-                    });
-                } else {
-                    out.push(token.clone());
-                }
-                i += 1;
-            }
-            // `0b101` / `0X61` tokenize as a single numeric-prefixed word.
-            Token::Word(word) if word.quote_style.is_none() => {
-                let literal = zero_prefixed_text(&word.value);
-                match literal {
-                    Some(literal) => out.push(TokenWithSpan {
-                        token: Token::SingleQuotedString(literal),
-                        span: token.span,
-                    }),
-                    None => out.push(token.clone()),
-                }
-                i += 1;
-            }
-            _ => {
-                out.push(token.clone());
-                i += 1;
+                    },
+                    true,
+                ),
+                None => (token.clone(), false),
             }
         }
+        Token::HexStringLiteral(hex) => {
+            let width = token
+                .span
+                .end
+                .column
+                .saturating_sub(token.span.start.column);
+            let zero_x_prefixed = width == hex.chars().count() as u64 + 2;
+            let attached_ident = zero_x_prefixed
+                && tokens.get(i + 1).is_some_and(|next| {
+                    token_is_attached(token, next)
+                        && matches!(next.token, Token::Word(_) | Token::Number(..))
+                });
+            match (!attached_ident).then(|| hex_literal_member(hex)).flatten() {
+                Some(literal) => (
+                    TokenWithSpan {
+                        token: Token::SingleQuotedString(literal),
+                        span: token.span,
+                    },
+                    true,
+                ),
+                None => (token.clone(), false),
+            }
+        }
+        // `0b101` / `0X61` tokenize as a single numeric-prefixed word.
+        Token::Word(word) if word.quote_style.is_none() => match zero_prefixed_text(&word.value) {
+            Some(literal) => (
+                TokenWithSpan {
+                    token: Token::SingleQuotedString(literal),
+                    span: token.span,
+                },
+                true,
+            ),
+            None => (token.clone(), false),
+        },
+        _ => (token.clone(), false),
     }
-    out
 }
 
 /// Whether `next` begins exactly where `token` ends (no whitespace between).
@@ -2168,8 +2364,7 @@ fn hex_literal_member(hex: &str) -> Option<String> {
     hex_member_bytes(hex)
 }
 
-/// `b'10101'` → a quoted literal of the binary bytes, prefixed with
-/// [`BINARY_ELEM_MARKER`].
+/// `b'10101'` → a quoted literal of the binary bytes.
 fn bit_member_bytes(bits: &str) -> Option<String> {
     let bit_len = bits.len();
     let byte_len = bit_len.div_ceil(8).max(1);
@@ -2183,8 +2378,7 @@ fn bit_member_bytes(bits: &str) -> Option<String> {
     Some(binary_member_literal(value, byte_len))
 }
 
-/// `0x61` / `X'61'` → a quoted literal of the hex digits' bytes, prefixed with
-/// [`BINARY_ELEM_MARKER`].
+/// `0x61` / `X'61'` → a quoted literal of the hex digits' bytes.
 fn hex_member_bytes(hex: &str) -> Option<String> {
     if !hex.len().is_multiple_of(2) {
         return None;
@@ -2197,8 +2391,7 @@ fn hex_member_bytes(hex: &str) -> Option<String> {
             u8::from_str_radix(text, 16).ok()
         })
         .collect::<Option<_>>()?;
-    let mut out = String::with_capacity(bytes.len() + 1);
-    out.push(BINARY_ELEM_MARKER);
+    let mut out = String::with_capacity(bytes.len());
     for byte in bytes {
         out.push(byte as char);
     }
@@ -2206,8 +2399,7 @@ fn hex_member_bytes(hex: &str) -> Option<String> {
 }
 
 fn binary_member_literal(value: u128, byte_len: usize) -> String {
-    let mut out = String::with_capacity(byte_len + 1);
-    out.push(BINARY_ELEM_MARKER);
+    let mut out = String::with_capacity(byte_len);
     for index in (0..byte_len).rev() {
         let byte = (value >> (index * 8)) as u8;
         out.push(byte as char);
@@ -13633,6 +13825,9 @@ pub(crate) struct ParsedStatements {
     /// Structured flags for inline column-level `PRIMARY KEY` definitions,
     /// keyed by statement ordinal.
     pub inline_primary_key_overrides: InlinePrimaryKeyOverrides,
+    /// Structured binary-literal flags for `ENUM`/`SET` column types keyed by
+    /// statement ordinal.
+    pub enum_set_binary_overrides: EnumSetBinaryOverrides,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -13703,7 +13898,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let (tokens, hypo_overrides, create_index_hypo) = normalize_hypo_ddl_tokens(tokens);
     alter_spec_overrides.extend(hypo_overrides);
     let tokens = normalize_comment_double_quotes_tokens(tokens);
-    let tokens = normalize_enum_set_tokens(tokens);
+    let (tokens, enum_set_binary_overrides) = normalize_enum_set_tokens(tokens);
     let tokens = normalize_insert_partition_columns_tokens(tokens);
     let tokens = normalize_create_database_placement_tokens(tokens);
     let tokens = normalize_qualified_column_names_tokens(tokens);
@@ -13759,6 +13954,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         create_index_hypo,
         index_options_overrides,
         inline_primary_key_overrides,
+        enum_set_binary_overrides,
     })
 }
 
