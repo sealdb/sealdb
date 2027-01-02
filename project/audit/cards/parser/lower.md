@@ -929,3 +929,12 @@
   - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_create_table_ttl` 调用与导入，改为消费 `parsed.ttls` 并在解析失败路径检查 `parsed.ttl_error`；既有 `create_table_ttl_rewrites_at_token_level` 单测（多语句、重复选项取末次、临时表/无 TTL 配置错误、字符串内不误改）保持通过。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（187 passed）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余 `rewrite_*` 独立重分词预解析改写（`update_comma_join`/`admin_show_ddl`/`create_table_partitions`/`alter_partitions`/`grant_auth_suffix`/`role_grants`/`user_ddl`/`binding_ddl`/`misc_allowlist`）、派生表/集合运算内部名称与内部函数注册表、会话态线程局部广播与 34k 行单体仍 open。
+
+## 93. 修复记录（2027-01-02，AU-025 部分：misc allowlist 语句独立重分词改写迁入单次 token 流水线）
+
+- **问题**：`rewrite_misc_allowlist` 作为独立重分词改写器位于 `lower.rs` 预解析阶段，为处理 sqlparser 不解析的语句级杂项命令（`DO`/`SHUTDOWN`/`OPTIMIZE`/`LOCK TABLES`/`ADMIN CLEANUP TABLE LOCK`/`SET PASSWORD` 等）再次对整条 SQL 分词、按字节偏移将匹配语句替换为 `SHOW TABLES` 占位文本并拼回字符串。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：删除 `rewrite_misc_allowlist`，新增 token 流水线首步 `normalize_misc_allowlist_tokens(sql, tokens)`：在原始 token 流上按语句起始分派 `misc_dispatch`，命中时以 `SHOW TABLES` token 占位符替换该语句已消费部分 token（保留尾部 token），错误与结构化语句分别通过新增 `ParsedStatements.misc_error` / `ParsedStatements.misc_ops` 返回（按语句序号回填）。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_misc_allowlist` 调用与导入，改为消费 `parsed.misc_ops` 并在解析失败路径检查 `parsed.misc_error`；既有 `misc_allowlist_normalizes_at_token_level` 与相关 admin/misc 单测保持通过。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（187 passed）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余 `rewrite_*` 独立重分词预解析改写（`update_comma_join`/`admin_show_ddl`/`create_table_partitions`/`alter_partitions`/`grant_auth_suffix`/`role_grants`/`user_ddl`/`binding_ddl`）、派生表/集合运算内部名称与内部函数注册表、会话态线程局部广播与 34k 行单体仍 open。

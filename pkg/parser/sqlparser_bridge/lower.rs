@@ -3,9 +3,8 @@ use super::dialect::{
     DML_IGNORE_HINT, IndexOptionsOverride, InlinePrimaryKeyOverride, SYNTAX_ERROR_PREFIX,
     SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements,
     rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
-    rewrite_create_table_partitions, rewrite_grant_auth_suffix, rewrite_misc_allowlist,
-    rewrite_role_grants, rewrite_update_comma_join, rewrite_user_ddl, starts_statement,
-    tidb_syntax_error_at,
+    rewrite_create_table_partitions, rewrite_grant_auth_suffix, rewrite_role_grants,
+    rewrite_update_comma_join, rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
 };
 pub use super::dialect::{AdminOp, AdminReloadKind, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -692,7 +691,8 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // sqlparser rejects TiDB `CREATE/DROP/SET BINDING`.
     let (rewritten, binding_ops) = rewrite_binding_ddl(&rewritten)?;
     // sqlparser rejects MySQL `DO` / `SET PASSWORD` / `SHUTDOWN` / `ALTER DATABASE … CHARSET`.
-    let (rewritten, misc_ops) = rewrite_misc_allowlist(&rewritten)?;
+    // These statement-initial commands are normalized on the token stream in
+    // `dialect.rs`.
     // sqlparser comments on but does not capture MySQL `WITH [CASCADED|LOCAL] CHECK OPTION`.
     // TiDB parses a per-arm `LIMIT` before `UNION` and rejects it with 1221.
     reject_union_arm_limit(&rewritten)?;
@@ -703,6 +703,9 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
         return Err(err);
     }
     if let Some(err) = parsed.ttl_error {
+        return Err(err);
+    }
+    if let Some(err) = parsed.misc_error {
         return Err(err);
     }
     if let Some(err) = parsed.load_data_error {
@@ -751,7 +754,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let mut grant_suffix_ops = grant_suffix_ops.into_iter();
     let mut analyze_extras = parsed.analyze_extras.into_iter();
     let mut binding_ops: HashMap<usize, BindingDdlExtra> = binding_ops.into_iter().collect();
-    let mut misc_ops: HashMap<usize, Statement> = misc_ops.into_iter().collect();
+    let mut misc_ops: HashMap<usize, Statement> = parsed.misc_ops.into_iter().collect();
     let mut seq_extras: HashMap<usize, SequenceDdlExtra> =
         parsed.sequence_ddl_extras.into_iter().collect();
     let mut load_extras = parsed

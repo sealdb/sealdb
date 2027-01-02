@@ -11429,32 +11429,34 @@ pub(crate) fn rewrite_admin_show_ddl(sql: &str) -> Result<(String, AdminDdlExtra
 /// commands (`DO`, `SHUTDOWN`, `OPTIMIZE`, `LOCK TABLES`, …). Normalized on the
 /// token stream; each matched statement is replaced by a plain `SHOW TABLES`
 /// stub and its structured statement is returned keyed by statement ordinal.
-pub(crate) fn rewrite_misc_allowlist(
+fn normalize_misc_allowlist_tokens(
     sql: &str,
-) -> Result<(String, Vec<(usize, SealdbStatement)>), Error> {
-    let dialect = TiDBDialect::new();
-    let Ok(tokens) = Tokenizer::new(&dialect, sql)
-        .with_unescape(true)
-        .tokenize_with_location()
-    else {
-        return Ok((sql.to_string(), Vec::new()));
-    };
-    let mut replacements: Vec<(usize, usize, usize, SealdbStatement)> = Vec::new();
+    tokens: Vec<TokenWithSpan>,
+) -> (
+    Vec<TokenWithSpan>,
+    Vec<(usize, SealdbStatement)>,
+    Option<Error>,
+) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut ops: Vec<(usize, SealdbStatement)> = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
     let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
             i += 1;
             continue;
         }
         if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
             at_statement_start = true;
             i += 1;
             continue;
         }
         if !at_statement_start {
+            out.push(token.clone());
             i += 1;
             continue;
         }
@@ -11462,6 +11464,7 @@ pub(crate) fn rewrite_misc_allowlist(
         let current_index = stmt_index;
         stmt_index += 1;
         if !matches!(token.token, Token::Word(_)) {
+            out.push(token.clone());
             i += 1;
             continue;
         }
@@ -11471,6 +11474,7 @@ pub(crate) fn rewrite_misc_allowlist(
             .map_or(tokens.len(), |rel| i + 1 + rel);
         let stmt = &tokens[i..stmt_end];
         let Some(stmt_start_offset) = location_byte_offset(sql, token.span.start) else {
+            out.push(token.clone());
             i += 1;
             continue;
         };
@@ -11480,10 +11484,17 @@ pub(crate) fn rewrite_misc_allowlist(
             Some(sql.len())
         };
         let Some(stmt_end_offset) = stmt_end_offset else {
+            out.push(token.clone());
             i += 1;
             continue;
         };
-        let handled = misc_dispatch(sql, stmt, stmt_start_offset, stmt_end_offset)?;
+        let handled = match misc_dispatch(sql, stmt, stmt_start_offset, stmt_end_offset) {
+            Ok(handled) => handled,
+            Err(err) => {
+                out.extend_from_slice(&tokens[i..]);
+                return (out, ops, Some(err));
+            }
+        };
         if let Some((statement, consumed_end)) = handled {
             let consumed_end = consumed_end.min(stmt.len());
             let end_offset = if consumed_end < stmt.len() {
@@ -11494,30 +11505,20 @@ pub(crate) fn rewrite_misc_allowlist(
             if let Some(end) = end_offset
                 && stmt_start_offset <= end
             {
-                replacements.push((current_index, stmt_start_offset, end, statement));
+                let span = tokens[i].span;
+                out.extend(show_tables_placeholder_tokens(span));
+                ops.push((current_index, statement));
+                out.extend_from_slice(&tokens[i + consumed_end..stmt_end]);
+            } else {
+                out.extend_from_slice(&tokens[i..stmt_end]);
             }
             i = stmt_end.max(i + 1);
         } else {
+            out.push(token.clone());
             i += 1;
         }
     }
-    if replacements.is_empty() {
-        return Ok((sql.to_string(), Vec::new()));
-    }
-    let mut out = String::with_capacity(sql.len());
-    let mut last = 0usize;
-    let mut ops = Vec::new();
-    for (ordinal, start, end, statement) in replacements {
-        if start < last || end > sql.len() || start > end {
-            continue;
-        }
-        ops.push((ordinal, statement));
-        out.push_str(&sql[last..start]);
-        out.push_str("SHOW TABLES");
-        last = end;
-    }
-    out.push_str(&sql[last..]);
-    Ok((out, ops))
+    (out, ops, None)
 }
 
 fn misc_take_ident(tokens: &[TokenWithSpan], start: usize) -> (String, usize) {
@@ -13822,6 +13823,10 @@ pub(crate) struct ParsedStatements {
     pub ttls: Vec<Option<TtlInfo>>,
     /// Invalid `TTL_ENABLE`/`TTL_JOB_INTERVAL`/temporary-table TTL config.
     pub ttl_error: Option<Error>,
+    /// Statement-initial misc allowlist statements keyed by statement ordinal.
+    pub misc_ops: Vec<(usize, SealdbStatement)>,
+    /// First error raised by the misc allowlist normalization.
+    pub misc_error: Option<Error>,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -13829,6 +13834,13 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = Tokenizer::new(&dialect, sql)
         .with_unescape(true)
         .tokenize_with_location()?;
+    let (tokens, misc_ops, misc_error) = normalize_misc_allowlist_tokens(sql, tokens);
+    if let Some(err) = misc_error {
+        return Ok(ParsedStatements {
+            misc_error: Some(err),
+            ..Default::default()
+        });
+    }
     let (tokens, prepares) = normalize_prepare_from_tokens(sql, tokens);
     let (tokens, ttls, ttl_error) = normalize_create_table_ttl_tokens(sql, tokens);
     if let Some(err) = ttl_error {
@@ -13960,6 +13972,8 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         prepares,
         ttls,
         ttl_error: None,
+        misc_ops,
+        misc_error: None,
     })
 }
 
