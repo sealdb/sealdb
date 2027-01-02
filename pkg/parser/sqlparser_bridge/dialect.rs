@@ -3333,36 +3333,228 @@ fn rewrite_hypo_create_index_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<Toke
     )
 }
 
-/// Marker smuggled through sqlparser's index `COMMENT` option to record a
-/// MySQL `INVISIBLE` index; sqlparser has no index visibility option.
-pub(crate) const INVISIBLE_INDEX_MARKER: &str = "sealdb_invisible_index";
+/// `(statement ordinal, index definition ordinal)` entries for MySQL
+/// `INVISIBLE` indexes, recorded out of band because sqlparser has no index
+/// visibility option.
+pub(crate) type InvisibleIndexOverrides = Vec<(usize, usize)>;
 
 /// MySQL index visibility (`VISIBLE`/`INVISIBLE`) is not modeled by
-/// sqlparser's index options: carry `INVISIBLE` on a `COMMENT` marker that
-/// lowering recovers, and drop `VISIBLE` (the default). `ALTER TABLE …
-/// ALTER INDEX idx [IN]VISIBLE` is already consumed by
-/// [`normalize_alter_spec_tokens`] before this pass runs.
-fn normalize_index_visibility_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// sqlparser's index options: drop the keyword tokens and record the
+/// `(statement, index definition)` ordinal of every `INVISIBLE` index for
+/// lowering (`VISIBLE` is the default). `ALTER TABLE … ALTER INDEX idx
+/// [IN]VISIBLE` is already consumed by [`normalize_alter_spec_tokens`] before
+/// this pass runs.
+fn normalize_index_visibility_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, InvisibleIndexOverrides) {
     let mut out = Vec::with_capacity(tokens.len());
-    for token in tokens {
-        if token_is_unquoted_word(&token.token, "INVISIBLE") {
-            let span = token.span;
-            out.push(space_token(span));
-            out.push(replacement_word("COMMENT", &token));
-            out.push(space_token(span));
-            out.push(TokenWithSpan {
-                token: Token::SingleQuotedString(INVISIBLE_INDEX_MARKER.to_string()),
-                span,
-            });
+    let mut overrides = Vec::new();
+    let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
             continue;
         }
-        if token_is_unquoted_word(&token.token, "VISIBLE") {
-            out.push(space_token(token.span));
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            i += 1;
             continue;
         }
-        out.push(token);
+        if at_statement_start {
+            at_statement_start = false;
+            let current_index = stmt_index;
+            stmt_index += 1;
+            let end = statement_end_token(&tokens, i);
+            let ranges = visibility_index_ranges(&tokens, i, end);
+            let mut range_pos = 0usize;
+            let mut j = i;
+            while j < end {
+                while range_pos < ranges.len() && ranges[range_pos].1 <= j {
+                    range_pos += 1;
+                }
+                let in_index =
+                    range_pos < ranges.len() && ranges[range_pos].0 <= j && j < ranges[range_pos].1;
+                let token = &tokens[j];
+                if token_is_unquoted_word(&token.token, "INVISIBLE") {
+                    if in_index && !overrides.contains(&(current_index, range_pos)) {
+                        overrides.push((current_index, range_pos));
+                    }
+                    out.push(space_token(token.span));
+                    j += 1;
+                    continue;
+                }
+                if token_is_unquoted_word(&token.token, "VISIBLE") {
+                    out.push(space_token(token.span));
+                    j += 1;
+                    continue;
+                }
+                out.push(token.clone());
+                j += 1;
+            }
+            i = end;
+            continue;
+        }
+        out.push(token.clone());
+        i += 1;
     }
-    out
+    (out, overrides)
+}
+
+fn next_non_trivia_token_before(
+    tokens: &[TokenWithSpan],
+    mut index: usize,
+    end: usize,
+) -> Option<usize> {
+    while index < end {
+        if !matches!(tokens[index].token, Token::Whitespace(_)) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Token ranges of the index-defining items in a statement, in source order;
+/// the range position is the index definition ordinal consumed while lowering.
+fn visibility_index_ranges(
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
+    if token_is_unquoted_word(&tokens[start].token, "CREATE")
+        && is_create_table_statement_tokens(tokens, start)
+    {
+        return create_table_index_item_ranges(tokens, start);
+    }
+    if token_is_unquoted_word(&tokens[start].token, "CREATE")
+        && is_create_index_statement_tokens(tokens, start)
+    {
+        return vec![(start, end)];
+    }
+    if token_is_unquoted_word(&tokens[start].token, "ALTER")
+        && is_alter_table_statement_tokens(tokens, start)
+    {
+        return alter_table_index_spec_ranges(tokens, start, end);
+    }
+    Vec::new()
+}
+
+fn create_table_index_item_ranges(tokens: &[TokenWithSpan], start: usize) -> Vec<(usize, usize)> {
+    let Some(open) = create_table_affinity_open(tokens, start) else {
+        return Vec::new();
+    };
+    let Some(close) = matching_token_paren(tokens, open) else {
+        return Vec::new();
+    };
+    let mut ranges = Vec::new();
+    let mut item_start = open + 1;
+    let mut depth = 0i32;
+    let mut j = open + 1;
+    while j < close {
+        match &tokens[j].token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            Token::Comma if depth == 0 => {
+                if create_table_item_is_index(tokens, item_start, j) {
+                    ranges.push((item_start, j));
+                }
+                item_start = j + 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    if item_start < close && create_table_item_is_index(tokens, item_start, close) {
+        ranges.push((item_start, close));
+    }
+    ranges
+}
+
+fn create_table_item_is_index(tokens: &[TokenWithSpan], start: usize, end: usize) -> bool {
+    let Some(mut kind) = next_non_trivia_token_before(tokens, start, end) else {
+        return false;
+    };
+    if token_is_unquoted_word(&tokens[kind].token, "CONSTRAINT") {
+        let Some(name) = next_non_trivia_token_before(tokens, kind + 1, end) else {
+            return false;
+        };
+        let Some(after) = next_non_trivia_token_before(tokens, name + 1, end) else {
+            return false;
+        };
+        kind = after;
+    }
+    ["PRIMARY", "UNIQUE", "KEY", "INDEX", "FULLTEXT", "SPATIAL"]
+        .iter()
+        .any(|keyword| token_is_unquoted_word(&tokens[kind].token, keyword))
+}
+
+fn alter_table_index_spec_ranges(
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+) -> Vec<(usize, usize)> {
+    let body_start = alter_table_body_start_token(tokens, start)
+        .unwrap_or(start + 1)
+        .min(end);
+    let mut ranges = Vec::new();
+    let mut item_start = body_start;
+    let mut depth = 0i32;
+    let mut j = body_start;
+    while j < end {
+        match &tokens[j].token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            Token::Comma if depth == 0 => {
+                if alter_spec_is_index(tokens, item_start, j) {
+                    ranges.push((item_start, j));
+                }
+                item_start = j + 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    if item_start < end && alter_spec_is_index(tokens, item_start, end) {
+        ranges.push((item_start, end));
+    }
+    ranges
+}
+
+fn alter_spec_is_index(tokens: &[TokenWithSpan], start: usize, end: usize) -> bool {
+    let Some(add) = next_non_trivia_token_before(tokens, start, end) else {
+        return false;
+    };
+    if !token_is_unquoted_word(&tokens[add].token, "ADD") {
+        return false;
+    }
+    let Some(mut kind) = next_non_trivia_token_before(tokens, add + 1, end) else {
+        return false;
+    };
+    if token_is_unquoted_word(&tokens[kind].token, "CONSTRAINT") {
+        let Some(name) = next_non_trivia_token_before(tokens, kind + 1, end) else {
+            return false;
+        };
+        let Some(after) = next_non_trivia_token_before(tokens, name + 1, end) else {
+            return false;
+        };
+        kind = after;
+    }
+    ["PRIMARY", "UNIQUE", "KEY", "INDEX", "FULLTEXT", "SPATIAL"]
+        .iter()
+        .any(|keyword| token_is_unquoted_word(&tokens[kind].token, keyword))
 }
 
 /// Index just past a possibly qualified `` `db`.`table` ``-style identifier.
@@ -13256,6 +13448,9 @@ pub(crate) struct ParsedStatements {
     pub lock_of_overrides: LockOfOverrides,
     /// Statement ordinals of `CREATE INDEX … TYPE HYPO` statements.
     pub create_index_hypo: Vec<usize>,
+    /// `(statement ordinal, index definition ordinal)` entries for MySQL
+    /// `INVISIBLE` indexes.
+    pub invisible_index_overrides: InvisibleIndexOverrides,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -13311,7 +13506,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     alter_spec_overrides.extend(option_overrides);
     let (tokens, spec_overrides) = normalize_alter_spec_tokens(tokens);
     alter_spec_overrides.extend(spec_overrides);
-    let tokens = normalize_index_visibility_tokens(tokens);
+    let (tokens, invisible_index_overrides) = normalize_index_visibility_tokens(tokens);
     let tokens = normalize_table_statement_tokens(tokens);
     let (tokens, into_outfile) = normalize_into_outfile_tokens(tokens);
     let (tokens, cte_materialize_hints) = normalize_cte_materialized_tokens(tokens);
@@ -13368,6 +13563,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         add_column_if_not_exists,
         lock_of_overrides,
         create_index_hypo,
+        invisible_index_overrides,
     })
 }
 
