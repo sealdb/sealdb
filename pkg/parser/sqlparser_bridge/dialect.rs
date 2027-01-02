@@ -640,8 +640,6 @@ fn normalize_backslash_null_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithS
     out
 }
 
-/// Marker schema for `ADMIN SHOW DDL JOBS` (rewritten to `SHOW TABLES`).
-pub(crate) const SHOW_DDL_JOBS_SCHEMA: &str = "__sealdb_ddl_jobs__";
 pub(crate) const LOCK_OF_MARKER: &str = "__sealdb_lock_of__";
 pub(crate) const LOCK_OF_SEP: char = '\u{001f}';
 pub(crate) const RENAME_INDEX_MARKER: &str = "__sealdb_rename_index__";
@@ -9616,6 +9614,9 @@ pub(crate) struct AdminDdlExtra {
     pub(crate) op: Option<AdminOp>,
     /// Target of the last rewritten `ADMIN RELOAD` command.
     pub(crate) reload: Option<AdminReloadKind>,
+    /// `ADMIN SHOW DDL JOBS` statements rewritten to `SHOW TABLES` stubs:
+    /// `(statement ordinal, optional row limit)`.
+    pub(crate) show_ddl_jobs: Vec<(usize, Option<String>)>,
 }
 
 fn admin_keyword_at(tokens: &[TokenWithSpan], index: usize, expected: &str) -> bool {
@@ -10663,9 +10664,10 @@ pub(crate) fn rewrite_alter_partitions(
     Ok((apply_partition_replacements(sql, &replacements), ops))
 }
 
-/// Rewrite statement-initial TiDB `ADMIN …` commands to `DO 0` (or the
-/// `SHOW TABLES` marker form for `ADMIN SHOW DDL JOBS`) on a tokenized view of
-/// `sql` and return the operation for the session to apply.
+/// Rewrite statement-initial TiDB `ADMIN …` commands to `DO 0` (or a plain
+/// `SHOW TABLES` stub for `ADMIN SHOW DDL JOBS`, with the row limit recorded
+/// in [`AdminDdlExtra::show_ddl_jobs`]) on a tokenized view of `sql` and return
+/// the operation for the session to apply.
 ///
 /// `ADMIN CLEANUP TABLE LOCK` is left untouched: the misc allowlist pass lowers
 /// it because it needs the table list.
@@ -10673,6 +10675,7 @@ pub(crate) fn rewrite_admin_show_ddl(sql: &str) -> Result<(String, AdminDdlExtra
     let mut extra = AdminDdlExtra {
         op: None,
         reload: None,
+        show_ddl_jobs: Vec::new(),
     };
     if !sql_contains_ignore_case(sql, "admin") {
         return Ok((sql.to_string(), extra));
@@ -10687,6 +10690,7 @@ pub(crate) fn rewrite_admin_show_ddl(sql: &str) -> Result<(String, AdminDdlExtra
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -10703,6 +10707,8 @@ pub(crate) fn rewrite_admin_show_ddl(sql: &str) -> Result<(String, AdminDdlExtra
             continue;
         }
         at_statement_start = false;
+        let current_index = stmt_index;
+        stmt_index += 1;
         if !token_is_unquoted_word(&token.token, "ADMIN") {
             i += 1;
             continue;
@@ -10845,11 +10851,9 @@ pub(crate) fn rewrite_admin_show_ddl(sql: &str) -> Result<(String, AdminDdlExtra
                 "DO 0".to_string()
             } else if show_ddl_jobs {
                 let jobs_idx = next_non_trivia_token(&tokens, after_show + 1);
-                let mut show_sql = format!("SHOW TABLES FROM `{SHOW_DDL_JOBS_SCHEMA}`");
-                if let Some(limit) = admin_show_ddl_jobs_limit(&tokens, jobs_idx + 1) {
-                    show_sql.push_str(&format!(" LIKE '{limit}'"));
-                }
-                show_sql
+                let limit = admin_show_ddl_jobs_limit(&tokens, jobs_idx + 1);
+                extra.show_ddl_jobs.push((current_index, limit));
+                "SHOW TABLES".to_string()
             } else {
                 extra.op = Some(AdminOp::Other);
                 "DO 0".to_string()

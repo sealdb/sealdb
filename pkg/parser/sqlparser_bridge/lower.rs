@@ -1,8 +1,8 @@
 use super::dialect::{
     ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_AFFINITY_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER,
-    ALTER_TABLE_OPTION_KEYWORDS, AlterPartOp, BindingDdlExtra, CLUSTERED_MARKER, DML_IGNORE_HINT,
-    GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP,
-    NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_DDL_JOBS_SCHEMA,
+    ALTER_TABLE_OPTION_KEYWORDS, AdminDdlExtra, AlterPartOp, BindingDdlExtra, CLUSTERED_MARKER,
+    DML_IGNORE_HINT, GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER,
+    LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP,
     SYNTAX_ERROR_PREFIX, SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr,
     parse_sql_statements, rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
     rewrite_create_table_partitions, rewrite_create_table_ttl, rewrite_grant_auth_suffix,
@@ -593,8 +593,14 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
         .borrow_mut()
         .extend(derived_update_aliases);
     let (rewritten, admin_extra) = rewrite_admin_show_ddl(&rewritten)?;
-    *ctx.pending_admin_op.borrow_mut() = admin_extra.op;
-    ctx.pending_admin_reload.set(admin_extra.reload);
+    let AdminDdlExtra {
+        op,
+        reload,
+        show_ddl_jobs,
+    } = admin_extra;
+    *ctx.pending_admin_op.borrow_mut() = op;
+    ctx.pending_admin_reload.set(reload);
+    let mut admin_show_ddl_jobs = show_ddl_jobs.into_iter().peekable();
     let (rewritten, prepares) = rewrite_prepare_from_statements(&rewritten);
     let (rewritten, partitions) = rewrite_create_table_partitions(&rewritten)?;
     let (rewritten, alter_parts) = rewrite_alter_partitions(&rewritten)?;
@@ -693,6 +699,20 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
                 show.using_roles = ov.using_roles;
             }
         }
+        if let Some(&(idx, _)) = admin_show_ddl_jobs.peek()
+            && idx == stmt_index
+        {
+            let (_, limit) = admin_show_ddl_jobs
+                .next()
+                .expect("peeked admin show ddl jobs override");
+            if let Statement::Show(show) = &mut lowered {
+                show.kind = ShowStmtKind::DdlJobs;
+                show.db_name = None;
+                show.table = None;
+                show.pattern = None;
+                show.column = limit;
+            }
+        }
         if into_outfile {
             match &mut lowered {
                 Statement::Select(select) => {
@@ -726,9 +746,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             && let Some(raw) = begin_as_of.next().flatten()
         {
             begin.as_of_ts = Some(raw);
-        }
-        if let Statement::Show(show) = &mut lowered {
-            decode_show_ddl_jobs(show);
         }
         if let Statement::CreateTable(create) = &mut lowered {
             create.ttl = ttls.next().flatten();
@@ -2515,22 +2532,6 @@ fn split_rename_index_marker(encoded: &str) -> Result<(String, String)> {
         .split_once(RENAME_INDEX_SEP)
         .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "malformed RENAME INDEX marker"))?;
     Ok((old_name.to_string(), new_name.to_string()))
-}
-
-fn decode_show_ddl_jobs(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && show
-            .db_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_DDL_JOBS_SCHEMA))
-    {
-        show.kind = ShowStmtKind::DdlJobs;
-        show.db_name = None;
-        // The rewritten `LIKE '<n>'` carries ADMIN SHOW DDL JOBS' row limit.
-        if let Some(limit) = show.pattern.take() {
-            show.column = Some(limit);
-        }
-    }
 }
 
 /// TiDB accepts a bare (or backticked) identifier after `LIKE` in
@@ -14875,9 +14876,41 @@ mod token_normalization_tests {
                 panic!("expected SHOW for {sql}");
             };
             assert_eq!(show.kind, ShowStmtKind::DdlJobs);
+            assert_eq!(show.db_name, None);
+            assert_eq!(show.pattern, None);
             assert_eq!(show.column.as_deref(), column);
             assert_eq!(ctx.take_admin_op(), None);
         }
+
+        let ctx = ParseContext::new();
+        let stmts = parse_sql_with_context(
+            "SHOW TABLES; ADMIN SHOW DDL JOBS 5; SHOW TABLES; ADMIN SHOW DDL JOBS; SELECT 1",
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 5);
+        let Statement::Show(first) = &stmts[0] else {
+            panic!("expected SHOW TABLES");
+        };
+        assert_eq!(first.kind, ShowStmtKind::Tables);
+        assert_eq!(first.column, None);
+        let Statement::Show(limited) = &stmts[1] else {
+            panic!("expected ADMIN SHOW DDL JOBS");
+        };
+        assert_eq!(limited.kind, ShowStmtKind::DdlJobs);
+        assert_eq!(limited.column.as_deref(), Some("5"));
+        let Statement::Show(third) = &stmts[2] else {
+            panic!("expected SHOW TABLES");
+        };
+        assert_eq!(third.kind, ShowStmtKind::Tables);
+        assert_eq!(third.column, None);
+        let Statement::Show(unlimited) = &stmts[3] else {
+            panic!("expected ADMIN SHOW DDL JOBS");
+        };
+        assert_eq!(unlimited.kind, ShowStmtKind::DdlJobs);
+        assert_eq!(unlimited.column, None);
+        assert!(matches!(stmts[4], Statement::Select(_)));
+        assert_eq!(ctx.take_admin_op(), None);
 
         // Other ADMIN forms stay SUPER-gated no-ops; `ADMIN CLEANUP TABLE LOCK`
         // is still lowered by the misc allowlist pass.
