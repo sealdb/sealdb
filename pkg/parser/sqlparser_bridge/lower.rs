@@ -1,12 +1,12 @@
 use super::dialect::{
     ALTER_TABLE_OPTION_KEYWORDS, AdminDdlExtra, AlterPartOp, AlterSpecOverride, BindingDdlExtra,
-    CLUSTERED_MARKER, DML_IGNORE_HINT, GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER,
-    INVISIBLE_INDEX_MARKER, NONCLUSTERED_MARKER, SYNTAX_ERROR_PREFIX, SequenceDdlExtra,
-    cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements, rewrite_admin_show_ddl,
-    rewrite_alter_partitions, rewrite_binding_ddl, rewrite_create_table_partitions,
-    rewrite_create_table_ttl, rewrite_grant_auth_suffix, rewrite_misc_allowlist,
-    rewrite_prepare_from_statements, rewrite_role_grants, rewrite_update_comma_join,
-    rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
+    CLUSTERED_MARKER, DML_IGNORE_HINT, GLOBAL_INDEX_MARKER, INVISIBLE_INDEX_MARKER,
+    NONCLUSTERED_MARKER, SYNTAX_ERROR_PREFIX, SequenceDdlExtra, cast_charset_type, dialect,
+    normalize_ttl_expr, parse_sql_statements, rewrite_admin_show_ddl, rewrite_alter_partitions,
+    rewrite_binding_ddl, rewrite_create_table_partitions, rewrite_create_table_ttl,
+    rewrite_grant_auth_suffix, rewrite_misc_allowlist, rewrite_prepare_from_statements,
+    rewrite_role_grants, rewrite_update_comma_join, rewrite_user_ddl, starts_statement,
+    tidb_syntax_error_at,
 };
 pub use super::dialect::{AdminOp, AdminReloadKind, BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -667,6 +667,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
         .borrow_mut()
         .extend(parsed.partial_index_predicates);
     let stmts = parsed.statements;
+    let mut create_index_hypo = parsed.create_index_hypo.into_iter().peekable();
     let show_overrides = parsed.show_overrides;
     let group_by_order_seen = parsed.group_by_order_seen;
     let materialize_hints = parsed.cte_materialize_hints;
@@ -731,6 +732,12 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     for (stmt_index, stmt) in stmts.iter().enumerate() {
         ctx.set_lock_of_overrides(lock_of_ops.remove(&stmt_index).unwrap_or_default());
         let mut lowered = lower_statement(stmt, ctx)?;
+        if let Statement::CreateIndex(create) = &mut lowered
+            && create_index_hypo.peek().copied() == Some(stmt_index)
+        {
+            create_index_hypo.next();
+            create.hypo = true;
+        }
         if let Some(&(idx, _)) = show_overrides.peek()
             && idx == stmt_index
         {
@@ -3348,24 +3355,12 @@ fn index_def_invisible(options: &[sqlparser::ast::IndexOption]) -> bool {
     })
 }
 
-/// True when the index options carry [`HYPO_INDEX_MARKER`].
-fn index_def_hypo(options: &[sqlparser::ast::IndexOption]) -> bool {
-    options.iter().any(|option| {
-        matches!(
-            option,
-            sqlparser::ast::IndexOption::Comment(comment) if comment == HYPO_INDEX_MARKER
-        )
-    })
-}
-
 /// A real `COMMENT '<text>'` index option (the marker comments above are not
 /// user-visible comments).
 fn index_def_comment(options: &[sqlparser::ast::IndexOption]) -> Option<String> {
     options.iter().find_map(|option| match option {
         sqlparser::ast::IndexOption::Comment(comment)
-            if comment != GLOBAL_INDEX_MARKER
-                && comment != INVISIBLE_INDEX_MARKER
-                && comment != HYPO_INDEX_MARKER =>
+            if comment != GLOBAL_INDEX_MARKER && comment != INVISIBLE_INDEX_MARKER =>
         {
             Some(comment.clone())
         }
@@ -11281,7 +11276,7 @@ fn lower_create_index(
             .predicate
             .as_ref()
             .map(|expr| partial_index_predicate_text(&expr.to_string())),
-        hypo: index_def_hypo(&create.index_options),
+        hypo: false,
     }))
 }
 
@@ -15965,6 +15960,12 @@ mod token_normalization_tests {
         assert!(matches!(
             &stmts[1],
             Statement::DropIndex(drop) if drop.name == "i"
+        ));
+
+        let stmts = parse_sql("SELECT 1; CREATE INDEX hypo_c TYPE HYPO ON t (c)").unwrap();
+        assert!(matches!(
+            &stmts[1],
+            Statement::CreateIndex(create) if create.hypo && create.name == "hypo_c"
         ));
 
         // Keywords inside string literals are untouched.

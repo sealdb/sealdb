@@ -869,3 +869,13 @@
   - 扩展 parser 单测 `lock_of_list_encodes_multiple_targets`：在 `SELECT` 前置语句、原生单目标子句、`NOWAIT` 多目标子句、嵌套派生表锁子句与字符串字面量场景下验证语句/子句序号对齐、完整目标还原与不误改。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（184 passed）；`./tests/integrationtest/run-tests.sh -s memory -t executor/executor` → PASS；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析标记（`HYPO_INDEX_MARKER`、`INVISIBLE_INDEX_MARKER`、`CLUSTERED_MARKER`/`NONCLUSTERED_MARKER`、`GLOBAL_INDEX_MARKER` 等）、派生表/集合运算内部名称与内部函数注册表、`rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 87. 修复记录（2027-01-02，AU-025 部分：`CREATE INDEX … TYPE HYPO` 注释标记改为按语句序号回填）
+
+- **问题**：`rewrite_hypo_create_index_tokens` 为把 TiDB `CREATE INDEX … TYPE HYPO` 交给 sqlparser，剥离 `TYPE HYPO` 后在索引定义末尾追加 `COMMENT 'sealdb_hypo_index'` 标记，`lower_create_index` 再通过 `index_def_hypo` 识别该注释标记；标记注释可能被误当作用户注释，且 `CREATE INDEX` 与 `DROP/ALTER HYPO` 共用 `normalize_hypo_ddl_tokens` 时仅 alter 记录了语句序号，create/drop 路径缺少结构化槽位。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：删除 `HYPO_INDEX_MARKER`；`rewrite_hypo_create_index_tokens` 改为只剥离 `TYPE`/`HYPO` 两个 token，不再追加 `COMMENT` 标记；新增 `HypoStatementRewrite`（`None`/`Alter(AlterSpecOverride)`/`CreateIndex`），`normalize_hypo_ddl_tokens` 返回 `(tokens, AlterSpecOverrides, Vec<usize>)`，命中 `CREATE INDEX … TYPE HYPO` 时记录语句序号到 `create_index_hypo`，`ParsedStatements` 新增 `create_index_hypo` 字段。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：`parse_sql_with_context` 将 `create_index_hypo` 转为迭代器，在 lowering 后按语句序号把对应 `Statement::CreateIndex.hypo` 置为 `true`；删除 `index_def_hypo` 与 `HYPO_INDEX_MARKER` 导入，`index_def_comment` 不再过滤 hypo 标记，`lower_create_index` 默认 `hypo: false`。
+  - 扩展 parser 单测 `hypo_ddl_normalizes_at_token_level`：新增 `SELECT 1; CREATE INDEX hypo_c TYPE HYPO …` 前置语句序号对齐断言；既有 `CREATE/DROP/ALTER HYPO`、多语句与字符串字面量用例保持通过。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（184 passed）；`./tests/integrationtest/run-tests.sh -s memory` → PASS（255/255）；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析标记（`INVISIBLE_INDEX_MARKER`、`CLUSTERED_MARKER`/`NONCLUSTERED_MARKER`、`GLOBAL_INDEX_MARKER` 等）、派生表/集合运算内部名称与内部函数注册表、`rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。

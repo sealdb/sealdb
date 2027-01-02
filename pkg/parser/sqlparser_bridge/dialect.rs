@@ -3123,20 +3123,25 @@ fn as_of_primary_end_tokens(tokens: &[TokenWithSpan], start: usize) -> Option<us
     Some(end)
 }
 
-/// Marker comment for TiDB hypothetical indexes (`CREATE INDEX … TYPE HYPO`).
-pub(crate) const HYPO_INDEX_MARKER: &str = "sealdb_hypo_index";
+/// Structured exception produced by a TiDB hypothetical DDL rewrite.
+enum HypoStatementRewrite {
+    None,
+    Alter(AlterSpecOverride),
+    CreateIndex,
+}
 
 /// TiDB `TYPE HYPO` index DDL and `SET HYPO TIFLASH REPLICA` are not in
 /// sqlparser's grammar:
-/// `CREATE INDEX … TYPE HYPO` appends an index COMMENT marker recovered by
-/// `index_def_hypo`; `DROP HYPO INDEX` drops the `HYPO` keyword; and
-/// `ALTER TABLE … SET HYPO TIFLASH REPLICA n` is replaced with a placeholder
-/// and returned as [`AlterSpecOverride::HypoTiFlashReplica`].
+/// `CREATE INDEX … TYPE HYPO` drops the `TYPE HYPO` tokens and records the
+/// statement ordinal in `create_index_hypo`; `DROP HYPO INDEX` drops the `HYPO`
+/// keyword; and `ALTER TABLE … SET HYPO TIFLASH REPLICA n` is replaced with a
+/// placeholder and returned as [`AlterSpecOverride::HypoTiFlashReplica`].
 fn normalize_hypo_ddl_tokens(
     tokens: Vec<TokenWithSpan>,
-) -> (Vec<TokenWithSpan>, AlterSpecOverrides) {
+) -> (Vec<TokenWithSpan>, AlterSpecOverrides, Vec<usize>) {
     let mut out = Vec::with_capacity(tokens.len());
     let mut overrides = Vec::new();
+    let mut create_index_hypo = Vec::new();
     let mut at_statement_start = true;
     let mut stmt_index = 0usize;
     let mut i = 0usize;
@@ -3161,10 +3166,14 @@ fn normalize_hypo_ddl_tokens(
                 .iter()
                 .position(|t| matches!(t.token, Token::SemiColon))
                 .map_or(tokens.len(), |rel| i + rel);
-            if let Some((rewritten, ov)) = rewrite_hypo_statement_tokens(&tokens[i..end]) {
+            if let Some((rewritten, extra)) = rewrite_hypo_statement_tokens(&tokens[i..end]) {
                 out.extend(rewritten);
-                if let Some(ov) = ov {
-                    overrides.push((current_index, 0, ov));
+                match extra {
+                    HypoStatementRewrite::None => {}
+                    HypoStatementRewrite::Alter(ov) => {
+                        overrides.push((current_index, 0, ov));
+                    }
+                    HypoStatementRewrite::CreateIndex => create_index_hypo.push(current_index),
                 }
                 i = end;
                 continue;
@@ -3173,16 +3182,20 @@ fn normalize_hypo_ddl_tokens(
         out.push(token.clone());
         i += 1;
     }
-    (out, overrides)
+    (out, overrides, create_index_hypo)
 }
 
 fn rewrite_hypo_statement_tokens(
     tokens: &[TokenWithSpan],
-) -> Option<(Vec<TokenWithSpan>, Option<AlterSpecOverride>)> {
+) -> Option<(Vec<TokenWithSpan>, HypoStatementRewrite)> {
     let first = tokens.first()?;
     if token_is_unquoted_word(&first.token, "ALTER") {
-        return rewrite_hypo_alter_tokens(tokens)
-            .map(|(tokens, count)| (tokens, Some(AlterSpecOverride::HypoTiFlashReplica(count))));
+        return rewrite_hypo_alter_tokens(tokens).map(|(tokens, count)| {
+            (
+                tokens,
+                HypoStatementRewrite::Alter(AlterSpecOverride::HypoTiFlashReplica(count)),
+            )
+        });
     }
     if token_is_unquoted_word(&first.token, "DROP") {
         let hypo = next_non_trivia_token(tokens, 1);
@@ -3206,11 +3219,12 @@ fn rewrite_hypo_statement_tokens(
                 .filter(|(idx, _)| *idx != hypo)
                 .map(|(_, token)| token.clone())
                 .collect(),
-            None,
+            HypoStatementRewrite::None,
         ));
     }
     if token_is_unquoted_word(&first.token, "CREATE") {
-        return rewrite_hypo_create_index_tokens(tokens).map(|tokens| (tokens, None));
+        return rewrite_hypo_create_index_tokens(tokens)
+            .map(|tokens| (tokens, HypoStatementRewrite::CreateIndex));
     }
     None
 }
@@ -3309,22 +3323,14 @@ fn rewrite_hypo_create_index_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<Toke
         j += 1;
     }
     let (type_pos, hypo_pos) = found?;
-    let mut out = Vec::with_capacity(tokens.len() + 4);
-    for (idx, token) in tokens.iter().enumerate() {
-        if idx == type_pos || idx == hypo_pos {
-            continue;
-        }
-        out.push(token.clone());
-    }
-    let source = &tokens[hypo_pos];
-    out.push(space_token(source.span));
-    out.push(replacement_word("COMMENT", source));
-    out.push(space_token(source.span));
-    out.push(TokenWithSpan {
-        token: Token::SingleQuotedString(HYPO_INDEX_MARKER.to_string()),
-        span: source.span,
-    });
-    Some(out)
+    Some(
+        tokens
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != type_pos && *idx != hypo_pos)
+            .map(|(_, token)| token.clone())
+            .collect(),
+    )
 }
 
 /// Marker smuggled through sqlparser's index `COMMENT` option to record a
@@ -13248,6 +13254,8 @@ pub(crate) struct ParsedStatements {
     /// `(statement ordinal, clause ordinal, targets)` for `SELECT ... FOR
     /// UPDATE|SHARE OF <targets>` clauses with multiple targets.
     pub lock_of_overrides: LockOfOverrides,
+    /// Statement ordinals of `CREATE INDEX … TYPE HYPO` statements.
+    pub create_index_hypo: Vec<usize>,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -13314,7 +13322,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     show_overrides.extend(grants_overrides);
     show_overrides.sort_by_key(|(index, _)| *index);
     let tokens = normalize_weight_string_padding_tokens(tokens);
-    let (tokens, hypo_overrides) = normalize_hypo_ddl_tokens(tokens);
+    let (tokens, hypo_overrides, create_index_hypo) = normalize_hypo_ddl_tokens(tokens);
     alter_spec_overrides.extend(hypo_overrides);
     let tokens = normalize_comment_double_quotes_tokens(tokens);
     let tokens = normalize_enum_set_tokens(tokens);
@@ -13359,6 +13367,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         alter_spec_overrides,
         add_column_if_not_exists,
         lock_of_overrides,
+        create_index_hypo,
     })
 }
 
