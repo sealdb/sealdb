@@ -18,14 +18,23 @@ use crate::ast::CheckDef;
 use crate::ast::ExplainFormat;
 use crate::ast::RequireClause;
 use crate::ast::Statement as SealdbStatement;
-use crate::ast::ddl::{SequenceOptionSet, TableName, TtlInfo};
+use crate::ast::ddl::{AlterDatabaseStmt, SequenceOptionSet, TableName, TtlInfo};
 use crate::ast::dml::CteMaterialize;
 use crate::ast::internal;
 use crate::ast::misc::{
-    AlterUserStmt, CreateUserStmt, DropUserStmt, GrantLevel, GrantLevelType, GrantRoleStmt,
-    GrantStmt, PasswordExpireOption, PrivElem, PrivilegeType, RenameUserStmt, RevokeRoleStmt,
-    RevokeStmt, SetDefaultRoleStmt, SetRoleKind, ShowStmt, ShowStmtKind, ShowVarScope,
-    UserIdentity, UserSpec, UserToUser,
+    AddQueryWatchStmt, AddStatsExtendedStmt, AdminReloadStatsExtendedStmt, AlterInstanceStmt,
+    AlterPlacementPolicyStmt, AlterResourceGroupStmt, AlterUserStmt, BRIEStmt, BinlogStmt,
+    CalibrateResourceStmt, ChangeStmt, CleanupTableLockStmt, CompactTableStmt,
+    CreatePlacementPolicyStmt, CreateResourceGroupStmt, CreateUserStmt, DistributeTableStmt,
+    DoStmt, DropPlacementPolicyStmt, DropQueryWatchStmt, DropResourceGroupStmt,
+    DropStatsExtendedStmt, DropStatsStmt, DropUserStmt, FlashBackDatabaseStmt, FlashBackTableStmt,
+    FlashBackToTimestampStmt, GrantLevel, GrantLevelType, GrantRoleStmt, GrantStmt, ImportIntoStmt,
+    LoadStatsStmt, LockStatsStmt, LockTablesStmt, OptimizeTableStmt, PasswordExpireOption,
+    PlanReplayerStmt, PrivElem, PrivilegeType, RecommendIndexStmt, RecoverTableStmt,
+    RenameUserStmt, RepairTableStmt, RevokeRoleStmt, RevokeStmt, SetCharacterSetStmt,
+    SetDefaultRoleStmt, SetPwdStmt, SetResourceGroupStmt, SetRoleKind, ShowStmt, ShowStmtKind,
+    ShowVarScope, ShutdownStmt, SplitRegionStmt, TableLockItem, TableLockType, TraceStmt,
+    UnlockStatsStmt, UserIdentity, UserSpec, UserToUser,
 };
 use sealdb_errno::{ERR_PARSE_ERROR, ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE, Error};
 
@@ -9371,8 +9380,1212 @@ pub(crate) fn rewrite_admin_show_ddl(sql: &str) -> Result<(String, AdminDdlExtra
     Ok((out, extra))
 }
 
-/// Per-`ANALYZE TABLE` side-channel data: `(indexes, tables, columns,
-/// buckets, topn)`.
+/// Statement-initial TiDB/MySQL miscellaneous commands that sqlparser does not
+/// parse: raw-captured administrative statements plus the small allowlisted
+/// commands (`DO`, `SHUTDOWN`, `OPTIMIZE`, `LOCK TABLES`, …). Normalized on the
+/// token stream; each matched statement is replaced by the misc placeholder
+/// and its lowered AST is returned in slot order.
+pub(crate) fn rewrite_misc_allowlist(
+    sql: &str,
+) -> Result<(String, Vec<Option<SealdbStatement>>), Error> {
+    let dialect = TiDBDialect::new();
+    let Ok(tokens) = Tokenizer::new(&dialect, sql)
+        .with_unescape(true)
+        .tokenize_with_location()
+    else {
+        return Ok((sql.to_string(), Vec::new()));
+    };
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut ops: Vec<Option<SealdbStatement>> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if !at_statement_start {
+            i += 1;
+            continue;
+        }
+        at_statement_start = false;
+        if !matches!(token.token, Token::Word(_)) {
+            i += 1;
+            continue;
+        }
+        let stmt_end = tokens[i + 1..]
+            .iter()
+            .position(|t| matches!(t.token, Token::SemiColon))
+            .map_or(tokens.len(), |rel| i + 1 + rel);
+        let stmt = &tokens[i..stmt_end];
+        let Some(stmt_start_offset) = location_byte_offset(sql, token.span.start) else {
+            i += 1;
+            continue;
+        };
+        let stmt_end_offset = if stmt_end < tokens.len() {
+            location_byte_offset(sql, tokens[stmt_end].span.start)
+        } else {
+            Some(sql.len())
+        };
+        let Some(stmt_end_offset) = stmt_end_offset else {
+            i += 1;
+            continue;
+        };
+        let handled = misc_dispatch(sql, stmt, stmt_start_offset, stmt_end_offset)?;
+        if let Some((statement, consumed_end)) = handled {
+            let consumed_end = consumed_end.min(stmt.len());
+            let end_offset = if consumed_end < stmt.len() {
+                location_byte_offset(sql, stmt[consumed_end].span.start)
+            } else {
+                Some(stmt_end_offset)
+            };
+            if let Some(end) = end_offset
+                && stmt_start_offset <= end
+            {
+                replacements.push((
+                    stmt_start_offset,
+                    end,
+                    "SET NAMES '__sealdb_misc__'".to_string(),
+                ));
+                ops.push(Some(statement));
+            }
+            i = stmt_end.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    if replacements.is_empty() {
+        return Ok((sql.to_string(), ops));
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    let mut kept_ops = Vec::new();
+    let mut op_iter = ops.into_iter();
+    for (start, end, replacement) in replacements {
+        let op = op_iter.next();
+        if start < last || end > sql.len() || start > end {
+            continue;
+        }
+        if let Some(op) = op {
+            kept_ops.push(op);
+        }
+        out.push_str(&sql[last..start]);
+        out.push_str(&replacement);
+        last = end;
+    }
+    out.push_str(&sql[last..]);
+    Ok((out, kept_ops))
+}
+
+fn misc_take_ident(tokens: &[TokenWithSpan], start: usize) -> (String, usize) {
+    let idx = next_non_trivia_token(tokens, start);
+    match tokens
+        .get(idx)
+        .and_then(|token| ident_token_value(&token.token))
+    {
+        Some(value) => (value, idx + 1),
+        None => (String::new(), idx),
+    }
+}
+
+fn misc_parse_table_name(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Result<(TableName, usize), Error> {
+    let first_idx = next_non_trivia_token(tokens, start);
+    let (first, after_first) = misc_take_ident(tokens, first_idx);
+    if first.is_empty() {
+        return Err(Error::new(ERR_PARSE_ERROR, "missing table name"));
+    }
+    let dot = next_non_trivia_token(tokens, after_first);
+    if matches!(tokens.get(dot).map(|t| &t.token), Some(Token::Period)) {
+        let second_idx = next_non_trivia_token(tokens, dot + 1);
+        let (second, after_second) = misc_take_ident(tokens, second_idx);
+        if second.is_empty() {
+            return Err(Error::new(ERR_PARSE_ERROR, "missing table name after ."));
+        }
+        return Ok((TableName::new(Some(first), second), after_second));
+    }
+    Ok((TableName::new(None, first), after_first))
+}
+
+fn misc_parse_table_name_list(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Result<(Vec<TableName>, usize), Error> {
+    let mut tables = Vec::new();
+    let mut pos = start;
+    loop {
+        let (table, after) = misc_parse_table_name(tokens, pos)?;
+        tables.push(table);
+        let next = next_non_trivia_token(tokens, after);
+        if matches!(tokens.get(next).map(|t| &t.token), Some(Token::Comma)) {
+            pos = next + 1;
+            continue;
+        }
+        return Ok((tables, after));
+    }
+}
+
+fn misc_source_after_token(sql: &str, token: &TokenWithSpan, end_offset: usize) -> String {
+    let Some(start) = location_byte_offset(sql, token.span.end) else {
+        return String::new();
+    };
+    if start > end_offset {
+        return String::new();
+    }
+    sql.get(start..end_offset)
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn misc_raw_source(sql: &str, start_offset: usize, end_offset: usize) -> String {
+    sql.get(start_offset..end_offset)
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn misc_take_string_literal(
+    tokens: &[TokenWithSpan],
+    index: usize,
+) -> Result<(String, usize), Error> {
+    match tokens.get(index).map(|token| &token.token) {
+        Some(Token::SingleQuotedString(value)) | Some(Token::DoubleQuotedString(value)) => {
+            Ok((value.clone(), index + 1))
+        }
+        _ => Err(Error::new(ERR_PARSE_ERROR, "expected string literal")),
+    }
+}
+
+fn misc_statement_has_word(tokens: &[TokenWithSpan], word: &str) -> bool {
+    tokens
+        .iter()
+        .any(|token| token_is_unquoted_word(&token.token, word))
+}
+
+fn misc_flashback_to_version(tokens: &[TokenWithSpan]) -> bool {
+    for idx in 0..tokens.len() {
+        if admin_keyword_at(tokens, idx, "TO") {
+            let next = next_non_trivia_token(tokens, idx + 1);
+            if admin_keyword_at(tokens, next, "TIMESTAMP") || admin_keyword_at(tokens, next, "TSO")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Partition names of `ALTER TABLE t COMPACT PARTITION (p1, p2)` (TiDB also
+/// accepts the list without parentheses). Empty when the whole table is named.
+fn compact_partition_names(raw_sql: &str) -> Vec<String> {
+    let upper = raw_sql.to_ascii_uppercase();
+    let Some(pos) = upper.find("PARTITION") else {
+        return Vec::new();
+    };
+    let rest = &raw_sql[pos + "PARTITION".len()..];
+    // A `TIFLASH REPLICA` clause after the list is not a partition name.
+    let rest = match rest.to_ascii_uppercase().find("TIFLASH") {
+        Some(cut) => &rest[..cut],
+        None => rest,
+    };
+    rest.trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .split(',')
+        .map(|name| name.trim().trim_matches('`').to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn misc_plain_ident_token(token: &Token) -> bool {
+    match token {
+        Token::Word(word) => word.quote_style.is_none(),
+        Token::Number(value, _) => !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
+    }
+}
+
+fn misc_parse_lock_tables(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Result<(SealdbStatement, usize), Error> {
+    let mut table_locks = Vec::new();
+    let mut pos = start;
+    loop {
+        let (table, after_table) = misc_parse_table_name(tokens, pos)?;
+        let mut p = next_non_trivia_token(tokens, after_table);
+        if admin_keyword_at(tokens, p, "AS") {
+            let alias_start = next_non_trivia_token(tokens, p + 1);
+            let (_alias, after_alias) = misc_take_ident(tokens, alias_start);
+            p = next_non_trivia_token(tokens, after_alias);
+        } else if tokens
+            .get(p)
+            .is_some_and(|t| misc_plain_ident_token(&t.token))
+            && !admin_keyword_at(tokens, p, "READ")
+            && !admin_keyword_at(tokens, p, "WRITE")
+            && !admin_keyword_at(tokens, p, "LOW_PRIORITY")
+        {
+            p = next_non_trivia_token(tokens, p + 1);
+        }
+        let (lock_type, consumed) = if admin_keyword_at(tokens, p, "READ") {
+            let next = next_non_trivia_token(tokens, p + 1);
+            if admin_keyword_at(tokens, next, "LOCAL") {
+                (TableLockType::Read, next + 1)
+            } else {
+                (TableLockType::Read, p + 1)
+            }
+        } else if admin_keyword_at(tokens, p, "LOW_PRIORITY") {
+            let write_idx = next_non_trivia_token(tokens, p + 1);
+            if !admin_keyword_at(tokens, write_idx, "WRITE") {
+                return Err(Error::unsupported("LOCK TABLES LOW_PRIORITY without WRITE"));
+            }
+            (TableLockType::Write, write_idx + 1)
+        } else if admin_keyword_at(tokens, p, "WRITE") {
+            (TableLockType::Write, p + 1)
+        } else {
+            return Err(Error::unsupported("LOCK TABLES without READ/WRITE"));
+        };
+        table_locks.push(TableLockItem { table, lock_type });
+        let next = next_non_trivia_token(tokens, consumed);
+        if matches!(tokens.get(next).map(|t| &t.token), Some(Token::Comma)) {
+            pos = next + 1;
+            continue;
+        }
+        return Ok((
+            SealdbStatement::LockTables(LockTablesStmt { table_locks }),
+            consumed,
+        ));
+    }
+}
+
+fn misc_parse_resource_group_name(
+    tokens: &[TokenWithSpan],
+    start: usize,
+    allow_if_not_exists: bool,
+) -> (String, usize) {
+    let mut pos = next_non_trivia_token(tokens, start);
+    if admin_keyword_at(tokens, pos, "IF") {
+        let after_if = next_non_trivia_token(tokens, pos + 1);
+        if allow_if_not_exists && admin_keyword_at(tokens, after_if, "NOT") {
+            let after_not = next_non_trivia_token(tokens, after_if + 1);
+            if admin_keyword_at(tokens, after_not, "EXISTS") {
+                pos = next_non_trivia_token(tokens, after_not + 1);
+            }
+        } else if admin_keyword_at(tokens, after_if, "EXISTS") {
+            pos = next_non_trivia_token(tokens, after_if + 1);
+        }
+    }
+    misc_take_ident(tokens, pos)
+}
+
+fn misc_parse_alter_database(
+    tokens: &[TokenWithSpan],
+    start_after_keyword: usize,
+) -> Result<AlterDatabaseStmt, Error> {
+    let mut pos = next_non_trivia_token(tokens, start_after_keyword);
+    let mut name = String::new();
+    if pos < tokens.len()
+        && !admin_keyword_at(tokens, pos, "CHARACTER")
+        && !admin_keyword_at(tokens, pos, "CHARSET")
+        && !admin_keyword_at(tokens, pos, "COLLATE")
+        && !admin_keyword_at(tokens, pos, "DEFAULT")
+    {
+        let (value, after) = misc_take_ident(tokens, pos);
+        name = value;
+        pos = after;
+    }
+    let mut charset = None;
+    let mut collate = None;
+    let mut placement_policy = None;
+    let mut tiflash_replica_options = 0usize;
+    loop {
+        pos = next_non_trivia_token(tokens, pos);
+        if pos >= tokens.len() {
+            break;
+        }
+        if admin_keyword_at(tokens, pos, "DEFAULT") {
+            pos += 1;
+            continue;
+        }
+        if admin_keyword_at(tokens, pos, "PLACEMENT") {
+            let policy_idx = next_non_trivia_token(tokens, pos + 1);
+            if !admin_keyword_at(tokens, policy_idx, "POLICY") {
+                return Err(Error::unsupported(
+                    "ALTER DATABASE PLACEMENT without POLICY",
+                ));
+            }
+            let mut j = next_non_trivia_token(tokens, policy_idx + 1);
+            if matches!(tokens.get(j).map(|t| &t.token), Some(Token::Eq)) {
+                j = next_non_trivia_token(tokens, j + 1);
+            }
+            let (value, after) = match tokens.get(j).map(|t| &t.token) {
+                Some(Token::SingleQuotedString(value)) | Some(Token::DoubleQuotedString(value)) => {
+                    (value.clone(), j + 1)
+                }
+                _ => misc_take_ident(tokens, j),
+            };
+            placement_policy = Some(value);
+            pos = after;
+            continue;
+        }
+        if admin_keyword_at(tokens, pos, "CHARACTER") {
+            let set_idx = next_non_trivia_token(tokens, pos + 1);
+            if !admin_keyword_at(tokens, set_idx, "SET") {
+                return Err(Error::unsupported("ALTER DATABASE CHARACTER without SET"));
+            }
+            let mut j = next_non_trivia_token(tokens, set_idx + 1);
+            if matches!(tokens.get(j).map(|t| &t.token), Some(Token::Eq)) {
+                j = next_non_trivia_token(tokens, j + 1);
+            }
+            let (value, after) = misc_take_ident(tokens, j);
+            charset = Some(value);
+            pos = after;
+            continue;
+        }
+        if admin_keyword_at(tokens, pos, "CHARSET") {
+            let mut j = next_non_trivia_token(tokens, pos + 1);
+            if matches!(tokens.get(j).map(|t| &t.token), Some(Token::Eq)) {
+                j = next_non_trivia_token(tokens, j + 1);
+            }
+            let (value, after) = misc_take_ident(tokens, j);
+            charset = Some(value);
+            pos = after;
+            continue;
+        }
+        if admin_keyword_at(tokens, pos, "COLLATE") {
+            let mut j = next_non_trivia_token(tokens, pos + 1);
+            if matches!(tokens.get(j).map(|t| &t.token), Some(Token::Eq)) {
+                j = next_non_trivia_token(tokens, j + 1);
+            }
+            let (value, after) = misc_take_ident(tokens, j);
+            collate = Some(value);
+            pos = after;
+            continue;
+        }
+        if admin_keyword_at(tokens, pos, "SET") {
+            let after_set = next_non_trivia_token(tokens, pos + 1);
+            if admin_keyword_at(tokens, after_set, "TIFLASH") {
+                let after_tiflash = next_non_trivia_token(tokens, after_set + 1);
+                if admin_keyword_at(tokens, after_tiflash, "REPLICA") {
+                    tiflash_replica_options += 1;
+                    if tiflash_replica_options > 1 {
+                        return Err(Error::new(
+                            8200,
+                            "Unsupported multi schema change for set tiflash replica",
+                        ));
+                    }
+                    let digits_idx = next_non_trivia_token(tokens, after_tiflash + 1);
+                    let after_digits = match tokens.get(digits_idx).map(|t| &t.token) {
+                        Some(Token::Number(value, _))
+                            if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) =>
+                        {
+                            digits_idx + 1
+                        }
+                        _ => digits_idx,
+                    };
+                    let mut j = next_non_trivia_token(tokens, after_digits);
+                    if admin_keyword_at(tokens, j, "LOCATION") {
+                        let after_location = next_non_trivia_token(tokens, j + 1);
+                        if admin_keyword_at(tokens, after_location, "LABELS") {
+                            j = next_non_trivia_token(tokens, after_location + 1);
+                            loop {
+                                let is_string = matches!(
+                                    tokens.get(j).map(|t| &t.token),
+                                    Some(Token::SingleQuotedString(_))
+                                        | Some(Token::DoubleQuotedString(_))
+                                );
+                                if is_string {
+                                    j = next_non_trivia_token(tokens, j + 1);
+                                    if matches!(tokens.get(j).map(|t| &t.token), Some(Token::Comma))
+                                    {
+                                        j = next_non_trivia_token(tokens, j + 1);
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    pos = j;
+                    continue;
+                }
+            }
+        }
+        return Err(Error::unsupported("ALTER DATABASE option"));
+    }
+    if charset.is_none() && collate.is_none() && placement_policy.is_none() {
+        return Err(Error::unsupported("ALTER DATABASE without options"));
+    }
+    Ok(AlterDatabaseStmt {
+        name,
+        charset,
+        collate,
+        placement_policy,
+    })
+}
+
+fn misc_try_alter_stats_extended(
+    tokens: &[TokenWithSpan],
+) -> Result<Option<(SealdbStatement, usize)>, Error> {
+    let table_kw = next_non_trivia_token(tokens, 1);
+    let mut pos = next_non_trivia_token(tokens, table_kw + 1);
+    if admin_keyword_at(tokens, pos, "IF") {
+        let after_if = next_non_trivia_token(tokens, pos + 1);
+        if admin_keyword_at(tokens, after_if, "EXISTS") {
+            pos = next_non_trivia_token(tokens, after_if + 1);
+        }
+    }
+    let (table, after_table) = misc_parse_table_name(tokens, pos)?;
+    let mut prev_word: Option<String> = None;
+    let mut j = after_table;
+    while j < tokens.len() {
+        if let Token::Word(word) = &tokens[j].token
+            && word.quote_style.is_none()
+        {
+            let word = word.value.to_ascii_uppercase();
+            if word == "STATS_EXTENDED" {
+                if prev_word.as_deref() == Some("ADD") {
+                    let name_idx = next_non_trivia_token(tokens, j + 1);
+                    let (name, after_name) = misc_take_ident(tokens, name_idx);
+                    let after_name = next_non_trivia_token(tokens, after_name);
+                    if !admin_keyword_at(tokens, after_name, "correlation") {
+                        return Ok(None);
+                    }
+                    let mut k = next_non_trivia_token(tokens, after_name + 1);
+                    if !matches!(tokens.get(k).map(|t| &t.token), Some(Token::LParen)) {
+                        return Ok(None);
+                    }
+                    k = next_non_trivia_token(tokens, k + 1);
+                    let mut columns = Vec::new();
+                    loop {
+                        let (column, after_column) = misc_take_ident(tokens, k);
+                        if column.is_empty() {
+                            break;
+                        }
+                        columns.push(column);
+                        let next = next_non_trivia_token(tokens, after_column);
+                        if matches!(tokens.get(next).map(|t| &t.token), Some(Token::Comma)) {
+                            k = next_non_trivia_token(tokens, next + 1);
+                            continue;
+                        }
+                        k = next;
+                        break;
+                    }
+                    if !matches!(tokens.get(k).map(|t| &t.token), Some(Token::RParen)) {
+                        return Ok(None);
+                    }
+                    return Ok(Some((
+                        SealdbStatement::AddStatsExtended(AddStatsExtendedStmt {
+                            table,
+                            name,
+                            columns,
+                        }),
+                        tokens.len(),
+                    )));
+                }
+                if prev_word.as_deref() == Some("DROP") {
+                    let name_idx = next_non_trivia_token(tokens, j + 1);
+                    let (name, _) = misc_take_ident(tokens, name_idx);
+                    return Ok(Some((
+                        SealdbStatement::DropStatsExtended(DropStatsExtendedStmt { table, name }),
+                        tokens.len(),
+                    )));
+                }
+                return Ok(None);
+            }
+            prev_word = Some(word);
+        }
+        j += 1;
+    }
+    Ok(None)
+}
+
+fn misc_parse_plan_replayer(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    stmt_end_offset: usize,
+) -> Result<(SealdbStatement, usize), Error> {
+    let replayer_idx = next_non_trivia_token(tokens, 1);
+    let mut pos = next_non_trivia_token(tokens, replayer_idx + 1);
+    if admin_keyword_at(tokens, pos, "LOAD") {
+        let string_idx = next_non_trivia_token(tokens, pos + 1);
+        let (file, after) = misc_take_string_literal(tokens, string_idx)?;
+        return Ok((
+            SealdbStatement::PlanReplayer(PlanReplayerStmt {
+                load: true,
+                capture: false,
+                remove: false,
+                analyze: false,
+                file,
+                sql_digest: String::new(),
+                plan_digest: String::new(),
+                stmt_sql: String::new(),
+            }),
+            after,
+        ));
+    }
+    if admin_keyword_at(tokens, pos, "CAPTURE") {
+        pos = next_non_trivia_token(tokens, pos + 1);
+        let mut remove = false;
+        if admin_keyword_at(tokens, pos, "REMOVE") {
+            remove = true;
+            pos = next_non_trivia_token(tokens, pos + 1);
+        }
+        let (sql_digest, after_sql) = misc_take_string_literal(tokens, pos)?;
+        let plan_idx = next_non_trivia_token(tokens, after_sql);
+        let (plan_digest, after_plan) = misc_take_string_literal(tokens, plan_idx)?;
+        return Ok((
+            SealdbStatement::PlanReplayer(PlanReplayerStmt {
+                load: false,
+                capture: true,
+                remove,
+                analyze: false,
+                file: String::new(),
+                sql_digest,
+                plan_digest,
+                stmt_sql: String::new(),
+            }),
+            after_plan,
+        ));
+    }
+    let mut analyze = false;
+    let mut consumed_end = replayer_idx + 1;
+    pos = next_non_trivia_token(tokens, consumed_end);
+    if admin_keyword_at(tokens, pos, "DUMP") {
+        consumed_end = pos + 1;
+        pos = next_non_trivia_token(tokens, consumed_end);
+    }
+    if admin_keyword_at(tokens, pos, "EXPLAIN") {
+        consumed_end = pos + 1;
+        pos = next_non_trivia_token(tokens, consumed_end);
+    }
+    if admin_keyword_at(tokens, pos, "ANALYZE") {
+        analyze = true;
+        consumed_end = pos + 1;
+        pos = next_non_trivia_token(tokens, consumed_end);
+    }
+    if let Some(file) = match tokens.get(pos).map(|t| &t.token) {
+        Some(Token::SingleQuotedString(value)) | Some(Token::DoubleQuotedString(value)) => {
+            Some(value.clone())
+        }
+        _ => None,
+    } {
+        return Ok((
+            SealdbStatement::PlanReplayer(PlanReplayerStmt {
+                load: false,
+                capture: false,
+                remove: false,
+                analyze,
+                file,
+                sql_digest: String::new(),
+                plan_digest: String::new(),
+                stmt_sql: String::new(),
+            }),
+            pos + 1,
+        ));
+    }
+    let stmt_sql = if consumed_end >= 1 && consumed_end - 1 < tokens.len() {
+        misc_source_after_token(sql, &tokens[consumed_end - 1], stmt_end_offset)
+    } else {
+        String::new()
+    };
+    Ok((
+        SealdbStatement::PlanReplayer(PlanReplayerStmt {
+            load: false,
+            capture: false,
+            remove: false,
+            analyze,
+            file: String::new(),
+            sql_digest: String::new(),
+            plan_digest: String::new(),
+            stmt_sql,
+        }),
+        tokens.len(),
+    ))
+}
+
+fn misc_parse_change(tokens: &[TokenWithSpan]) -> Result<(SealdbStatement, usize), Error> {
+    let mut pos = next_non_trivia_token(tokens, 1);
+    let (node_type, after_type) = misc_take_ident(tokens, pos);
+    if node_type.is_empty() {
+        return Err(Error::unsupported("CHANGE without node type"));
+    }
+    pos = next_non_trivia_token(tokens, after_type);
+    if !admin_keyword_at(tokens, pos, "TO") {
+        return Err(Error::unsupported("CHANGE without TO"));
+    }
+    pos = next_non_trivia_token(tokens, pos + 1);
+    if !admin_keyword_at(tokens, pos, "NODE_STATE") {
+        return Err(Error::unsupported("CHANGE without NODE_STATE"));
+    }
+    pos = next_non_trivia_token(tokens, pos + 1);
+    if matches!(tokens.get(pos).map(|t| &t.token), Some(Token::Eq)) {
+        pos = next_non_trivia_token(tokens, pos + 1);
+    }
+    let (state, after_state) = misc_take_ident(tokens, pos);
+    pos = next_non_trivia_token(tokens, after_state);
+    if !admin_keyword_at(tokens, pos, "FOR") {
+        return Err(Error::unsupported("CHANGE without FOR NODE_ID"));
+    }
+    pos = next_non_trivia_token(tokens, pos + 1);
+    if !admin_keyword_at(tokens, pos, "NODE_ID") {
+        return Err(Error::unsupported("CHANGE without NODE_ID"));
+    }
+    pos = next_non_trivia_token(tokens, pos + 1);
+    let (node_id, after_id) = misc_take_ident(tokens, pos);
+    Ok((
+        SealdbStatement::Change(ChangeStmt {
+            node_type,
+            state,
+            node_id,
+        }),
+        after_id,
+    ))
+}
+
+fn misc_parse_alter_instance(
+    tokens: &[TokenWithSpan],
+    after_instance: usize,
+) -> Result<(SealdbStatement, usize), Error> {
+    let mut reload_tls = false;
+    let mut no_rollback_on_error = false;
+    let mut consumed = after_instance + 1;
+    loop {
+        let cur = next_non_trivia_token(tokens, consumed);
+        if cur >= tokens.len() {
+            break;
+        }
+        if admin_keyword_at(tokens, cur, "RELOAD") {
+            let tls = next_non_trivia_token(tokens, cur + 1);
+            if !admin_keyword_at(tokens, tls, "TLS") {
+                return Err(Error::unsupported("ALTER INSTANCE RELOAD without TLS"));
+            }
+            reload_tls = true;
+            consumed = tls + 1;
+            continue;
+        }
+        if admin_keyword_at(tokens, cur, "NO") {
+            let rollback = next_non_trivia_token(tokens, cur + 1);
+            if !admin_keyword_at(tokens, rollback, "ROLLBACK") {
+                return Err(Error::unsupported("ALTER INSTANCE NO without ROLLBACK"));
+            }
+            let on = next_non_trivia_token(tokens, rollback + 1);
+            if !admin_keyword_at(tokens, on, "ON") {
+                return Err(Error::unsupported("ALTER INSTANCE NO ROLLBACK without ON"));
+            }
+            let error = next_non_trivia_token(tokens, on + 1);
+            if !admin_keyword_at(tokens, error, "ERROR") {
+                return Err(Error::unsupported(
+                    "ALTER INSTANCE NO ROLLBACK ON without ERROR",
+                ));
+            }
+            no_rollback_on_error = true;
+            consumed = error + 1;
+            continue;
+        }
+        break;
+    }
+    if !reload_tls {
+        return Err(Error::unsupported("ALTER INSTANCE without RELOAD TLS"));
+    }
+    Ok((
+        SealdbStatement::AlterInstance(AlterInstanceStmt {
+            reload_tls,
+            no_rollback_on_error,
+        }),
+        consumed,
+    ))
+}
+
+fn misc_parse_set_password(tokens: &[TokenWithSpan]) -> Result<(SealdbStatement, usize), Error> {
+    let password_kw = next_non_trivia_token(tokens, 1);
+    let mut pos = next_non_trivia_token(tokens, password_kw + 1);
+    let mut user = None;
+    if admin_keyword_at(tokens, pos, "FOR") {
+        let identity_start = next_non_trivia_token(tokens, pos + 1);
+        let (ident, after_ident) = match parse_grant_user_identity_tokens(tokens, identity_start)? {
+            Some((identity, end)) => (Some(identity), end),
+            None => return Err(Error::new(ERR_PARSE_ERROR, "missing user")),
+        };
+        user = ident;
+        pos = after_ident;
+    }
+    let eq_idx = next_non_trivia_token(tokens, pos);
+    if !matches!(tokens.get(eq_idx).map(|t| &t.token), Some(Token::Eq)) {
+        return Err(Error::unsupported("SET PASSWORD without ="));
+    }
+    let value_idx = next_non_trivia_token(tokens, eq_idx + 1);
+    let (password, consumed) = misc_take_ident(tokens, value_idx);
+    Ok((
+        SealdbStatement::SetPwd(SetPwdStmt { user, password }),
+        consumed,
+    ))
+}
+
+fn misc_dispatch(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    stmt_start_offset: usize,
+    stmt_end_offset: usize,
+) -> Result<Option<(SealdbStatement, usize)>, Error> {
+    let after1 = next_non_trivia_token(tokens, 1);
+    if admin_keyword_at(tokens, 0, "DO") {
+        let expr_sql = misc_source_after_token(sql, &tokens[0], stmt_end_offset);
+        if expr_sql.is_empty() {
+            return Err(Error::unsupported("DO without expressions"));
+        }
+        let exprs = super::lower::lower_do_expressions(&expr_sql)?;
+        return Ok(Some((SealdbStatement::Do(DoStmt { exprs }), tokens.len())));
+    }
+    if admin_keyword_at(tokens, 0, "SHUTDOWN") {
+        return Ok(Some((SealdbStatement::Shutdown(ShutdownStmt), 1)));
+    }
+    if admin_keyword_at(tokens, 0, "TRACE") {
+        let mut consumed_end = 1usize;
+        let mut format = "row".to_string();
+        let mut trace_plan = false;
+        let mut target = String::new();
+        let mut pos = next_non_trivia_token(tokens, consumed_end);
+        if admin_keyword_at(tokens, pos, "PLAN") {
+            trace_plan = true;
+            consumed_end = pos + 1;
+            pos = next_non_trivia_token(tokens, consumed_end);
+            if admin_keyword_at(tokens, pos, "TARGET") {
+                consumed_end = pos + 1;
+                pos = next_non_trivia_token(tokens, consumed_end);
+                if matches!(tokens.get(pos).map(|t| &t.token), Some(Token::Eq)) {
+                    consumed_end = pos + 1;
+                    pos = next_non_trivia_token(tokens, consumed_end);
+                }
+                let (value, after) = misc_take_ident(tokens, pos);
+                target = value;
+                if after > pos {
+                    consumed_end = after;
+                }
+            }
+            pos = next_non_trivia_token(tokens, consumed_end);
+        }
+        if admin_keyword_at(tokens, pos, "FORMAT") {
+            consumed_end = pos + 1;
+            pos = next_non_trivia_token(tokens, consumed_end);
+            if matches!(tokens.get(pos).map(|t| &t.token), Some(Token::Eq)) {
+                consumed_end = pos + 1;
+                pos = next_non_trivia_token(tokens, consumed_end);
+            }
+            let (value, after) = misc_take_ident(tokens, pos);
+            format = value;
+            if after > pos {
+                consumed_end = after;
+            }
+        }
+        let stmt_sql = misc_source_after_token(
+            sql,
+            &tokens[consumed_end.saturating_sub(1).min(tokens.len() - 1)],
+            stmt_end_offset,
+        );
+        if stmt_sql.is_empty() {
+            return Err(Error::unsupported("TRACE without statement"));
+        }
+        return Ok(Some((
+            SealdbStatement::Trace(TraceStmt {
+                format,
+                trace_plan,
+                target,
+                stmt_sql,
+            }),
+            tokens.len(),
+        )));
+    }
+    if admin_keyword_at(tokens, 0, "PLAN") {
+        if admin_keyword_at(tokens, after1, "REPLAYER") {
+            let (statement, consumed) = misc_parse_plan_replayer(sql, tokens, stmt_end_offset)?;
+            return Ok(Some((statement, consumed)));
+        }
+        return Ok(None);
+    }
+    if admin_keyword_at(tokens, 0, "BACKUP") || admin_keyword_at(tokens, 0, "RESTORE") {
+        let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+        return Ok(Some((
+            SealdbStatement::BRIE(BRIEStmt { raw_sql }),
+            tokens.len(),
+        )));
+    }
+    if admin_keyword_at(tokens, 0, "IMPORT") {
+        if !admin_keyword_at(tokens, after1, "INTO") {
+            return Ok(None);
+        }
+        let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+        return Ok(Some((
+            SealdbStatement::ImportInto(ImportIntoStmt { raw_sql }),
+            tokens.len(),
+        )));
+    }
+    if admin_keyword_at(tokens, 0, "SPLIT") {
+        let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+        return Ok(Some((
+            SealdbStatement::SplitRegion(SplitRegionStmt { raw_sql }),
+            tokens.len(),
+        )));
+    }
+    if admin_keyword_at(tokens, 0, "DISTRIBUTE") {
+        let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+        return Ok(Some((
+            SealdbStatement::DistributeTable(DistributeTableStmt { raw_sql }),
+            tokens.len(),
+        )));
+    }
+    if admin_keyword_at(tokens, 0, "RECOMMEND") {
+        if !admin_keyword_at(tokens, after1, "INDEX") {
+            return Ok(None);
+        }
+        let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+        return Ok(Some((
+            SealdbStatement::RecommendIndex(RecommendIndexStmt { raw_sql }),
+            tokens.len(),
+        )));
+    }
+    if admin_keyword_at(tokens, 0, "CALIBRATE") {
+        if !admin_keyword_at(tokens, after1, "RESOURCE") {
+            return Ok(None);
+        }
+        let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+        return Ok(Some((
+            SealdbStatement::CalibrateResource(CalibrateResourceStmt { raw_sql }),
+            tokens.len(),
+        )));
+    }
+    if admin_keyword_at(tokens, 0, "FLASHBACK") {
+        let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+        let statement = if misc_flashback_to_version(tokens) {
+            SealdbStatement::FlashBackToTimestamp(FlashBackToTimestampStmt { raw_sql })
+        } else if admin_keyword_at(tokens, after1, "DATABASE")
+            || admin_keyword_at(tokens, after1, "SCHEMA")
+        {
+            SealdbStatement::FlashBackDatabase(FlashBackDatabaseStmt { raw_sql })
+        } else {
+            SealdbStatement::FlashBackTable(FlashBackTableStmt { raw_sql })
+        };
+        return Ok(Some((statement, tokens.len())));
+    }
+    if admin_keyword_at(tokens, 0, "RECOVER") {
+        if !admin_keyword_at(tokens, after1, "TABLE") {
+            return Ok(None);
+        }
+        let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+        return Ok(Some((
+            SealdbStatement::RecoverTable(RecoverTableStmt { raw_sql }),
+            tokens.len(),
+        )));
+    }
+    if admin_keyword_at(tokens, 0, "QUERY") {
+        if !admin_keyword_at(tokens, after1, "WATCH") {
+            return Ok(None);
+        }
+        let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+        let after_watch = next_non_trivia_token(tokens, after1 + 1);
+        let statement = if admin_keyword_at(tokens, after_watch, "REMOVE") {
+            SealdbStatement::DropQueryWatch(DropQueryWatchStmt { raw_sql })
+        } else {
+            SealdbStatement::AddQueryWatch(AddQueryWatchStmt { raw_sql })
+        };
+        return Ok(Some((statement, tokens.len())));
+    }
+    if admin_keyword_at(tokens, 0, "BINLOG") {
+        let pos = next_non_trivia_token(tokens, 1);
+        let (payload, consumed) = misc_take_ident(tokens, pos);
+        return Ok(Some((
+            SealdbStatement::Binlog(BinlogStmt { payload }),
+            consumed,
+        )));
+    }
+    if admin_keyword_at(tokens, 0, "CHANGE") {
+        if admin_keyword_at(tokens, after1, "PUMP") || admin_keyword_at(tokens, after1, "DRAINER") {
+            let (statement, consumed) = misc_parse_change(tokens)?;
+            return Ok(Some((statement, consumed)));
+        }
+        return Ok(None);
+    }
+    if admin_keyword_at(tokens, 0, "LOAD") {
+        if !admin_keyword_at(tokens, after1, "STATS") {
+            return Ok(None);
+        }
+        let string_idx = next_non_trivia_token(tokens, after1 + 1);
+        let is_string = matches!(
+            tokens.get(string_idx).map(|t| &t.token),
+            Some(Token::SingleQuotedString(_)) | Some(Token::DoubleQuotedString(_))
+        );
+        if !is_string {
+            let pos = tokens
+                .get(string_idx)
+                .and_then(|t| location_byte_offset(sql, t.span.start))
+                .unwrap_or_else(|| sql.len().saturating_sub(1));
+            return Err(tidb_syntax_error_at(sql, pos));
+        }
+        let (path, consumed) = misc_take_string_literal(tokens, string_idx)?;
+        return Ok(Some((
+            SealdbStatement::LoadStats(LoadStatsStmt { path }),
+            consumed,
+        )));
+    }
+    if admin_keyword_at(tokens, 0, "LOCK") {
+        if admin_keyword_at(tokens, after1, "STATS") {
+            let (tables, consumed) = misc_parse_table_name_list(tokens, after1 + 1)?;
+            return Ok(Some((
+                SealdbStatement::LockStats(LockStatsStmt { tables }),
+                consumed,
+            )));
+        }
+        if admin_keyword_at(tokens, after1, "TABLES") || admin_keyword_at(tokens, after1, "TABLE") {
+            let (statement, consumed) = misc_parse_lock_tables(tokens, after1 + 1)?;
+            return Ok(Some((statement, consumed)));
+        }
+        return Ok(None);
+    }
+    if admin_keyword_at(tokens, 0, "UNLOCK") {
+        if admin_keyword_at(tokens, after1, "STATS") {
+            let (tables, consumed) = misc_parse_table_name_list(tokens, after1 + 1)?;
+            return Ok(Some((
+                SealdbStatement::UnlockStats(UnlockStatsStmt { tables }),
+                consumed,
+            )));
+        }
+        if admin_keyword_at(tokens, after1, "TABLES") || admin_keyword_at(tokens, after1, "TABLE") {
+            return Ok(Some((
+                SealdbStatement::CleanupTableLock(CleanupTableLockStmt { tables: Vec::new() }),
+                after1 + 1,
+            )));
+        }
+        return Ok(None);
+    }
+    if admin_keyword_at(tokens, 0, "OPTIMIZE") {
+        let mut pos = next_non_trivia_token(tokens, 1);
+        if admin_keyword_at(tokens, pos, "NO_WRITE_TO_BINLOG")
+            || admin_keyword_at(tokens, pos, "LOCAL")
+        {
+            pos = next_non_trivia_token(tokens, pos + 1);
+        }
+        if !admin_keyword_at(tokens, pos, "TABLE") {
+            return Err(Error::unsupported("OPTIMIZE without TABLE"));
+        }
+        let (tables, consumed) = misc_parse_table_name_list(tokens, pos + 1)?;
+        return Ok(Some((
+            SealdbStatement::OptimizeTable(OptimizeTableStmt { tables }),
+            consumed,
+        )));
+    }
+    if admin_keyword_at(tokens, 0, "REPAIR") {
+        let mut pos = next_non_trivia_token(tokens, 1);
+        if admin_keyword_at(tokens, pos, "NO_WRITE_TO_BINLOG")
+            || admin_keyword_at(tokens, pos, "LOCAL")
+        {
+            pos = next_non_trivia_token(tokens, pos + 1);
+        }
+        if !admin_keyword_at(tokens, pos, "TABLE") {
+            return Err(Error::unsupported("REPAIR without TABLE"));
+        }
+        let (tables, consumed) = misc_parse_table_name_list(tokens, pos + 1)?;
+        return Ok(Some((
+            SealdbStatement::RepairTable(RepairTableStmt { tables }),
+            consumed,
+        )));
+    }
+    if admin_keyword_at(tokens, 0, "ADMIN") {
+        if admin_keyword_at(tokens, after1, "CLEANUP") {
+            let table_idx = next_non_trivia_token(tokens, after1 + 1);
+            if !admin_keyword_at(tokens, table_idx, "TABLE") {
+                return Err(Error::unsupported("ADMIN CLEANUP without TABLE"));
+            }
+            let lock_idx = next_non_trivia_token(tokens, table_idx + 1);
+            if !admin_keyword_at(tokens, lock_idx, "LOCK") {
+                return Err(Error::unsupported("ADMIN CLEANUP TABLE without LOCK"));
+            }
+            let (tables, consumed) = misc_parse_table_name_list(tokens, lock_idx + 1)?;
+            return Ok(Some((
+                SealdbStatement::CleanupTableLock(CleanupTableLockStmt { tables }),
+                consumed,
+            )));
+        }
+        if admin_keyword_at(tokens, after1, "RELOAD") {
+            let after_reload = next_non_trivia_token(tokens, after1 + 1);
+            if admin_keyword_at(tokens, after_reload, "STATS_EXTENDED") {
+                return Ok(Some((
+                    SealdbStatement::AdminReloadStatsExtended(AdminReloadStatsExtendedStmt),
+                    after_reload + 1,
+                )));
+            }
+        }
+        return Ok(None);
+    }
+    if admin_keyword_at(tokens, 0, "ALTER") {
+        if admin_keyword_at(tokens, after1, "TABLE") {
+            if let Some((statement, consumed)) = misc_try_alter_stats_extended(tokens)? {
+                return Ok(Some((statement, consumed)));
+            }
+            if misc_statement_has_word(tokens, "COMPACT") {
+                let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+                let (table, _) = misc_parse_table_name(tokens, after1 + 1)?;
+                let partitions = compact_partition_names(&raw_sql);
+                return Ok(Some((
+                    SealdbStatement::CompactTable(CompactTableStmt {
+                        table,
+                        partitions,
+                        raw_sql,
+                    }),
+                    tokens.len(),
+                )));
+            }
+            return Ok(None);
+        }
+        if admin_keyword_at(tokens, after1, "RESOURCE") {
+            let group_idx = next_non_trivia_token(tokens, after1 + 1);
+            if admin_keyword_at(tokens, group_idx, "GROUP") {
+                let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+                let (name, _) = misc_parse_resource_group_name(tokens, group_idx + 1, false);
+                return Ok(Some((
+                    SealdbStatement::AlterResourceGroup(AlterResourceGroupStmt { name, raw_sql }),
+                    tokens.len(),
+                )));
+            }
+            return Ok(None);
+        }
+        if admin_keyword_at(tokens, after1, "PLACEMENT") {
+            let policy_idx = next_non_trivia_token(tokens, after1 + 1);
+            if admin_keyword_at(tokens, policy_idx, "POLICY") {
+                let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+                return Ok(Some((
+                    SealdbStatement::AlterPlacementPolicy(AlterPlacementPolicyStmt { raw_sql }),
+                    tokens.len(),
+                )));
+            }
+            return Ok(None);
+        }
+        if admin_keyword_at(tokens, after1, "DATABASE")
+            || admin_keyword_at(tokens, after1, "SCHEMA")
+        {
+            let statement = misc_parse_alter_database(tokens, after1 + 1)?;
+            return Ok(Some((
+                SealdbStatement::AlterDatabase(statement),
+                tokens.len(),
+            )));
+        }
+        if admin_keyword_at(tokens, after1, "INSTANCE") {
+            let (statement, consumed) = misc_parse_alter_instance(tokens, after1)?;
+            return Ok(Some((statement, consumed)));
+        }
+        return Ok(None);
+    }
+    if admin_keyword_at(tokens, 0, "SET") {
+        let character_idx = next_non_trivia_token(tokens, 1);
+        if admin_keyword_at(tokens, character_idx, "CHARACTER") {
+            let set_idx = next_non_trivia_token(tokens, character_idx + 1);
+            if admin_keyword_at(tokens, set_idx, "SET") {
+                let value_idx = next_non_trivia_token(tokens, set_idx + 1);
+                let (value, consumed) = misc_take_ident(tokens, value_idx);
+                if consumed > value_idx {
+                    return Ok(Some((
+                        SealdbStatement::SetCharacterSet(SetCharacterSetStmt { charset: value }),
+                        consumed,
+                    )));
+                }
+            }
+        }
+        if admin_keyword_at(tokens, after1, "PASSWORD") {
+            let (statement, consumed) = misc_parse_set_password(tokens)?;
+            return Ok(Some((statement, consumed)));
+        }
+        if admin_keyword_at(tokens, after1, "RESOURCE") {
+            let group_idx = next_non_trivia_token(tokens, after1 + 1);
+            if admin_keyword_at(tokens, group_idx, "GROUP") {
+                let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+                return Ok(Some((
+                    SealdbStatement::SetResourceGroup(SetResourceGroupStmt { raw_sql }),
+                    tokens.len(),
+                )));
+            }
+        }
+        return Ok(None);
+    }
+    if admin_keyword_at(tokens, 0, "CREATE") {
+        if admin_keyword_at(tokens, after1, "RESOURCE") {
+            let group_idx = next_non_trivia_token(tokens, after1 + 1);
+            if admin_keyword_at(tokens, group_idx, "GROUP") {
+                let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+                let (name, _) = misc_parse_resource_group_name(tokens, group_idx + 1, true);
+                return Ok(Some((
+                    SealdbStatement::CreateResourceGroup(CreateResourceGroupStmt { name, raw_sql }),
+                    tokens.len(),
+                )));
+            }
+            return Ok(None);
+        }
+        if admin_keyword_at(tokens, after1, "PLACEMENT") {
+            let policy_idx = next_non_trivia_token(tokens, after1 + 1);
+            if admin_keyword_at(tokens, policy_idx, "POLICY") {
+                let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+                return Ok(Some((
+                    SealdbStatement::CreatePlacementPolicy(CreatePlacementPolicyStmt { raw_sql }),
+                    tokens.len(),
+                )));
+            }
+        }
+        return Ok(None);
+    }
+    if admin_keyword_at(tokens, 0, "DROP") {
+        if admin_keyword_at(tokens, after1, "STATS")
+            || admin_keyword_at(tokens, after1, "STATISTICS")
+        {
+            let (tables, consumed) = misc_parse_table_name_list(tokens, after1 + 1)?;
+            return Ok(Some((
+                SealdbStatement::DropStats(DropStatsStmt { tables }),
+                consumed,
+            )));
+        }
+        if admin_keyword_at(tokens, after1, "PLACEMENT") {
+            let policy_idx = next_non_trivia_token(tokens, after1 + 1);
+            if admin_keyword_at(tokens, policy_idx, "POLICY") {
+                let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+                return Ok(Some((
+                    SealdbStatement::DropPlacementPolicy(DropPlacementPolicyStmt { raw_sql }),
+                    tokens.len(),
+                )));
+            }
+        }
+        if admin_keyword_at(tokens, after1, "RESOURCE") {
+            let group_idx = next_non_trivia_token(tokens, after1 + 1);
+            if admin_keyword_at(tokens, group_idx, "GROUP") {
+                let raw_sql = misc_raw_source(sql, stmt_start_offset, stmt_end_offset);
+                let mut pos = group_idx + 1;
+                let mut if_exists = false;
+                let if_idx = next_non_trivia_token(tokens, pos);
+                if admin_keyword_at(tokens, if_idx, "IF") {
+                    let after_if = next_non_trivia_token(tokens, if_idx + 1);
+                    if admin_keyword_at(tokens, after_if, "EXISTS") {
+                        if_exists = true;
+                        pos = after_if + 1;
+                    }
+                }
+                let (name, _) = misc_parse_resource_group_name(tokens, pos, false);
+                return Ok(Some((
+                    SealdbStatement::DropResourceGroup(DropResourceGroupStmt {
+                        name,
+                        if_exists,
+                        raw_sql,
+                    }),
+                    tokens.len(),
+                )));
+            }
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
 pub(crate) type AnalyzeTableExtra = (
     Vec<String>,
     Vec<String>,
