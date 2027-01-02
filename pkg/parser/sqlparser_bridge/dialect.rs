@@ -18,6 +18,7 @@ use crate::ast::CheckDef;
 use crate::ast::ExplainFormat;
 use crate::ast::dml::CteMaterialize;
 use crate::ast::internal;
+use sealdb_errno::{ERR_PARSE_ERROR, Error};
 
 /// TiDB-facing dialect. sqlparser's MySQL dialect is the starting point;
 /// extra TiDB syntax is handled by dialect hooks + lowering.
@@ -6063,7 +6064,7 @@ pub(crate) type AnalyzeTableExtra = (
 );
 pub(crate) type AnalyzeTableExtras = Vec<Option<AnalyzeTableExtra>>;
 
-fn analyze_ident_token_value(token: &Token) -> Option<String> {
+fn ident_token_value(token: &Token) -> Option<String> {
     match token {
         Token::Word(word) => Some(word.value.clone()),
         Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => Some(value.clone()),
@@ -6075,7 +6076,7 @@ fn analyze_ident_token_value(token: &Token) -> Option<String> {
 /// Parse one `[catalog.][schema.]table` name, returning the final component
 /// (the form `AnalyzeTableStmt.tables` stores) and the token index after it.
 fn parse_analyze_table_name(tokens: &[TokenWithSpan], start: usize) -> Option<(String, usize)> {
-    let mut value = analyze_ident_token_value(&tokens.get(start)?.token)?;
+    let mut value = ident_token_value(&tokens.get(start)?.token)?;
     let mut end = start + 1;
     loop {
         let dot = next_non_trivia_token(tokens, end);
@@ -6085,7 +6086,7 @@ fn parse_analyze_table_name(tokens: &[TokenWithSpan], start: usize) -> Option<(S
         let part = next_non_trivia_token(tokens, dot + 1);
         let Some(next_value) = tokens
             .get(part)
-            .and_then(|token| analyze_ident_token_value(&token.token))
+            .and_then(|token| ident_token_value(&token.token))
         else {
             return Some((value, end));
         };
@@ -6107,7 +6108,7 @@ fn parse_analyze_name_list(
     let mut pos = next_non_trivia_token(tokens, start);
     while let Some(name) = tokens
         .get(pos)
-        .and_then(|token| analyze_ident_token_value(&token.token))
+        .and_then(|token| ident_token_value(&token.token))
     {
         names.push(name);
         if first.is_none() {
@@ -6119,7 +6120,7 @@ fn parse_analyze_name_list(
             pos = next_non_trivia_token(tokens, next + 1);
             if tokens
                 .get(pos)
-                .and_then(|token| analyze_ident_token_value(&token.token))
+                .and_then(|token| ident_token_value(&token.token))
                 .is_none()
             {
                 return (names, first, last, pos);
@@ -6365,10 +6366,358 @@ fn normalize_analyze_table_tokens(
     (out, extras, incremental)
 }
 
+/// Per-statement `LOAD DATA [LOCAL] INFILE …` extras carried from token
+/// normalization to lowering.
+pub(crate) struct LoadDataExtra {
+    pub local: bool,
+    pub path: String,
+    pub schema: Option<String>,
+    pub table: String,
+    pub fields_terminated_by: String,
+    pub lines_terminated_by: String,
+    pub ignore_lines: u64,
+    pub columns: Vec<String>,
+}
+
+pub(crate) type LoadDataExtras = Vec<Option<LoadDataExtra>>;
+
+fn string_token_value(token: &Token) -> Option<String> {
+    match token {
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// `SET NAMES '__sealdb_load__'` placeholder for a consumed `LOAD DATA`
+/// statement (sqlparser only knows the Hive `LOAD DATA INPATH` form).
+fn load_placeholder_tokens(span: Span) -> Vec<TokenWithSpan> {
+    vec![
+        TokenWithSpan {
+            token: Token::make_word("SET", None),
+            span,
+        },
+        space_token(span),
+        TokenWithSpan {
+            token: Token::make_word("NAMES", None),
+            span,
+        },
+        space_token(span),
+        TokenWithSpan {
+            token: Token::SingleQuotedString("__sealdb_load__".to_string()),
+            span,
+        },
+    ]
+}
+
+fn parse_load_data_qualified_name(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Result<(Option<String>, String, usize), Error> {
+    let first_pos = next_non_trivia_token(tokens, start);
+    let first = tokens
+        .get(first_pos)
+        .and_then(|token| ident_token_value(&token.token))
+        .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "missing sequence name"))?;
+    let after_first = next_non_trivia_token(tokens, first_pos + 1);
+    if matches!(
+        tokens.get(after_first).map(|token| &token.token),
+        Some(Token::Period)
+    ) {
+        let second_pos = next_non_trivia_token(tokens, after_first + 1);
+        let second = tokens
+            .get(second_pos)
+            .and_then(|token| ident_token_value(&token.token))
+            .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "missing sequence name"))?;
+        Ok((Some(first), second, second_pos + 1))
+    } else {
+        Ok((None, first, first_pos + 1))
+    }
+}
+
+fn parse_load_data_signed_number(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Result<(i64, usize), Error> {
+    let mut pos = start;
+    let (negative, has_sign) = match tokens.get(pos).map(|token| &token.token) {
+        Some(Token::Minus) => (true, true),
+        Some(Token::Plus) => (false, true),
+        _ => (false, false),
+    };
+    if has_sign {
+        pos += 1;
+    }
+    let (raw, next) = match tokens.get(pos).map(|token| &token.token) {
+        Some(Token::Number(value, _))
+            if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (value.as_str(), pos + 1)
+        }
+        _ => return Err(Error::new(ERR_PARSE_ERROR, "expected sequence number")),
+    };
+    let mut value: i64 = raw
+        .parse()
+        .map_err(|_| Error::new(ERR_PARSE_ERROR, format!("invalid sequence number {raw}")))?;
+    if negative {
+        value = -value;
+    }
+    Ok((value, next))
+}
+
+/// Parse a statement-initial `LOAD DATA [LOCAL] INFILE …` token slice.
+/// Returns `None` when the statement is not a MySQL `LOAD DATA INFILE`
+/// statement (so it stays on the regular sqlparser path), or the consumed
+/// token count and parsed fields.
+fn parse_load_data_statement_tokens(
+    tokens: &[TokenWithSpan],
+) -> Result<Option<(usize, LoadDataExtra)>, Error> {
+    if !tokens
+        .first()
+        .is_some_and(|token| token_is_unquoted_word(&token.token, "LOAD"))
+    {
+        return Ok(None);
+    }
+    let after_load = next_non_trivia_token(tokens, 1);
+    if !tokens
+        .get(after_load)
+        .is_some_and(|token| token_is_unquoted_word(&token.token, "DATA"))
+    {
+        return Ok(None);
+    }
+    let mut pos = next_non_trivia_token(tokens, after_load + 1);
+    let mut local = false;
+    if tokens
+        .get(pos)
+        .is_some_and(|token| token_is_unquoted_word(&token.token, "LOCAL"))
+    {
+        local = true;
+        pos = next_non_trivia_token(tokens, pos + 1);
+    }
+    if !tokens
+        .get(pos)
+        .is_some_and(|token| token_is_unquoted_word(&token.token, "INFILE"))
+    {
+        return Ok(None);
+    }
+    pos = next_non_trivia_token(tokens, pos + 1);
+    let path = tokens
+        .get(pos)
+        .and_then(|token| string_token_value(&token.token))
+        .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "expected string literal"))?;
+    pos = next_non_trivia_token(tokens, pos + 1);
+    if tokens.get(pos).is_some_and(|token| {
+        token_is_unquoted_word(&token.token, "REPLACE")
+            || token_is_unquoted_word(&token.token, "IGNORE")
+    }) {
+        // MVB: accept and ignore REPLACE/IGNORE keyword before INTO.
+        pos = next_non_trivia_token(tokens, pos + 1);
+    }
+    if !tokens
+        .get(pos)
+        .is_some_and(|token| token_is_unquoted_word(&token.token, "INTO"))
+    {
+        return Err(Error::new(ERR_PARSE_ERROR, "LOAD DATA missing INTO TABLE"));
+    }
+    pos = next_non_trivia_token(tokens, pos + 1);
+    if !tokens
+        .get(pos)
+        .is_some_and(|token| token_is_unquoted_word(&token.token, "TABLE"))
+    {
+        return Err(Error::new(ERR_PARSE_ERROR, "LOAD DATA missing INTO TABLE"));
+    }
+    pos = next_non_trivia_token(tokens, pos + 1);
+    let (schema, table, after_name) = parse_load_data_qualified_name(tokens, pos)?;
+    pos = after_name;
+    let mut fields_terminated_by = "\t".to_string();
+    let mut lines_terminated_by = "\n".to_string();
+    let mut ignore_lines = 0u64;
+    let mut columns = Vec::new();
+    loop {
+        let current = next_non_trivia_token(tokens, pos);
+        let Some(token) = tokens.get(current).map(|token| &token.token) else {
+            pos = current;
+            break;
+        };
+        if token_is_unquoted_word(token, "FIELDS") || token_is_unquoted_word(token, "COLUMNS") {
+            let after_kw = next_non_trivia_token(tokens, current + 1);
+            if !tokens
+                .get(after_kw)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "TERMINATED"))
+            {
+                return Err(Error::unsupported("LOAD DATA FIELDS option"));
+            }
+            let after_terminated = next_non_trivia_token(tokens, after_kw + 1);
+            if !tokens
+                .get(after_terminated)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "BY"))
+            {
+                return Err(Error::new(
+                    ERR_PARSE_ERROR,
+                    "LOAD DATA FIELDS TERMINATED BY",
+                ));
+            }
+            let value_pos = next_non_trivia_token(tokens, after_terminated + 1);
+            fields_terminated_by = tokens
+                .get(value_pos)
+                .and_then(|token| string_token_value(&token.token))
+                .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "expected string literal"))?;
+            pos = value_pos + 1;
+            continue;
+        }
+        if token_is_unquoted_word(token, "LINES") {
+            let after_kw = next_non_trivia_token(tokens, current + 1);
+            if !tokens
+                .get(after_kw)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "TERMINATED"))
+            {
+                return Err(Error::unsupported("LOAD DATA LINES option"));
+            }
+            let after_terminated = next_non_trivia_token(tokens, after_kw + 1);
+            if !tokens
+                .get(after_terminated)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "BY"))
+            {
+                return Err(Error::new(ERR_PARSE_ERROR, "LOAD DATA LINES TERMINATED BY"));
+            }
+            let value_pos = next_non_trivia_token(tokens, after_terminated + 1);
+            lines_terminated_by = tokens
+                .get(value_pos)
+                .and_then(|token| string_token_value(&token.token))
+                .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "expected string literal"))?;
+            pos = value_pos + 1;
+            continue;
+        }
+        if token_is_unquoted_word(token, "IGNORE") {
+            let after_ignore = next_non_trivia_token(tokens, current + 1);
+            let (count, after_number) = parse_load_data_signed_number(tokens, after_ignore)?;
+            if count < 0 {
+                return Err(Error::new(ERR_PARSE_ERROR, "IGNORE lines must be >= 0"));
+            }
+            ignore_lines = count as u64;
+            let after_num = next_non_trivia_token(tokens, after_number);
+            if tokens.get(after_num).is_some_and(|token| {
+                token_is_unquoted_word(&token.token, "LINES")
+                    || token_is_unquoted_word(&token.token, "ROWS")
+            }) {
+                pos = next_non_trivia_token(tokens, after_num + 1);
+            } else {
+                pos = after_num;
+            }
+            continue;
+        }
+        if matches!(token, Token::LParen) {
+            let mut next = current + 1;
+            loop {
+                let at = next_non_trivia_token(tokens, next);
+                if matches!(
+                    tokens.get(at).map(|token| &token.token),
+                    Some(Token::RParen)
+                ) {
+                    next = at + 1;
+                    break;
+                }
+                let Some(column) = tokens
+                    .get(at)
+                    .and_then(|token| ident_token_value(&token.token))
+                else {
+                    return Err(Error::new(ERR_PARSE_ERROR, "LOAD DATA column list"));
+                };
+                columns.push(column);
+                let after = next_non_trivia_token(tokens, at + 1);
+                match tokens.get(after).map(|token| &token.token) {
+                    Some(Token::Comma) => next = after + 1,
+                    Some(Token::RParen) => {
+                        next = after + 1;
+                        break;
+                    }
+                    _ => return Err(Error::new(ERR_PARSE_ERROR, "LOAD DATA column list")),
+                }
+            }
+            pos = next;
+            continue;
+        }
+        pos = current;
+        break;
+    }
+    Ok(Some((
+        pos,
+        LoadDataExtra {
+            local,
+            path,
+            schema,
+            table,
+            fields_terminated_by,
+            lines_terminated_by,
+            ignore_lines,
+            columns,
+        },
+    )))
+}
+
+/// Normalize statement-initial MySQL `LOAD DATA [LOCAL] INFILE …` statements
+/// into `SET NAMES '__sealdb_load__'` placeholders on the token stream and
+/// return one extra per rewritten statement (plus the first error, if any).
+fn normalize_load_data_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, LoadDataExtras, Option<Error>) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut extras = Vec::new();
+    let mut error = None;
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            let end = tokens[i..]
+                .iter()
+                .position(|t| matches!(t.token, Token::SemiColon))
+                .map_or(tokens.len(), |rel| i + rel);
+            match parse_load_data_statement_tokens(&tokens[i..end]) {
+                Ok(Some((consumed, extra))) => {
+                    if consumed == 0 {
+                        out.push(token.clone());
+                        i += 1;
+                        continue;
+                    }
+                    let span = tokens[i].span;
+                    out.extend(load_placeholder_tokens(span));
+                    extras.push(Some(extra));
+                    i += consumed;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    if error.is_some() {
+        out.extend_from_slice(&tokens[i..]);
+    }
+    (out, extras, error)
+}
+
 /// Parse SQL with the TiDB dialect after normalizing type aliases and
 /// token-level syntax extensions on the token stream.
 /// Output of the tokenized parse pass: the sqlparser statements plus the
 /// side-channel flags collected by token normalization.
+#[derive(Default)]
 pub(crate) struct ParsedStatements {
     pub statements: Vec<Statement>,
     pub group_by_order_seen: bool,
@@ -6384,6 +6733,8 @@ pub(crate) struct ParsedStatements {
     pub create_placement: Vec<Option<String>>,
     pub analyze_extras: AnalyzeTableExtras,
     pub analyze_incremental: bool,
+    pub load_extras: LoadDataExtras,
+    pub load_data_error: Option<Error>,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -6393,6 +6744,13 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         .tokenize_with_location()?;
     let tokens = expand_tidb_comment_hints_tokens(&dialect, tokens)?;
     let tokens = normalize_numeric_prefixed_identifiers_tokens(&dialect, tokens);
+    let (tokens, load_extras, load_data_error) = normalize_load_data_tokens(tokens);
+    if let Some(err) = load_data_error {
+        return Ok(ParsedStatements {
+            load_data_error: Some(err),
+            ..Default::default()
+        });
+    }
     let (tokens, analyze_extras, analyze_incremental) = normalize_analyze_table_tokens(tokens);
     let (tokens, create_placement) = normalize_create_table_placement_tokens(tokens);
     let (tokens, create_checks) = normalize_create_table_checks_tokens(sql, tokens);
@@ -6451,6 +6809,8 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         create_placement,
         analyze_extras,
         analyze_incremental,
+        load_extras,
+        load_data_error: None,
     })
 }
 

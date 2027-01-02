@@ -686,14 +686,15 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let (rewritten, misc_ops) = extract_misc_allowlist(&rewritten)?;
     // sqlparser MySQL dialect only partially supports SEQUENCE DDL.
     let (rewritten, seq_ops) = extract_sequence_ddl(&rewritten)?;
-    // sqlparser has Hive LOAD DATA INPATH, not MySQL LOAD DATA INFILE.
-    let (rewritten, load_ops) = extract_load_data(&rewritten)?;
     // sqlparser comments on but does not capture MySQL `WITH [CASCADED|LOCAL] CHECK OPTION`.
     // TiDB parses a per-arm `LIMIT` before `UNION` and rejects it with 1221.
     reject_union_arm_limit(&rewritten)?;
     // `SHOW … LIKE <identifier>` resolves the identifier as a column (1054).
     reject_show_like_identifier(&rewritten)?;
     let parsed = parse_sql_statements(&rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
+    if let Some(err) = parsed.load_data_error {
+        return Err(err);
+    }
     if parsed.analyze_incremental {
         return Err(Error::new(
             ERR_UNKNOWN_ERROR,
@@ -727,7 +728,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let mut binding_ops = binding_ops.into_iter();
     let mut misc_ops = misc_ops.into_iter();
     let mut seq_ops = seq_ops.into_iter();
-    let mut load_ops = load_ops.into_iter();
+    let mut load_extras = parsed.load_extras.into_iter();
     let mut view_checks = view_checks.into_iter();
     let mut explain_formats = explain_formats.into_iter();
     let mut drop_global_temporary = drop_global_temporary.into_iter();
@@ -962,9 +963,17 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             lowered = op;
         }
         if matches!(&lowered, Statement::Set(s) if is_placeholder(s, "__sealdb_load__"))
-            && let Some(op) = load_ops.next().flatten()
+            && let Some(extra) = load_extras.next().flatten()
         {
-            lowered = op;
+            lowered = Statement::LoadData(LoadDataStmt {
+                local: extra.local,
+                path: extra.path,
+                table: TableName::new(extra.schema, extra.table),
+                fields_terminated_by: extra.fields_terminated_by,
+                lines_terminated_by: extra.lines_terminated_by,
+                ignore_lines: extra.ignore_lines,
+                columns: extra.columns,
+            });
         }
         apply_cte_materialize(&mut lowered, &mut materialize_hints);
         if let Statement::Select(sel) = &mut lowered {
@@ -13973,164 +13982,6 @@ fn lower_truncate(truncate: &sqlparser::ast::Truncate) -> Result<Statement> {
     }))
 }
 
-/// Extract MySQL `LOAD DATA [LOCAL] INFILE ... INTO TABLE`.
-fn extract_load_data(sql: &str) -> Result<(String, Vec<Option<Statement>>)> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut ops = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "LOAD") {
-            let after_load = skip_ws(bytes, i + "LOAD".len());
-            if keyword_at(bytes, after_load, "DATA") {
-                let mut j = skip_ws(bytes, after_load + "DATA".len());
-                let local = if keyword_at(bytes, j, "LOCAL") {
-                    j = skip_ws(bytes, j + "LOCAL".len());
-                    true
-                } else {
-                    false
-                };
-                if !keyword_at(bytes, j, "INFILE") {
-                    i = push_sql_char(&mut out, sql, i);
-                    continue;
-                }
-                j = skip_ws(bytes, j + "INFILE".len());
-                let (path, after_path) = read_sql_string(bytes, j)?;
-                j = skip_ws(bytes, after_path);
-                if keyword_at(bytes, j, "REPLACE") || keyword_at(bytes, j, "IGNORE") {
-                    // MVB: accept and ignore REPLACE/IGNORE keyword before INTO.
-                    let kw = if keyword_at(bytes, j, "REPLACE") {
-                        "REPLACE".len()
-                    } else {
-                        "IGNORE".len()
-                    };
-                    j = skip_ws(bytes, j + kw);
-                }
-                if !keyword_at(bytes, j, "INTO") {
-                    return Err(Error::new(ERR_PARSE_ERROR, "LOAD DATA missing INTO TABLE"));
-                }
-                j = skip_ws(bytes, j + "INTO".len());
-                if !keyword_at(bytes, j, "TABLE") {
-                    return Err(Error::new(ERR_PARSE_ERROR, "LOAD DATA missing INTO TABLE"));
-                }
-                j = skip_ws(bytes, j + "TABLE".len());
-                let (schema, name, after_name) = read_qualified_name(bytes, j)?;
-                j = skip_ws(bytes, after_name);
-                let mut fields_terminated_by = "\t".to_string();
-                let mut lines_terminated_by = "\n".to_string();
-                let mut ignore_lines = 0u64;
-                let mut columns = Vec::new();
-                loop {
-                    j = skip_ws(bytes, j);
-                    if j >= bytes.len() || bytes[j] == b';' {
-                        break;
-                    }
-                    if keyword_at(bytes, j, "FIELDS") || keyword_at(bytes, j, "COLUMNS") {
-                        let kw = if keyword_at(bytes, j, "FIELDS") {
-                            "FIELDS".len()
-                        } else {
-                            "COLUMNS".len()
-                        };
-                        j = skip_ws(bytes, j + kw);
-                        if keyword_at(bytes, j, "TERMINATED") {
-                            j = skip_ws(bytes, j + "TERMINATED".len());
-                            if !keyword_at(bytes, j, "BY") {
-                                return Err(Error::new(
-                                    ERR_PARSE_ERROR,
-                                    "LOAD DATA FIELDS TERMINATED BY",
-                                ));
-                            }
-                            j = skip_ws(bytes, j + "BY".len());
-                            let (term, next) = read_sql_string(bytes, j)?;
-                            fields_terminated_by = unescape_sql_string(&term);
-                            j = next;
-                            continue;
-                        }
-                        return Err(Error::unsupported("LOAD DATA FIELDS option"));
-                    }
-                    if keyword_at(bytes, j, "LINES") {
-                        j = skip_ws(bytes, j + "LINES".len());
-                        if keyword_at(bytes, j, "TERMINATED") {
-                            j = skip_ws(bytes, j + "TERMINATED".len());
-                            if !keyword_at(bytes, j, "BY") {
-                                return Err(Error::new(
-                                    ERR_PARSE_ERROR,
-                                    "LOAD DATA LINES TERMINATED BY",
-                                ));
-                            }
-                            j = skip_ws(bytes, j + "BY".len());
-                            let (term, next) = read_sql_string(bytes, j)?;
-                            lines_terminated_by = unescape_sql_string(&term);
-                            j = next;
-                            continue;
-                        }
-                        return Err(Error::unsupported("LOAD DATA LINES option"));
-                    }
-                    if keyword_at(bytes, j, "IGNORE") {
-                        j = skip_ws(bytes, j + "IGNORE".len());
-                        let (n, next) = read_signed_number(bytes, j)?;
-                        if n < 0 {
-                            return Err(Error::new(ERR_PARSE_ERROR, "IGNORE lines must be >= 0"));
-                        }
-                        ignore_lines = n as u64;
-                        j = skip_ws(bytes, next);
-                        if keyword_at(bytes, j, "LINES") || keyword_at(bytes, j, "ROWS") {
-                            let kw = if keyword_at(bytes, j, "LINES") {
-                                "LINES".len()
-                            } else {
-                                "ROWS".len()
-                            };
-                            j = skip_ws(bytes, j + kw);
-                        }
-                        continue;
-                    }
-                    if bytes[j] == b'(' {
-                        j += 1;
-                        loop {
-                            j = skip_ws(bytes, j);
-                            if j < bytes.len() && bytes[j] == b')' {
-                                j += 1;
-                                break;
-                            }
-                            let (col, next) = read_ident(bytes, j);
-                            if col.is_empty() {
-                                return Err(Error::new(ERR_PARSE_ERROR, "LOAD DATA column list"));
-                            }
-                            columns.push(col);
-                            j = skip_ws(bytes, next);
-                            if j < bytes.len() && bytes[j] == b',' {
-                                j += 1;
-                                continue;
-                            }
-                            if j < bytes.len() && bytes[j] == b')' {
-                                j += 1;
-                                break;
-                            }
-                            return Err(Error::new(ERR_PARSE_ERROR, "LOAD DATA column list"));
-                        }
-                        continue;
-                    }
-                    break;
-                }
-                out.push_str("SET NAMES '__sealdb_load__'");
-                ops.push(Some(Statement::LoadData(LoadDataStmt {
-                    local,
-                    path,
-                    table: TableName::new(schema, name),
-                    fields_terminated_by,
-                    lines_terminated_by,
-                    ignore_lines,
-                    columns,
-                })));
-                i = j;
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    Ok((out, ops))
-}
-
 fn read_sql_string(bytes: &[u8], start: usize) -> Result<(String, usize)> {
     let i = skip_ws(bytes, start);
     if i >= bytes.len() || (bytes[i] != b'\'' && bytes[i] != b'"') {
@@ -14167,11 +14018,6 @@ fn read_sql_string(bytes: &[u8], start: usize) -> Result<(String, usize)> {
         j += ch.len_utf8();
     }
     Err(Error::new(ERR_PARSE_ERROR, "unterminated string literal"))
-}
-
-fn unescape_sql_string(s: &str) -> String {
-    // Already unescaped by read_sql_string; keep for TERMINATED BY values.
-    s.to_string()
 }
 
 /// Extract CREATE/DROP/ALTER SEQUENCE (sqlparser MySQL coverage is incomplete).
@@ -20438,6 +20284,42 @@ mod token_normalization_tests {
             value.datum,
             Datum::Bytes(b"ANALYZE TABLE t INDEX i".to_vec())
         );
+    }
+
+    #[test]
+    fn load_data_extensions_normalize_at_token_level() {
+        let stmts = parse_sql(
+            "LOAD DATA LOCAL INFILE '/tmp/x.csv' REPLACE INTO TABLE db.t \
+             COLUMNS TERMINATED BY ',' LINES TERMINATED BY '\\n' IGNORE 2 ROWS (id, `name`); \
+             SELECT 'LOAD DATA INFILE x INTO TABLE t'",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 2);
+        let Statement::LoadData(load) = &stmts[0] else {
+            panic!("expected LOAD DATA");
+        };
+        assert!(load.local);
+        assert_eq!(load.path, "/tmp/x.csv");
+        assert_eq!(load.table.schema.as_deref(), Some("db"));
+        assert_eq!(load.table.name, "t");
+        assert_eq!(load.fields_terminated_by, ",");
+        assert_eq!(load.lines_terminated_by, "\n");
+        assert_eq!(load.ignore_lines, 2);
+        assert_eq!(load.columns, vec!["id".to_string(), "name".to_string()]);
+        let Statement::Select(select) = &stmts[1] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"LOAD DATA INFILE x INTO TABLE t".to_vec())
+        );
+
+        let err = parse_sql("LOAD DATA INFILE '/tmp/x.csv' INTO t").unwrap_err();
+        assert_eq!(err.code, ERR_PARSE_ERROR);
+        assert_eq!(err.message, "LOAD DATA missing INTO TABLE");
     }
 
     #[test]
