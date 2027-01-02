@@ -7091,17 +7091,20 @@ fn normalize_tidb_table_options_tokens(
     (out, extras)
 }
 
-/// Name text for a `PREPARE <name> FROM …` statement: identifiers keep their
+/// Name token for a `PREPARE <name> FROM …` statement: identifiers keep their
 /// original spelling (including backticks); quoted string names become
 /// backtick-quoted identifiers.
-fn prepare_name_text(sql: &str, tokens: &[TokenWithSpan], index: usize) -> Option<String> {
+fn prepare_name_token(tokens: &[TokenWithSpan], index: usize) -> Option<TokenWithSpan> {
     let token = tokens.get(index)?;
     match &token.token {
-        Token::Word(_) => token_range_source_text(sql, tokens, index, index + 1),
+        Token::Word(_) => Some(token.clone()),
         Token::SingleQuotedString(value) | Token::DoubleQuotedString(value)
             if !value.is_empty() =>
         {
-            Some(format!("`{}`", value.replace('`', "``")))
+            Some(TokenWithSpan {
+                token: Token::make_word(value, Some('`')),
+                span: token.span,
+            })
         }
         _ => None,
     }
@@ -7147,30 +7150,28 @@ fn prepare_from_value_tokens(
     }
 }
 
-/// Rewrite `PREPARE <name> FROM <value>` to `PREPARE <name> AS SELECT 1` on a
-/// tokenized view of `sql` before the remaining text-level bridge passes run
-/// (so SQL held inside the value string is not scanned by those passes).
-/// Records one slot per statement-initial PREPARE statement: the original
-/// value for `FROM`, or `None` for the normal `AS <statement>` form.
-pub(crate) fn rewrite_prepare_from_statements(sql: &str) -> (String, Vec<Option<String>>) {
-    let dialect = TiDBDialect::new();
-    let Ok(tokens) = Tokenizer::new(&dialect, sql)
-        .with_unescape(true)
-        .tokenize_with_location()
-    else {
-        return (sql.to_string(), Vec::new());
-    };
-    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+/// Rewrite `PREPARE <name> FROM <value>` to `PREPARE <name> AS SELECT 1` on the
+/// token stream, recording one slot per statement-initial PREPARE statement:
+/// the original value for `FROM`, or `None` for the normal `AS <statement>`
+/// form. Rewriting on tokens keeps SQL held inside the value string untouched
+/// by the remaining bridge passes.
+fn normalize_prepare_from_tokens(
+    sql: &str,
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<Option<String>>) {
+    let mut out = Vec::with_capacity(tokens.len());
     let mut prepares: Vec<Option<String>> = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
             i += 1;
             continue;
         }
         if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
             at_statement_start = true;
             i += 1;
             continue;
@@ -7180,43 +7181,37 @@ pub(crate) fn rewrite_prepare_from_statements(sql: &str) -> (String, Vec<Option<
             if token_is_unquoted_word(&token.token, "PREPARE") {
                 let name_idx = next_non_trivia_token(&tokens, i + 1);
                 let from_idx = next_non_trivia_token(&tokens, name_idx + 1);
-                let mut recorded = None;
-                if tokens
-                    .get(from_idx)
-                    .is_some_and(|t| token_is_unquoted_word(&t.token, "FROM"))
-                    && let Some(name_text) = prepare_name_text(sql, &tokens, name_idx)
+                if name_idx < tokens.len()
+                    && tokens
+                        .get(from_idx)
+                        .is_some_and(|t| token_is_unquoted_word(&t.token, "FROM"))
+                    && let Some(name_token) = prepare_name_token(&tokens, name_idx)
                 {
                     let value_idx = next_non_trivia_token(&tokens, from_idx + 1);
                     if let Some((value, end)) = prepare_from_value_tokens(sql, &tokens, value_idx) {
-                        let start_offset = location_byte_offset(sql, token.span.start);
-                        let end_offset = location_byte_offset(sql, tokens[end - 1].span.end);
-                        if let (Some(start_offset), Some(end_offset)) = (start_offset, end_offset) {
-                            replacements.push((start_offset, end_offset, name_text));
-                            recorded = Some(value);
-                        }
+                        let span = tokens[i].span;
+                        out.extend(tokens[i..name_idx].iter().cloned());
+                        out.push(name_token);
+                        out.push(space_token(span));
+                        out.push(replacement_word("AS", &tokens[from_idx]));
+                        out.push(space_token(span));
+                        out.push(replacement_word("SELECT", &tokens[from_idx]));
+                        out.push(space_token(span));
+                        out.push(TokenWithSpan {
+                            token: Token::Number("1".to_string(), false),
+                            span,
+                        });
+                        prepares.push(Some(value));
+                        i = end;
+                        continue;
                     }
                 }
-                prepares.push(recorded);
+                prepares.push(None);
             }
         }
+        out.push(token.clone());
         i += 1;
     }
-    if replacements.is_empty() {
-        return (sql.to_string(), prepares);
-    }
-    let mut out = String::with_capacity(sql.len());
-    let mut last = 0usize;
-    for (start, end, name_text) in replacements {
-        if start < last || end > sql.len() {
-            continue;
-        }
-        out.push_str(&sql[last..start]);
-        out.push_str("PREPARE ");
-        out.push_str(&name_text);
-        out.push_str(" AS SELECT 1");
-        last = end;
-    }
-    out.push_str(&sql[last..]);
     (out, prepares)
 }
 
@@ -13828,6 +13823,9 @@ pub(crate) struct ParsedStatements {
     /// Structured binary-literal flags for `ENUM`/`SET` column types keyed by
     /// statement ordinal.
     pub enum_set_binary_overrides: EnumSetBinaryOverrides,
+    /// Prepared statement source slots: the `FROM` value for
+    /// `PREPARE name FROM <value>`, or `None` for the `AS <statement>` form.
+    pub prepares: Vec<Option<String>>,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -13835,6 +13833,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = Tokenizer::new(&dialect, sql)
         .with_unescape(true)
         .tokenize_with_location()?;
+    let (tokens, prepares) = normalize_prepare_from_tokens(sql, tokens);
     let tokens = expand_tidb_comment_hints_tokens(&dialect, tokens)?;
     let tokens = normalize_numeric_prefixed_identifiers_tokens(&dialect, tokens);
     let (tokens, sequence_ddl_extras, sequence_ddl_error) = normalize_sequence_ddl_tokens(tokens);
@@ -13955,6 +13954,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         index_options_overrides,
         inline_primary_key_overrides,
         enum_set_binary_overrides,
+        prepares,
     })
 }
 

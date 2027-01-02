@@ -910,3 +910,13 @@
   - 扩展 parser 单测 `enum_set_members_normalize_at_token_level` 断言无 `\u{E000}` 标记及逐成员标志，新增 `enum_set_binary_members_align_across_statements` 覆盖多语句及 `ALTER TABLE ADD/MODIFY/CHANGE COLUMN` 槽位对齐。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo clippy -p sealdb-ddl --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（187 passed）；`cargo test -p sealdb-ddl --lib`（9 passed）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：派生表/集合运算内部名称与内部函数注册表、`rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 91. 修复记录（2027-01-02，AU-025 部分：`PREPARE … FROM` 独立重分词改写迁入单次 token 流水线）
+
+- **问题**：`rewrite_prepare_from_statements` 位于 `lower.rs` 的 `parse_sql_with_context` 中，是 11 个独立重分词改写器之一：为把 `PREPARE name FROM '<sql>'`/`@var` 交给 sqlparser，对整条 SQL 再次 `Tokenizer` 分词、按字节偏移拼回 `PREPARE name AS SELECT 1` 字符串，再交给后续改写器重新分词。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：删除 `rewrite_prepare_from_statements`，新增 token 流水线首步 `normalize_prepare_from_tokens(sql, tokens)`：在 `parse_sql_statements` 单次 tokenizer 输出上识别语句起始 `PREPARE`，命中 `FROM <value>`（字符串字面量取 tokenizer 去转义值，`@var`/`@db.var` 与裸词复用 `token_range_source_text` 保留原拼写）时直接以 `PREPARE <name> AS SELECT 1` token 序列替换 `FROM` 至值末尾（无字节偏移重写），按语句起始 `PREPARE` 记录槽位（`FROM` 记原值，普通 `AS` 记 `None`）；`prepare_name_text` 改为 `prepare_name_token`（字符串名转反引号标识符 token，标识符保留原 token），`ParsedStatements` 新增 `prepares`。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_prepare_from_statements` 流水线调用与导入，`parse_sql_with_context` 改为直接消费 `parsed.prepares`。
+  - 扩展 parser 单测 `prepare_from_normalizes_at_token_level`：新增引号字符串名称用例，既有引号转义、用户变量、混合槽位与字符串不误改用例保持通过。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（187 passed）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余 `rewrite_*` 独立重分词预解析改写、派生表/集合运算内部名称与内部函数注册表、会话态线程局部广播与 34k 行单体仍 open。

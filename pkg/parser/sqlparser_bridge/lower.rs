@@ -4,8 +4,8 @@ use super::dialect::{
     SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements,
     rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
     rewrite_create_table_partitions, rewrite_create_table_ttl, rewrite_grant_auth_suffix,
-    rewrite_misc_allowlist, rewrite_prepare_from_statements, rewrite_role_grants,
-    rewrite_update_comma_join, rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
+    rewrite_misc_allowlist, rewrite_role_grants, rewrite_update_comma_join, rewrite_user_ddl,
+    starts_statement, tidb_syntax_error_at,
 };
 pub use super::dialect::{AdminOp, AdminReloadKind, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -683,7 +683,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     *ctx.pending_admin_op.borrow_mut() = op;
     ctx.pending_admin_reload.set(reload);
     let mut admin_show_ddl_jobs = show_ddl_jobs.into_iter().peekable();
-    let (rewritten, prepares) = rewrite_prepare_from_statements(&rewritten);
     let (rewritten, partitions) = rewrite_create_table_partitions(&rewritten)?;
     let (rewritten, alter_parts) = rewrite_alter_partitions(&rewritten)?;
     // sqlparser rejects `GRANT … IDENTIFIED BY|REQUIRE …`; strip it before the
@@ -746,7 +745,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let mut create_placement = create_placement.into_iter();
     let mut partitions = partitions.into_iter();
     let mut alter_parts = alter_parts.into_iter();
-    let mut prepares = prepares.into_iter();
+    let mut prepares = parsed.prepares.into_iter();
     let mut role_ops: HashMap<usize, Statement> = role_ops.into_iter().collect();
     let mut user_ops: HashMap<usize, Statement> = user_ops.into_iter().collect();
     let mut grant_suffix_ops = grant_suffix_ops.into_iter();
@@ -14336,6 +14335,11 @@ mod token_normalization_tests {
         assert_eq!(
             prepares("PREPARE s FROM @db.var"),
             vec![("s".to_string(), "@db.var".to_string())]
+        );
+        // A quoted string name becomes a backtick-quoted identifier.
+        assert_eq!(
+            prepares("PREPARE 'quoted name' FROM 'SELECT 3'"),
+            vec![("quoted name".to_string(), "SELECT 3".to_string())]
         );
         // Mixed forms pair each PREPARE with its own slot.
         assert_eq!(
