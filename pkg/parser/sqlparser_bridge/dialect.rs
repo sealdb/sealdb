@@ -16,6 +16,7 @@ use sqlparser::tokenizer::{
 
 use crate::ast::CheckDef;
 use crate::ast::ExplainFormat;
+use crate::ast::ddl::SequenceOptionSet;
 use crate::ast::dml::CteMaterialize;
 use crate::ast::internal;
 use sealdb_errno::{ERR_PARSE_ERROR, Error};
@@ -6388,9 +6389,9 @@ fn string_token_value(token: &Token) -> Option<String> {
     }
 }
 
-/// `SET NAMES '__sealdb_load__'` placeholder for a consumed `LOAD DATA`
-/// statement (sqlparser only knows the Hive `LOAD DATA INPATH` form).
-fn load_placeholder_tokens(span: Span) -> Vec<TokenWithSpan> {
+/// `SET NAMES '<marker>'` placeholder for a consumed statement that
+/// sqlparser cannot represent.
+fn set_names_placeholder_tokens(span: Span, marker: &str) -> Vec<TokenWithSpan> {
     vec![
         TokenWithSpan {
             token: Token::make_word("SET", None),
@@ -6403,13 +6404,13 @@ fn load_placeholder_tokens(span: Span) -> Vec<TokenWithSpan> {
         },
         space_token(span),
         TokenWithSpan {
-            token: Token::SingleQuotedString("__sealdb_load__".to_string()),
+            token: Token::SingleQuotedString(marker.to_string()),
             span,
         },
     ]
 }
 
-fn parse_load_data_qualified_name(
+fn parse_qualified_name_tokens(
     tokens: &[TokenWithSpan],
     start: usize,
 ) -> Result<(Option<String>, String, usize), Error> {
@@ -6434,11 +6435,11 @@ fn parse_load_data_qualified_name(
     }
 }
 
-fn parse_load_data_signed_number(
+fn parse_signed_number_tokens(
     tokens: &[TokenWithSpan],
     start: usize,
 ) -> Result<(i64, usize), Error> {
-    let mut pos = start;
+    let mut pos = next_non_trivia_token(tokens, start);
     let (negative, has_sign) = match tokens.get(pos).map(|token| &token.token) {
         Some(Token::Minus) => (true, true),
         Some(Token::Plus) => (false, true),
@@ -6526,7 +6527,7 @@ fn parse_load_data_statement_tokens(
         return Err(Error::new(ERR_PARSE_ERROR, "LOAD DATA missing INTO TABLE"));
     }
     pos = next_non_trivia_token(tokens, pos + 1);
-    let (schema, table, after_name) = parse_load_data_qualified_name(tokens, pos)?;
+    let (schema, table, after_name) = parse_qualified_name_tokens(tokens, pos)?;
     pos = after_name;
     let mut fields_terminated_by = "\t".to_string();
     let mut lines_terminated_by = "\n".to_string();
@@ -6589,7 +6590,7 @@ fn parse_load_data_statement_tokens(
         }
         if token_is_unquoted_word(token, "IGNORE") {
             let after_ignore = next_non_trivia_token(tokens, current + 1);
-            let (count, after_number) = parse_load_data_signed_number(tokens, after_ignore)?;
+            let (count, after_number) = parse_signed_number_tokens(tokens, after_ignore)?;
             if count < 0 {
                 return Err(Error::new(ERR_PARSE_ERROR, "IGNORE lines must be >= 0"));
             }
@@ -6692,7 +6693,485 @@ fn normalize_load_data_tokens(
                         continue;
                     }
                     let span = tokens[i].span;
-                    out.extend(load_placeholder_tokens(span));
+                    out.extend(set_names_placeholder_tokens(span, "__sealdb_load__"));
+                    extras.push(Some(extra));
+                    i += consumed;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    error = Some(err);
+                    break;
+                }
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    if error.is_some() {
+        out.extend_from_slice(&tokens[i..]);
+    }
+    (out, extras, error)
+}
+
+/// Per-statement sequence DDL extras carried from token normalization to
+/// lowering (sqlparser's MySQL dialect only partially supports SEQUENCE DDL).
+pub(crate) enum SequenceDdlExtra {
+    ShowCreate {
+        schema: Option<String>,
+        name: String,
+    },
+    Create {
+        if_not_exists: bool,
+        schema: Option<String>,
+        name: String,
+        options: SequenceOptionSet,
+    },
+    Drop {
+        if_exists: bool,
+        sequences: Vec<(Option<String>, String)>,
+    },
+    Alter {
+        if_exists: bool,
+        schema: Option<String>,
+        name: String,
+        options: SequenceOptionSet,
+    },
+}
+
+pub(crate) type SequenceDdlExtras = Vec<Option<SequenceDdlExtra>>;
+
+/// Skip an optional `=` token after a sequence option keyword
+/// (`INCREMENT = 2`, `COMMENT = 'x'`), as TiDB's grammar does.
+fn skip_sequence_eq_tokens(tokens: &[TokenWithSpan], index: usize) -> usize {
+    let at = next_non_trivia_token(tokens, index);
+    if matches!(tokens.get(at).map(|token| &token.token), Some(Token::Eq)) {
+        next_non_trivia_token(tokens, at + 1)
+    } else {
+        at
+    }
+}
+
+/// Sequence `COMMENT` accepts an optional `_charset'…'` introducer.
+fn parse_sequence_string_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Result<(String, usize), Error> {
+    let at = next_non_trivia_token(tokens, start);
+    let value_pos = match tokens.get(at).map(|token| &token.token) {
+        Some(Token::Word(word)) if word.quote_style.is_none() && word.value.starts_with('_') => {
+            next_non_trivia_token(tokens, at + 1)
+        }
+        _ => at,
+    };
+    let value = tokens
+        .get(value_pos)
+        .and_then(|token| string_token_value(&token.token))
+        .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "expected string literal"))?;
+    Ok((value, value_pos + 1))
+}
+
+fn skip_balanced_parens_tokens(tokens: &[TokenWithSpan], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut pos = start;
+    while let Some(token) = tokens.get(pos) {
+        match token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(pos + 1);
+                }
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Lenient parser for the optional `CREATE TABLE`-style option list TiDB
+/// accepts after `CREATE SEQUENCE` options (`ENGINE=InnoDB`,
+/// `DEFAULT CHARSET=utf8mb4`, …). Returns the end token index only when the
+/// rest of the statement is exactly such a list; otherwise `None` so the
+/// caller leaves the text for sqlparser to reject.
+fn parse_sequence_table_option_tail_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Option<usize> {
+    let mut pos = start;
+    let mut consumed = false;
+    loop {
+        let at = next_non_trivia_token(tokens, pos);
+        if at >= tokens.len() {
+            return consumed.then_some(at);
+        }
+        let key = ident_token_value(&tokens[at].token)?;
+        let mut after = next_non_trivia_token(tokens, at + 1);
+        // `DEFAULT CHARSET=…` / `DEFAULT COLLATE=…`.
+        if key.eq_ignore_ascii_case("DEFAULT") {
+            consumed = true;
+            pos = after;
+            continue;
+        }
+        if matches!(tokens.get(after).map(|token| &token.token), Some(Token::Eq)) {
+            after = next_non_trivia_token(tokens, after + 1);
+        }
+        let value_at = after;
+        let Some(value_token) = tokens.get(value_at) else {
+            // A dangling option keyword at the end of the statement.
+            consumed = true;
+            pos = value_at;
+            continue;
+        };
+        let next = if string_token_value(&value_token.token).is_some() {
+            value_at + 1
+        } else if matches!(value_token.token, Token::LParen) {
+            skip_balanced_parens_tokens(tokens, value_at)?
+        } else if matches!(
+            value_token.token,
+            Token::Number(_, _) | Token::Minus | Token::Plus | Token::Period
+        ) && let Ok((_, after_number)) = parse_signed_number_tokens(tokens, value_at)
+        {
+            after_number
+        } else if ident_token_value(&value_token.token).is_some() {
+            let mut next = value_at + 1;
+            loop {
+                let dot = next_non_trivia_token(tokens, next);
+                if matches!(
+                    tokens.get(dot).map(|token| &token.token),
+                    Some(Token::Period)
+                ) {
+                    let part = next_non_trivia_token(tokens, dot + 1);
+                    let _ = tokens
+                        .get(part)
+                        .and_then(|token| ident_token_value(&token.token))?;
+                    next = part + 1;
+                } else {
+                    break;
+                }
+            }
+            next
+        } else {
+            return None;
+        };
+        consumed = true;
+        pos = next;
+    }
+}
+
+/// `CREATE|ALTER SEQUENCE` option tail (`INCREMENT [BY] [=] n`,
+/// `MINVALUE [=] n`, `MAXVALUE [=] n`, `START [WITH] [=] n`,
+/// `CACHE [=] n`, `COMMENT [=] '…'`, `[NO]CYCLE`, `NO CACHE|MINVALUE|MAXVALUE`,
+/// `RESTART [WITH n]`).
+fn parse_sequence_option_tail_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+    allow_table_options: bool,
+) -> Result<(SequenceOptionSet, usize), Error> {
+    let mut options = SequenceOptionSet::default();
+    let mut pos = start;
+    loop {
+        let at = next_non_trivia_token(tokens, pos);
+        pos = at;
+        let Some(token) = tokens.get(at).map(|token| &token.token) else {
+            break;
+        };
+        if token_is_unquoted_word(token, "INCREMENT") {
+            let mut next = next_non_trivia_token(tokens, at + 1);
+            if tokens
+                .get(next)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "BY"))
+            {
+                next = next_non_trivia_token(tokens, next + 1);
+            }
+            let next = skip_sequence_eq_tokens(tokens, next);
+            let (num, after) = parse_signed_number_tokens(tokens, next)?;
+            options.increment = Some(num);
+            pos = after;
+            continue;
+        }
+        if token_is_unquoted_word(token, "MINVALUE") {
+            let next = skip_sequence_eq_tokens(tokens, at + 1);
+            let (num, after) = parse_signed_number_tokens(tokens, next)?;
+            options.min_value = Some(num);
+            pos = after;
+            continue;
+        }
+        if token_is_unquoted_word(token, "MAXVALUE") {
+            let next = skip_sequence_eq_tokens(tokens, at + 1);
+            let (num, after) = parse_signed_number_tokens(tokens, next)?;
+            options.max_value = Some(num);
+            pos = after;
+            continue;
+        }
+        if token_is_unquoted_word(token, "START") {
+            let mut next = next_non_trivia_token(tokens, at + 1);
+            if tokens
+                .get(next)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "WITH"))
+            {
+                next = next_non_trivia_token(tokens, next + 1);
+            }
+            let next = skip_sequence_eq_tokens(tokens, next);
+            let (num, after) = parse_signed_number_tokens(tokens, next)?;
+            options.start = Some(num);
+            pos = after;
+            continue;
+        }
+        if token_is_unquoted_word(token, "CACHE") {
+            let next = skip_sequence_eq_tokens(tokens, at + 1);
+            let (num, after) = parse_signed_number_tokens(tokens, next)?;
+            options.cache = Some(num);
+            pos = after;
+            continue;
+        }
+        if token_is_unquoted_word(token, "COMMENT") {
+            let next = skip_sequence_eq_tokens(tokens, at + 1);
+            let (text, after) = parse_sequence_string_tokens(tokens, next)?;
+            options.comment = Some(text);
+            pos = after;
+            continue;
+        }
+        if token_is_unquoted_word(token, "NOCACHE") {
+            options.no_cache = true;
+            pos = next_non_trivia_token(tokens, at + 1);
+            continue;
+        }
+        if token_is_unquoted_word(token, "NO") {
+            let after_no = next_non_trivia_token(tokens, at + 1);
+            if tokens
+                .get(after_no)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "MINVALUE"))
+            {
+                options.no_min = true;
+                pos = next_non_trivia_token(tokens, after_no + 1);
+                continue;
+            }
+            if tokens
+                .get(after_no)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "MAXVALUE"))
+            {
+                options.no_max = true;
+                pos = next_non_trivia_token(tokens, after_no + 1);
+                continue;
+            }
+            if tokens
+                .get(after_no)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "CACHE"))
+            {
+                options.no_cache = true;
+                pos = next_non_trivia_token(tokens, after_no + 1);
+                continue;
+            }
+            if tokens
+                .get(after_no)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "CYCLE"))
+            {
+                options.cycle = Some(false);
+                pos = next_non_trivia_token(tokens, after_no + 1);
+                continue;
+            }
+        }
+        if token_is_unquoted_word(token, "CYCLE") {
+            options.cycle = Some(true);
+            pos = next_non_trivia_token(tokens, at + 1);
+            continue;
+        }
+        if token_is_unquoted_word(token, "NOCYCLE") {
+            options.cycle = Some(false);
+            pos = next_non_trivia_token(tokens, at + 1);
+            continue;
+        }
+        if token_is_unquoted_word(token, "RESTART") {
+            let next = next_non_trivia_token(tokens, at + 1);
+            options.restart = true;
+            if tokens
+                .get(next)
+                .is_some_and(|token| token_is_unquoted_word(&token.token, "WITH"))
+            {
+                let after_with = next_non_trivia_token(tokens, next + 1);
+                let (num, after) = parse_signed_number_tokens(tokens, after_with)?;
+                options.start = Some(num);
+                pos = after;
+            } else {
+                // RESTART alone goes back to the sequence's stored START WITH.
+                options.start = None;
+                pos = next;
+            }
+            continue;
+        }
+        break;
+    }
+    if allow_table_options && let Some(end) = parse_sequence_table_option_tail_tokens(tokens, pos) {
+        // TiDB's `CREATE SEQUENCE` grammar ends with
+        // `CreateTableOptionListOpt` and the DDL layer ignores those options.
+        pos = end;
+    }
+    Ok((options, pos))
+}
+
+/// Parse a statement-initial `SHOW CREATE SEQUENCE` /
+/// `CREATE SEQUENCE` / `DROP SEQUENCE` / `ALTER SEQUENCE` token slice.
+/// Returns `None` when the statement is not a sequence DDL statement.
+fn parse_sequence_ddl_statement_tokens(
+    tokens: &[TokenWithSpan],
+) -> Result<Option<(usize, SequenceDdlExtra)>, Error> {
+    let first = next_non_trivia_token(tokens, 0);
+    if first >= tokens.len() {
+        return Ok(None);
+    }
+    let word_is = |index: usize, expected: &str| {
+        tokens
+            .get(index)
+            .is_some_and(|token| token_is_unquoted_word(&token.token, expected))
+    };
+    if word_is(first, "SHOW") {
+        let create = next_non_trivia_token(tokens, first + 1);
+        if !word_is(create, "CREATE") {
+            return Ok(None);
+        }
+        let sequence = next_non_trivia_token(tokens, create + 1);
+        if !word_is(sequence, "SEQUENCE") {
+            return Ok(None);
+        }
+        let (schema, name, after) = parse_qualified_name_tokens(tokens, sequence + 1)?;
+        return Ok(Some((after, SequenceDdlExtra::ShowCreate { schema, name })));
+    }
+    if word_is(first, "CREATE") {
+        let sequence = next_non_trivia_token(tokens, first + 1);
+        if !word_is(sequence, "SEQUENCE") {
+            return Ok(None);
+        }
+        let mut pos = next_non_trivia_token(tokens, sequence + 1);
+        let mut if_not_exists = false;
+        if word_is(pos, "IF") {
+            let not = next_non_trivia_token(tokens, pos + 1);
+            if word_is(not, "NOT") {
+                let exists = next_non_trivia_token(tokens, not + 1);
+                if word_is(exists, "EXISTS") {
+                    pos = next_non_trivia_token(tokens, exists + 1);
+                    if_not_exists = true;
+                }
+            }
+        }
+        let (schema, name, after_name) = parse_qualified_name_tokens(tokens, pos)?;
+        let (options, end) = parse_sequence_option_tail_tokens(tokens, after_name, true)?;
+        return Ok(Some((
+            end,
+            SequenceDdlExtra::Create {
+                if_not_exists,
+                schema,
+                name,
+                options,
+            },
+        )));
+    }
+    if word_is(first, "DROP") {
+        let sequence = next_non_trivia_token(tokens, first + 1);
+        if !word_is(sequence, "SEQUENCE") {
+            return Ok(None);
+        }
+        let mut pos = next_non_trivia_token(tokens, sequence + 1);
+        let mut if_exists = false;
+        if word_is(pos, "IF") {
+            let exists = next_non_trivia_token(tokens, pos + 1);
+            if word_is(exists, "EXISTS") {
+                pos = next_non_trivia_token(tokens, exists + 1);
+                if_exists = true;
+            }
+        }
+        let mut sequences = Vec::new();
+        loop {
+            let (schema, name, next) = parse_qualified_name_tokens(tokens, pos)?;
+            sequences.push((schema, name));
+            let after = next_non_trivia_token(tokens, next);
+            if matches!(
+                tokens.get(after).map(|token| &token.token),
+                Some(Token::Comma)
+            ) {
+                pos = next_non_trivia_token(tokens, after + 1);
+                continue;
+            }
+            pos = next;
+            break;
+        }
+        return Ok(Some((
+            pos,
+            SequenceDdlExtra::Drop {
+                if_exists,
+                sequences,
+            },
+        )));
+    }
+    if word_is(first, "ALTER") {
+        let sequence = next_non_trivia_token(tokens, first + 1);
+        if !word_is(sequence, "SEQUENCE") {
+            return Ok(None);
+        }
+        let mut pos = next_non_trivia_token(tokens, sequence + 1);
+        let mut if_exists = false;
+        if word_is(pos, "IF") {
+            let exists = next_non_trivia_token(tokens, pos + 1);
+            if word_is(exists, "EXISTS") {
+                pos = next_non_trivia_token(tokens, exists + 1);
+                if_exists = true;
+            }
+        }
+        let (schema, name, after_name) = parse_qualified_name_tokens(tokens, pos)?;
+        let (options, end) = parse_sequence_option_tail_tokens(tokens, after_name, false)?;
+        return Ok(Some((
+            end,
+            SequenceDdlExtra::Alter {
+                if_exists,
+                schema,
+                name,
+                options,
+            },
+        )));
+    }
+    Ok(None)
+}
+
+/// Normalize statement-initial sequence DDL statements into
+/// `SET NAMES '__sealdb_seq__'` placeholders on the token stream and return
+/// one extra per rewritten statement (plus the first error, if any).
+fn normalize_sequence_ddl_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, SequenceDdlExtras, Option<Error>) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut extras = Vec::new();
+    let mut error = None;
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            let end = tokens[i..]
+                .iter()
+                .position(|t| matches!(t.token, Token::SemiColon))
+                .map_or(tokens.len(), |rel| i + rel);
+            match parse_sequence_ddl_statement_tokens(&tokens[i..end]) {
+                Ok(Some((consumed, extra))) => {
+                    if consumed == 0 {
+                        out.push(token.clone());
+                        i += 1;
+                        continue;
+                    }
+                    let span = tokens[i].span;
+                    out.extend(set_names_placeholder_tokens(span, "__sealdb_seq__"));
                     extras.push(Some(extra));
                     i += consumed;
                     continue;
@@ -6733,6 +7212,8 @@ pub(crate) struct ParsedStatements {
     pub create_placement: Vec<Option<String>>,
     pub analyze_extras: AnalyzeTableExtras,
     pub analyze_incremental: bool,
+    pub sequence_ddl_extras: SequenceDdlExtras,
+    pub sequence_ddl_error: Option<Error>,
     pub load_extras: LoadDataExtras,
     pub load_data_error: Option<Error>,
 }
@@ -6744,6 +7225,13 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         .tokenize_with_location()?;
     let tokens = expand_tidb_comment_hints_tokens(&dialect, tokens)?;
     let tokens = normalize_numeric_prefixed_identifiers_tokens(&dialect, tokens);
+    let (tokens, sequence_ddl_extras, sequence_ddl_error) = normalize_sequence_ddl_tokens(tokens);
+    if let Some(err) = sequence_ddl_error {
+        return Ok(ParsedStatements {
+            sequence_ddl_error: Some(err),
+            ..Default::default()
+        });
+    }
     let (tokens, load_extras, load_data_error) = normalize_load_data_tokens(tokens);
     if let Some(err) = load_data_error {
         return Ok(ParsedStatements {
@@ -6809,6 +7297,8 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         create_placement,
         analyze_extras,
         analyze_incremental,
+        sequence_ddl_extras,
+        sequence_ddl_error: None,
         load_extras,
         load_data_error: None,
     })

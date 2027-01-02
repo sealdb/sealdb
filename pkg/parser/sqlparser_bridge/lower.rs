@@ -8,7 +8,7 @@ use super::dialect::{
     SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA,
     SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA,
     SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA,
-    SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect, parse_sql_statements,
+    SHOW_WARNINGS_SCHEMA, SequenceDdlExtra, cast_charset_type, dialect, parse_sql_statements,
     rewrite_prepare_from_statements, starts_statement,
 };
 pub use super::dialect::{BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
@@ -17,8 +17,7 @@ use crate::ast::ddl::{
     ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt, CreateTableStmt,
     CreateViewStmt, DropDatabaseStmt, DropIndexStmt, DropSequenceStmt, DropTableStmt,
     ForeignKeyDef, GeneratedColumn, IndexDef, IndexPart, IndexUpdate, ListInEntry, ListLiteral,
-    PartitionDef, PartitionOption, PartitionType, SequenceOptionSet, TableName, TruncateTableStmt,
-    TtlInfo,
+    PartitionDef, PartitionOption, PartitionType, TableName, TruncateTableStmt, TtlInfo,
 };
 use crate::ast::dml::{
     Assignment, ByItem, CommonTableExpression, CteMaterialize, DeleteStmt, InsertStmt, Join,
@@ -684,14 +683,15 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let (rewritten, binding_ops) = extract_binding_ddl(&rewritten)?;
     // sqlparser rejects MySQL `DO` / `SET PASSWORD` / `SHUTDOWN` / `ALTER DATABASE … CHARSET`.
     let (rewritten, misc_ops) = extract_misc_allowlist(&rewritten)?;
-    // sqlparser MySQL dialect only partially supports SEQUENCE DDL.
-    let (rewritten, seq_ops) = extract_sequence_ddl(&rewritten)?;
     // sqlparser comments on but does not capture MySQL `WITH [CASCADED|LOCAL] CHECK OPTION`.
     // TiDB parses a per-arm `LIMIT` before `UNION` and rejects it with 1221.
     reject_union_arm_limit(&rewritten)?;
     // `SHOW … LIKE <identifier>` resolves the identifier as a column (1054).
     reject_show_like_identifier(&rewritten)?;
     let parsed = parse_sql_statements(&rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
+    if let Some(err) = parsed.sequence_ddl_error {
+        return Err(err);
+    }
     if let Some(err) = parsed.load_data_error {
         return Err(err);
     }
@@ -727,7 +727,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let mut analyze_extras = parsed.analyze_extras.into_iter();
     let mut binding_ops = binding_ops.into_iter();
     let mut misc_ops = misc_ops.into_iter();
-    let mut seq_ops = seq_ops.into_iter();
+    let mut seq_extras = parsed.sequence_ddl_extras.into_iter();
     let mut load_extras = parsed.load_extras.into_iter();
     let mut view_checks = view_checks.into_iter();
     let mut explain_formats = explain_formats.into_iter();
@@ -958,9 +958,52 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             lowered = op;
         }
         if matches!(&lowered, Statement::Set(s) if is_placeholder(s, "__sealdb_seq__"))
-            && let Some(op) = seq_ops.next().flatten()
+            && let Some(extra) = seq_extras.next().flatten()
         {
-            lowered = op;
+            lowered = match extra {
+                SequenceDdlExtra::ShowCreate { schema, name } => Statement::Show(ShowStmt {
+                    kind: ShowStmtKind::CreateSequence,
+                    db_name: None,
+                    table: Some(TableName::new(schema, name)),
+                    user: None,
+                    using_roles: Vec::new(),
+                    full: false,
+                    pattern: None,
+                    column: None,
+                    var_scope: ShowVarScope::Session,
+                    filter: None,
+                }),
+                SequenceDdlExtra::Create {
+                    if_not_exists,
+                    schema,
+                    name,
+                    options,
+                } => Statement::CreateSequence(CreateSequenceStmt {
+                    if_not_exists,
+                    name: TableName::new(schema, name),
+                    options,
+                }),
+                SequenceDdlExtra::Drop {
+                    if_exists,
+                    sequences,
+                } => Statement::DropSequence(DropSequenceStmt {
+                    if_exists,
+                    sequences: sequences
+                        .into_iter()
+                        .map(|(schema, name)| TableName::new(schema, name))
+                        .collect(),
+                }),
+                SequenceDdlExtra::Alter {
+                    if_exists,
+                    schema,
+                    name,
+                    options,
+                } => Statement::AlterSequence(AlterSequenceStmt {
+                    if_exists,
+                    name: TableName::new(schema, name),
+                    options,
+                }),
+            };
         }
         if matches!(&lowered, Statement::Set(s) if is_placeholder(s, "__sealdb_load__"))
             && let Some(extra) = load_extras.next().flatten()
@@ -14020,425 +14063,6 @@ fn read_sql_string(bytes: &[u8], start: usize) -> Result<(String, usize)> {
     Err(Error::new(ERR_PARSE_ERROR, "unterminated string literal"))
 }
 
-/// Extract CREATE/DROP/ALTER SEQUENCE (sqlparser MySQL coverage is incomplete).
-fn extract_sequence_ddl(sql: &str) -> Result<(String, Vec<Option<Statement>>)> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut ops = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        // `SHOW CREATE SEQUENCE <name>` must not be mistaken for a CREATE
-        // SEQUENCE statement. It resolves the permanent sequence namespace
-        // (temporary tables never shadow it).
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "CREATE") {
-                let after_create = skip_ws(bytes, after_show + "CREATE".len());
-                if keyword_at(bytes, after_create, "SEQUENCE") {
-                    let after_seq = skip_ws(bytes, after_create + "SEQUENCE".len());
-                    let (schema, name, end) = read_qualified_name(bytes, after_seq)?;
-                    out.push_str("SET NAMES '__sealdb_seq__'");
-                    ops.push(Some(Statement::Show(ShowStmt {
-                        kind: ShowStmtKind::CreateSequence,
-                        db_name: None,
-                        table: Some(TableName::new(schema, name)),
-                        user: None,
-                        using_roles: Vec::new(),
-                        full: false,
-                        pattern: None,
-                        column: None,
-                        var_scope: ShowVarScope::Session,
-                        filter: None,
-                    })));
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        if keyword_at(bytes, i, "CREATE") {
-            let after_create = skip_ws(bytes, i + "CREATE".len());
-            if keyword_at(bytes, after_create, "SEQUENCE") {
-                let mut j = skip_ws(bytes, after_create + "SEQUENCE".len());
-                let if_not_exists = if keyword_at(bytes, j, "IF") {
-                    let after_if = skip_ws(bytes, j + "IF".len());
-                    if keyword_at(bytes, after_if, "NOT") {
-                        let after_not = skip_ws(bytes, after_if + "NOT".len());
-                        if keyword_at(bytes, after_not, "EXISTS") {
-                            j = skip_ws(bytes, after_not + "EXISTS".len());
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                let (schema, name, after_name) = read_qualified_name(bytes, j)?;
-                j = skip_ws(bytes, after_name);
-                let (options, end) = parse_sequence_option_tail(bytes, j, true)?;
-                out.push_str("SET NAMES '__sealdb_seq__'");
-                ops.push(Some(Statement::CreateSequence(CreateSequenceStmt {
-                    if_not_exists,
-                    name: TableName::new(schema, name),
-                    options,
-                })));
-                i = end;
-                continue;
-            }
-        }
-        if keyword_at(bytes, i, "DROP") {
-            let after_drop = skip_ws(bytes, i + "DROP".len());
-            if keyword_at(bytes, after_drop, "SEQUENCE") {
-                let mut j = skip_ws(bytes, after_drop + "SEQUENCE".len());
-                let if_exists = if keyword_at(bytes, j, "IF") {
-                    let after_if = skip_ws(bytes, j + "IF".len());
-                    if keyword_at(bytes, after_if, "EXISTS") {
-                        j = skip_ws(bytes, after_if + "EXISTS".len());
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                let mut sequences = Vec::new();
-                loop {
-                    let (schema, name, next) = read_qualified_name(bytes, j)?;
-                    sequences.push(TableName::new(schema, name));
-                    j = skip_ws(bytes, next);
-                    if j < bytes.len() && bytes[j] == b',' {
-                        j = skip_ws(bytes, j + 1);
-                        continue;
-                    }
-                    break;
-                }
-                out.push_str("SET NAMES '__sealdb_seq__'");
-                ops.push(Some(Statement::DropSequence(DropSequenceStmt {
-                    if_exists,
-                    sequences,
-                })));
-                i = j;
-                continue;
-            }
-        }
-        if keyword_at(bytes, i, "ALTER") {
-            let after_alter = skip_ws(bytes, i + "ALTER".len());
-            if keyword_at(bytes, after_alter, "SEQUENCE") {
-                let mut j = skip_ws(bytes, after_alter + "SEQUENCE".len());
-                let if_exists = if keyword_at(bytes, j, "IF") {
-                    let after_if = skip_ws(bytes, j + "IF".len());
-                    if keyword_at(bytes, after_if, "EXISTS") {
-                        j = skip_ws(bytes, after_if + "EXISTS".len());
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                let (schema, name, after_name) = read_qualified_name(bytes, j)?;
-                j = skip_ws(bytes, after_name);
-                let (options, end) = parse_sequence_option_tail(bytes, j, false)?;
-                out.push_str("SET NAMES '__sealdb_seq__'");
-                ops.push(Some(Statement::AlterSequence(AlterSequenceStmt {
-                    if_exists,
-                    name: TableName::new(schema, name),
-                    options,
-                })));
-                i = end;
-                continue;
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    Ok((out, ops))
-}
-
-fn read_qualified_name(bytes: &[u8], start: usize) -> Result<(Option<String>, String, usize)> {
-    let (first, after_first) = read_ident(bytes, start);
-    if first.is_empty() {
-        return Err(Error::new(ERR_PARSE_ERROR, "missing sequence name"));
-    }
-    let after_first = skip_ws(bytes, after_first);
-    if after_first < bytes.len() && bytes[after_first] == b'.' {
-        let (second, after_second) = read_ident(bytes, skip_ws(bytes, after_first + 1));
-        if second.is_empty() {
-            return Err(Error::new(ERR_PARSE_ERROR, "missing sequence name"));
-        }
-        Ok((Some(first), second, after_second))
-    } else {
-        Ok((None, first, after_first))
-    }
-}
-
-fn parse_sequence_option_tail(
-    bytes: &[u8],
-    mut i: usize,
-    allow_table_options: bool,
-) -> Result<(SequenceOptionSet, usize)> {
-    let mut options = SequenceOptionSet::default();
-    loop {
-        i = skip_ws(bytes, i);
-        if i >= bytes.len() || bytes[i] == b';' {
-            break;
-        }
-        if keyword_at(bytes, i, "INCREMENT") {
-            let mut j = skip_ws(bytes, i + "INCREMENT".len());
-            if keyword_at(bytes, j, "BY") {
-                j = skip_ws(bytes, j + "BY".len());
-            }
-            j = skip_sequence_eq(bytes, j);
-            let (num, next) = read_signed_number(bytes, j)?;
-            options.increment = Some(num);
-            i = next;
-            continue;
-        }
-        if keyword_at(bytes, i, "MINVALUE") {
-            let j = skip_sequence_eq(bytes, skip_ws(bytes, i + "MINVALUE".len()));
-            let (num, next) = read_signed_number(bytes, j)?;
-            options.min_value = Some(num);
-            i = next;
-            continue;
-        }
-        if keyword_at(bytes, i, "MAXVALUE") {
-            let j = skip_sequence_eq(bytes, skip_ws(bytes, i + "MAXVALUE".len()));
-            let (num, next) = read_signed_number(bytes, j)?;
-            options.max_value = Some(num);
-            i = next;
-            continue;
-        }
-        if keyword_at(bytes, i, "START") {
-            let mut j = skip_ws(bytes, i + "START".len());
-            if keyword_at(bytes, j, "WITH") {
-                j = skip_ws(bytes, j + "WITH".len());
-            }
-            j = skip_sequence_eq(bytes, j);
-            let (num, next) = read_signed_number(bytes, j)?;
-            options.start = Some(num);
-            i = next;
-            continue;
-        }
-        if keyword_at(bytes, i, "CACHE") {
-            let j = skip_sequence_eq(bytes, skip_ws(bytes, i + "CACHE".len()));
-            let (num, next) = read_signed_number(bytes, j)?;
-            options.cache = Some(num);
-            i = next;
-            continue;
-        }
-        if keyword_at(bytes, i, "COMMENT") {
-            let mut j = skip_ws(bytes, i + "COMMENT".len());
-            j = skip_sequence_eq(bytes, j);
-            let (text, next) = read_sequence_string(bytes, j)?;
-            options.comment = Some(text);
-            i = next;
-            continue;
-        }
-        if keyword_at(bytes, i, "NOCACHE") || keyword_at(bytes, i, "NO") {
-            if keyword_at(bytes, i, "NOCACHE") {
-                options.no_cache = true;
-                i = skip_ws(bytes, i + "NOCACHE".len());
-                continue;
-            }
-            let after_no = skip_ws(bytes, i + "NO".len());
-            if keyword_at(bytes, after_no, "MINVALUE") {
-                options.no_min = true;
-                i = skip_ws(bytes, after_no + "MINVALUE".len());
-                continue;
-            }
-            if keyword_at(bytes, after_no, "MAXVALUE") {
-                options.no_max = true;
-                i = skip_ws(bytes, after_no + "MAXVALUE".len());
-                continue;
-            }
-            if keyword_at(bytes, after_no, "CACHE") {
-                options.no_cache = true;
-                i = skip_ws(bytes, after_no + "CACHE".len());
-                continue;
-            }
-            if keyword_at(bytes, after_no, "CYCLE") {
-                options.cycle = Some(false);
-                i = skip_ws(bytes, after_no + "CYCLE".len());
-                continue;
-            }
-        }
-        if keyword_at(bytes, i, "CYCLE") {
-            options.cycle = Some(true);
-            i = skip_ws(bytes, i + "CYCLE".len());
-            continue;
-        }
-        if keyword_at(bytes, i, "NOCYCLE") {
-            options.cycle = Some(false);
-            i = skip_ws(bytes, i + "NOCYCLE".len());
-            continue;
-        }
-        if keyword_at(bytes, i, "RESTART") {
-            let mut j = skip_ws(bytes, i + "RESTART".len());
-            options.restart = true;
-            if keyword_at(bytes, j, "WITH") {
-                j = skip_ws(bytes, j + "WITH".len());
-                let (num, next) = read_signed_number(bytes, j)?;
-                options.start = Some(num);
-                i = next;
-            } else {
-                // RESTART alone goes back to the sequence's stored START WITH.
-                options.start = None;
-                i = j;
-            }
-            continue;
-        }
-        break;
-    }
-    if allow_table_options && let Some(end) = skip_sequence_table_option_tail(bytes, i) {
-        // TiDB's `CREATE SEQUENCE` grammar ends with
-        // `CreateTableOptionListOpt` and the DDL layer ignores those options
-        // (e.g. `ENGINE=InnoDB`).
-        i = end;
-    }
-    Ok((options, i))
-}
-
-/// Lenient scanner for the optional `CREATE TABLE`-style option list TiDB
-/// accepts after `CREATE SEQUENCE` options (`ENGINE=InnoDB`,
-/// `DEFAULT CHARSET=utf8mb4`, ...). Returns the end offset only when the rest
-/// of the statement is exactly such a list; otherwise `None` so the caller
-/// leaves the text for sqlparser to reject.
-fn skip_sequence_table_option_tail(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start;
-    let mut consumed = false;
-    loop {
-        i = skip_ws(bytes, i);
-        if i >= bytes.len() || bytes[i] == b';' {
-            return consumed.then_some(i);
-        }
-        let (key, mut j) = read_ident(bytes, i);
-        if key.is_empty() {
-            return None;
-        }
-        j = skip_ws(bytes, j);
-        // `DEFAULT CHARSET=…` / `DEFAULT COLLATE=…`.
-        if key.eq_ignore_ascii_case("DEFAULT") {
-            consumed = true;
-            i = j;
-            continue;
-        }
-        if j < bytes.len() && bytes[j] == b'=' {
-            j = skip_ws(bytes, j + 1);
-        }
-        if j < bytes.len() && (bytes[j] == b'\'' || bytes[j] == b'"') {
-            let (_, next) = read_sql_string(bytes, j).ok()?;
-            j = next;
-        } else if j < bytes.len() && bytes[j] == b'(' {
-            j = skip_balanced_parens(bytes, j)?;
-        } else if j < bytes.len()
-            && (bytes[j].is_ascii_digit()
-                || bytes[j] == b'-'
-                || bytes[j] == b'+'
-                || bytes[j] == b'.')
-            && let Ok((_, next)) = read_signed_number(bytes, j)
-        {
-            j = next;
-        } else {
-            let (value, mut next) = read_ident(bytes, j);
-            if !value.is_empty() {
-                loop {
-                    let k = skip_ws(bytes, next);
-                    if k < bytes.len() && bytes[k] == b'.' {
-                        let (part, after) = read_ident(bytes, skip_ws(bytes, k + 1));
-                        if part.is_empty() {
-                            return None;
-                        }
-                        next = after;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            j = next;
-        }
-        consumed = true;
-        i = j;
-    }
-}
-
-fn skip_balanced_parens(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut i = start;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i + 1);
-                }
-            }
-            b'\'' | b'"' => {
-                let (_, next) = read_sql_string(bytes, i).ok()?;
-                i = next;
-                continue;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Sequence options accept an optional `=` between the keyword and its
-/// value (`INCREMENT = 2`, `COMMENT = 'x'`), as TiDB's grammar does.
-fn skip_sequence_eq(bytes: &[u8], i: usize) -> usize {
-    let j = skip_ws(bytes, i);
-    if j < bytes.len() && bytes[j] == b'=' {
-        skip_ws(bytes, j + 1)
-    } else {
-        j
-    }
-}
-
-fn read_sequence_string(bytes: &[u8], start: usize) -> Result<(String, usize)> {
-    let i = skip_ws(bytes, start);
-    if i < bytes.len() && bytes[i] == b'_' {
-        // `_utf8mb4'…'` charset introducer.
-        let mut j = i + 1;
-        while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-            j += 1;
-        }
-        return read_sql_string(bytes, j);
-    }
-    read_sql_string(bytes, i)
-}
-
-fn read_signed_number(bytes: &[u8], start: usize) -> Result<(i64, usize)> {
-    let mut i = skip_ws(bytes, start);
-    let neg = if i < bytes.len() && bytes[i] == b'-' {
-        i += 1;
-        true
-    } else if i < bytes.len() && bytes[i] == b'+' {
-        i += 1;
-        false
-    } else {
-        false
-    };
-    if i >= bytes.len() || !bytes[i].is_ascii_digit() {
-        return Err(Error::new(ERR_PARSE_ERROR, "expected sequence number"));
-    }
-    let mut j = i;
-    while j < bytes.len() && bytes[j].is_ascii_digit() {
-        j += 1;
-    }
-    let raw = std::str::from_utf8(&bytes[i..j])
-        .map_err(|_| Error::new(ERR_PARSE_ERROR, "invalid sequence number"))?;
-    let mut value: i64 = raw
-        .parse()
-        .map_err(|_| Error::new(ERR_PARSE_ERROR, format!("invalid sequence number {raw}")))?;
-    if neg {
-        value = -value;
-    }
-    Ok((value, j))
-}
-
 fn lower_create_view(create: &CreateView, ctx: &ParseContext) -> Result<Statement> {
     if create.materialized {
         return Err(Error::unsupported("CREATE MATERIALIZED VIEW"));
@@ -20320,6 +19944,78 @@ mod token_normalization_tests {
         let err = parse_sql("LOAD DATA INFILE '/tmp/x.csv' INTO t").unwrap_err();
         assert_eq!(err.code, ERR_PARSE_ERROR);
         assert_eq!(err.message, "LOAD DATA missing INTO TABLE");
+    }
+
+    #[test]
+    fn sequence_ddl_normalizes_at_token_level() {
+        let stmts = parse_sql(
+            "CREATE SEQUENCE IF NOT EXISTS db1.s INCREMENT BY 1 START WITH 10 \
+             CACHE 20 NOCYCLE COMMENT = _utf8mb4'hello' ENGINE=InnoDB; \
+             ALTER SEQUENCE db1.s INCREMENT = 2 RESTART WITH 5; \
+             ALTER SEQUENCE s CACHE 10 NO CYCLE; \
+             DROP SEQUENCE IF EXISTS db1.s, t; \
+             SHOW CREATE SEQUENCE db1.s; \
+             SELECT 'CREATE SEQUENCE x'",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 6);
+        let Statement::CreateSequence(create) = &stmts[0] else {
+            panic!("expected CREATE SEQUENCE");
+        };
+        assert!(create.if_not_exists);
+        assert_eq!(create.name.schema.as_deref(), Some("db1"));
+        assert_eq!(create.name.name, "s");
+        assert_eq!(create.options.increment, Some(1));
+        assert_eq!(create.options.start, Some(10));
+        assert_eq!(create.options.cache, Some(20));
+        assert_eq!(create.options.cycle, Some(false));
+        assert_eq!(create.options.comment.as_deref(), Some("hello"));
+
+        let Statement::AlterSequence(alter) = &stmts[1] else {
+            panic!("expected ALTER SEQUENCE");
+        };
+        assert_eq!(alter.name.schema.as_deref(), Some("db1"));
+        assert_eq!(alter.options.increment, Some(2));
+        assert!(alter.options.restart);
+        assert_eq!(alter.options.start, Some(5));
+
+        let Statement::AlterSequence(alter) = &stmts[2] else {
+            panic!("expected ALTER SEQUENCE");
+        };
+        assert_eq!(alter.options.cache, Some(10));
+        assert_eq!(alter.options.cycle, Some(false));
+
+        let Statement::DropSequence(drop) = &stmts[3] else {
+            panic!("expected DROP SEQUENCE");
+        };
+        assert!(drop.if_exists);
+        assert_eq!(drop.sequences.len(), 2);
+        assert_eq!(drop.sequences[0].schema.as_deref(), Some("db1"));
+        assert_eq!(drop.sequences[1].schema, None);
+        assert_eq!(drop.sequences[1].name, "t");
+
+        let Statement::Show(show) = &stmts[4] else {
+            panic!("expected SHOW CREATE SEQUENCE");
+        };
+        assert_eq!(show.kind, ShowStmtKind::CreateSequence);
+        assert_eq!(
+            show.table
+                .as_ref()
+                .map(|t| (t.schema.as_deref(), t.name.as_str())),
+            Some((Some("db1"), "s"))
+        );
+
+        let Statement::Select(select) = &stmts[5] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"CREATE SEQUENCE x".to_vec()));
+
+        let err = parse_sql("CREATE SEQUENCE ;").unwrap_err();
+        assert_eq!(err.code, ERR_PARSE_ERROR);
+        assert_eq!(err.message, "missing sequence name");
     }
 
     #[test]
