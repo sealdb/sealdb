@@ -3,9 +3,9 @@ use super::dialect::{
     DML_IGNORE_HINT, IndexOptionsOverride, InlinePrimaryKeyOverride, SYNTAX_ERROR_PREFIX,
     SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements,
     rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
-    rewrite_create_table_partitions, rewrite_create_table_ttl, rewrite_grant_auth_suffix,
-    rewrite_misc_allowlist, rewrite_role_grants, rewrite_update_comma_join, rewrite_user_ddl,
-    starts_statement, tidb_syntax_error_at,
+    rewrite_create_table_partitions, rewrite_grant_auth_suffix, rewrite_misc_allowlist,
+    rewrite_role_grants, rewrite_update_comma_join, rewrite_user_ddl, starts_statement,
+    tidb_syntax_error_at,
 };
 pub use super::dialect::{AdminOp, AdminReloadKind, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -667,9 +667,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // table options, partial-index predicates and index placement options are
     // normalized on the token stream in `dialect.rs`.
     let rewritten = sql.to_string();
-    // Extract TiDB `TTL = expr` before the composite-interval rewrite below so
-    // the stored TTL expression keeps its original unit spelling.
-    let (rewritten, ttls) = rewrite_create_table_ttl(&rewritten)?;
     let (rewritten, derived_update_aliases) = rewrite_update_comma_join(&rewritten)?;
     ctx.derived_update_aliases
         .borrow_mut()
@@ -703,6 +700,9 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     reject_show_like_identifier(&rewritten)?;
     let parsed = parse_sql_statements(&rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
     if let Some(err) = parsed.sequence_ddl_error {
+        return Err(err);
+    }
+    if let Some(err) = parsed.ttl_error {
         return Err(err);
     }
     if let Some(err) = parsed.load_data_error {
@@ -739,7 +739,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let create_placement = parsed.create_placement;
     ctx.pending_group_by_order.set(group_by_order_seen);
     ctx.pending_as_of_count.set(parsed.as_of_count);
-    let mut ttls = ttls.into_iter();
+    let mut ttls = parsed.ttls.into_iter();
     let mut create_affinities = create_affinities.into_iter();
     let mut create_checks = create_checks.into_iter();
     let mut create_placement = create_placement.into_iter();

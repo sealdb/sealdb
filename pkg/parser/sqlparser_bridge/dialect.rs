@@ -9878,20 +9878,16 @@ fn ttl_expr_boundary_tokens(tokens: &[TokenWithSpan], index: usize) -> bool {
 }
 
 /// Strip TiDB `TTL = expr` / `TTL_ENABLE = …` / `TTL_JOB_INTERVAL = …` table
-/// options from CREATE TABLE and record the TTL per CREATE TABLE. Repeated
-/// options keep the last value (TiDB semantics).
-pub(crate) fn rewrite_create_table_ttl(sql: &str) -> Result<(String, Vec<Option<TtlInfo>>), Error> {
+/// options from CREATE TABLE on the token stream and record the TTL per
+/// CREATE TABLE. Repeated options keep the last value (TiDB semantics).
+fn normalize_create_table_ttl_tokens(
+    sql: &str,
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<Option<TtlInfo>>, Option<Error>) {
     if !sql_contains_ignore_case(sql, "create") {
-        return Ok((sql.to_string(), Vec::new()));
+        return (tokens, Vec::new(), None);
     }
-    let dialect = TiDBDialect::new();
-    let Ok(tokens) = Tokenizer::new(&dialect, sql)
-        .with_unescape(true)
-        .tokenize_with_location()
-    else {
-        return Ok((sql.to_string(), Vec::new()));
-    };
-    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut removals: Vec<(usize, usize)> = Vec::new();
     let mut ttls: Vec<Option<TtlInfo>> = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
@@ -9931,12 +9927,7 @@ pub(crate) fn rewrite_create_table_ttl(sql: &str) -> Result<(String, Vec<Option<
                             let (value, last, next) =
                                 ttl_option_value_tokens(sql, &tokens, value_start, stmt_end);
                             let last = last.unwrap_or(eq);
-                            if let (Some(start_offset), Some(end_offset)) = (
-                                location_byte_offset(sql, tokens[j].span.start),
-                                location_byte_offset(sql, tokens[last].span.end),
-                            ) {
-                                replacements.push((start_offset, end_offset, String::new()));
-                            }
+                            removals.push((j, last));
                             if is_enable {
                                 enable = Some(value.eq_ignore_ascii_case("on") || value == "1");
                             } else {
@@ -9975,12 +9966,7 @@ pub(crate) fn rewrite_create_table_ttl(sql: &str) -> Result<(String, Vec<Option<
                             };
                             ttl = Some(TtlInfo::new(normalize_ttl_expr(&raw)));
                             let last = last_expr.unwrap_or(eq);
-                            if let (Some(start_offset), Some(end_offset)) = (
-                                location_byte_offset(sql, tokens[j].span.start),
-                                location_byte_offset(sql, tokens[last].span.end),
-                            ) {
-                                replacements.push((start_offset, end_offset, String::new()));
-                            }
+                            removals.push((j, last));
                             j = next_non_trivia_token(&tokens, end);
                             continue;
                         }
@@ -9993,17 +9979,25 @@ pub(crate) fn rewrite_create_table_ttl(sql: &str) -> Result<(String, Vec<Option<
                     } else {
                         "TTL_JOB_INTERVAL"
                     };
-                    return Err(Error::new(
-                        ERR_TTL_NO_CONFIG,
-                        format!("Cannot set {name} on a table without TTL config"),
-                    ));
+                    return (
+                        tokens,
+                        ttls,
+                        Some(Error::new(
+                            ERR_TTL_NO_CONFIG,
+                            format!("Cannot set {name} on a table without TTL config"),
+                        )),
+                    );
                 }
                 if let Some(mut ttl) = ttl {
                     if temporary {
-                        return Err(Error::new(
-                            ERR_TTL_TEMPORARY_TABLE,
-                            "Set TTL for temporary table is not allowed",
-                        ));
+                        return (
+                            tokens,
+                            ttls,
+                            Some(Error::new(
+                                ERR_TTL_TEMPORARY_TABLE,
+                                "Set TTL for temporary table is not allowed",
+                            )),
+                        );
                     }
                     ttl.enable = enable.unwrap_or(true);
                     ttl.job_interval = interval.unwrap_or_else(|| "1h".to_string());
@@ -10017,21 +10011,19 @@ pub(crate) fn rewrite_create_table_ttl(sql: &str) -> Result<(String, Vec<Option<
         }
         i += 1;
     }
-    if replacements.is_empty() {
-        return Ok((sql.to_string(), ttls));
+    if removals.is_empty() {
+        return (tokens, ttls, None);
     }
-    let mut out = String::with_capacity(sql.len());
-    let mut last = 0usize;
-    for (start, end, replacement) in replacements {
-        if start < last || end > sql.len() || start > end {
-            continue;
+    let mut out = Vec::with_capacity(tokens.len());
+    for (index, token) in tokens.into_iter().enumerate() {
+        if !removals
+            .iter()
+            .any(|&(start, end)| index >= start && index <= end)
+        {
+            out.push(token);
         }
-        out.push_str(&sql[last..start]);
-        out.push_str(&replacement);
-        last = end;
     }
-    out.push_str(&sql[last..]);
-    Ok((out, ttls))
+    (out, ttls, None)
 }
 
 pub(crate) fn normalize_ttl_expr(raw: &str) -> String {
@@ -13826,6 +13818,10 @@ pub(crate) struct ParsedStatements {
     /// Prepared statement source slots: the `FROM` value for
     /// `PREPARE name FROM <value>`, or `None` for the `AS <statement>` form.
     pub prepares: Vec<Option<String>>,
+    /// TiDB `TTL` table options recorded per CREATE TABLE statement.
+    pub ttls: Vec<Option<TtlInfo>>,
+    /// Invalid `TTL_ENABLE`/`TTL_JOB_INTERVAL`/temporary-table TTL config.
+    pub ttl_error: Option<Error>,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -13834,6 +13830,13 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         .with_unescape(true)
         .tokenize_with_location()?;
     let (tokens, prepares) = normalize_prepare_from_tokens(sql, tokens);
+    let (tokens, ttls, ttl_error) = normalize_create_table_ttl_tokens(sql, tokens);
+    if let Some(err) = ttl_error {
+        return Ok(ParsedStatements {
+            ttl_error: Some(err),
+            ..Default::default()
+        });
+    }
     let tokens = expand_tidb_comment_hints_tokens(&dialect, tokens)?;
     let tokens = normalize_numeric_prefixed_identifiers_tokens(&dialect, tokens);
     let (tokens, sequence_ddl_extras, sequence_ddl_error) = normalize_sequence_ddl_tokens(tokens);
@@ -13955,6 +13958,8 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         inline_primary_key_overrides,
         enum_set_binary_overrides,
         prepares,
+        ttls,
+        ttl_error: None,
     })
 }
 

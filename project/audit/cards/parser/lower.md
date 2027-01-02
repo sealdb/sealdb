@@ -920,3 +920,12 @@
   - 扩展 parser 单测 `prepare_from_normalizes_at_token_level`：新增引号字符串名称用例，既有引号转义、用户变量、混合槽位与字符串不误改用例保持通过。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（187 passed）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余 `rewrite_*` 独立重分词预解析改写、派生表/集合运算内部名称与内部函数注册表、会话态线程局部广播与 34k 行单体仍 open。
+
+## 92. 修复记录（2027-01-02，AU-025 部分：TiDB `CREATE TABLE … TTL` 独立重分词改写迁入单次 token 流水线）
+
+- **问题**：`rewrite_create_table_ttl` 作为独立重分词改写器位于 `lower.rs` 预解析阶段（每次调用整条 SQL 重新 `Tokenizer` 分词、按字节偏移删除 `TTL = expr`/`TTL_ENABLE`/`TTL_JOB_INTERVAL` 选项再拼回文本），并依赖“先于复合 interval 重写提取”的调用顺序注释。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：删除 `rewrite_create_table_ttl`，新增 token 流水线首步 `normalize_create_table_ttl_tokens(sql, tokens)`：在原 token 流上定位 `CREATE [TEMPORARY] TABLE (...)` 右侧选项，按 token 索引区间移除 TTL 选项（保留源文本仅用于 `token_range_source_text_trimmed` 提取表达式原拼写），错误通过 `ParsedStatements.ttl_error` 返回（`ERR_TTL_NO_CONFIG` / `ERR_TTL_TEMPORARY_TABLE`），TTL 槽位通过新增 `ParsedStatements.ttls` 返回。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_create_table_ttl` 调用与导入，改为消费 `parsed.ttls` 并在解析失败路径检查 `parsed.ttl_error`；既有 `create_table_ttl_rewrites_at_token_level` 单测（多语句、重复选项取末次、临时表/无 TTL 配置错误、字符串内不误改）保持通过。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（187 passed）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余 `rewrite_*` 独立重分词预解析改写（`update_comma_join`/`admin_show_ddl`/`create_table_partitions`/`alter_partitions`/`grant_auth_suffix`/`role_grants`/`user_ddl`/`binding_ddl`/`misc_allowlist`）、派生表/集合运算内部名称与内部函数注册表、会话态线程局部广播与 34k 行单体仍 open。
