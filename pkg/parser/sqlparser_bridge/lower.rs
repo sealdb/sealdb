@@ -1,9 +1,9 @@
 use super::dialect::{
-    ALTER_AFFINITY_MARKER, ALTER_TABLE_OPTION_KEYWORDS, AdminDdlExtra, AlterPartOp,
-    AlterSpecOverride, BindingDdlExtra, CLUSTERED_MARKER, DML_IGNORE_HINT, GLOBAL_INDEX_MARKER,
-    HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER,
-    SYNTAX_ERROR_PREFIX, SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr,
-    parse_sql_statements, rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
+    ALTER_TABLE_OPTION_KEYWORDS, AdminDdlExtra, AlterPartOp, AlterSpecOverride, BindingDdlExtra,
+    CLUSTERED_MARKER, DML_IGNORE_HINT, GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER,
+    INVISIBLE_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER, SYNTAX_ERROR_PREFIX,
+    SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements,
+    rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
     rewrite_create_table_partitions, rewrite_create_table_ttl, rewrite_grant_auth_suffix,
     rewrite_misc_allowlist, rewrite_prepare_from_statements, rewrite_role_grants,
     rewrite_update_comma_join, rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
@@ -742,6 +742,14 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
                     }
                     AlterSpecOverride::AlterIndexVisibility { name, invisible } => {
                         AlterTableSpec::AlterIndexVisibility { name, invisible }
+                    }
+                    AlterSpecOverride::SetAffinity(value) => AlterTableSpec::SetAffinity(value),
+                    AlterSpecOverride::TableComment(text) => AlterTableSpec::TableComment(text),
+                    AlterSpecOverride::TableOption { name, value } => {
+                        AlterTableSpec::TableOption { name, value }
+                    }
+                    AlterSpecOverride::HypoTiFlashReplica(count) => {
+                        AlterTableSpec::HypoTiFlashReplica(count)
                     }
                 };
             }
@@ -11530,79 +11538,7 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
             name: "AUTO_INCREMENT".to_string(),
             value: value.to_string(),
         }),
-        // Marker emitted by `rewrite_alter_table_comment`.
-        AlterTableOperation::SetOptionsParens { options } => {
-            use sqlparser::ast::SqlOption;
-            for opt in options {
-                let SqlOption::KeyValue { key, value } = opt else {
-                    continue;
-                };
-                if key
-                    .value
-                    .eq_ignore_ascii_case("sealdb_hypo_tiflash_replica")
-                {
-                    let text = match value {
-                        sqlparser::ast::Expr::Value(v) => match &v.value {
-                            sqlparser::ast::Value::SingleQuotedString(s)
-                            | sqlparser::ast::Value::DoubleQuotedString(s) => s.clone(),
-                            other => other.to_string(),
-                        },
-                        other => other.to_string().trim_matches(['\'', '"']).to_string(),
-                    };
-                    let count: u8 = text.trim().parse().map_err(|_| {
-                        Error::new(
-                            ERR_PARSE_ERROR,
-                            format!("Invalid hypo tiflash replica '{text}'"),
-                        )
-                    })?;
-                    return Ok(AlterTableSpec::HypoTiFlashReplica(count));
-                }
-                if key.value.eq_ignore_ascii_case("sealdb_table_comment") {
-                    let text = match value {
-                        sqlparser::ast::Expr::Value(v) => match &v.value {
-                            sqlparser::ast::Value::SingleQuotedString(s)
-                            | sqlparser::ast::Value::DoubleQuotedString(s) => s.clone(),
-                            other => other.to_string(),
-                        },
-                        other => other.to_string().trim_matches(['\'', '"']).to_string(),
-                    };
-                    return Ok(AlterTableSpec::TableComment(text));
-                }
-                // Marker emitted by `normalize_affinity_options_tokens`:
-                // a TiDB `ALTER TABLE … AFFINITY [=] '…'` spec.
-                if key.value.eq_ignore_ascii_case(ALTER_AFFINITY_MARKER) {
-                    let text = match value {
-                        sqlparser::ast::Expr::Value(v) => match &v.value {
-                            sqlparser::ast::Value::SingleQuotedString(s)
-                            | sqlparser::ast::Value::DoubleQuotedString(s) => s.clone(),
-                            other => other.to_string(),
-                        },
-                        other => other.to_string().trim_matches(['\'', '"']).to_string(),
-                    };
-                    return Ok(AlterTableSpec::SetAffinity(text));
-                }
-                // Marker emitted by `normalize_alter_table_mixed_options_tokens`:
-                // a table option (COMMENT / CHARSET / COLLATE / AUTO_INCREMENT / …)
-                // written inside a multi-spec ALTER TABLE.
-                if let Some(name) = key
-                    .value
-                    .to_ascii_lowercase()
-                    .strip_prefix("sealdb_alter_option_")
-                {
-                    let text = match value {
-                        sqlparser::ast::Expr::Value(v) => match &v.value {
-                            sqlparser::ast::Value::SingleQuotedString(s)
-                            | sqlparser::ast::Value::DoubleQuotedString(s) => s.clone(),
-                            other => other.to_string(),
-                        },
-                        other => other.to_string().trim_matches(['\'', '"']).to_string(),
-                    };
-                    return Ok(AlterTableSpec::TableOption {
-                        name: name.to_ascii_uppercase(),
-                        value: text,
-                    });
-                }
-            }
+        AlterTableOperation::SetOptionsParens { .. } => {
             Err(Error::unsupported("ALTER TABLE SET (...)"))
         }
         AlterTableOperation::RenameTable { table_name } => {
@@ -15285,6 +15221,23 @@ mod token_normalization_tests {
             AlterTableSpec::TableOption { name, value } if name == "CHARSET" && value == "utf8mb4"
         ));
 
+        // Leading statements keep the statement ordinal aligned.
+        let stmts = parse_sql(
+            "SELECT 1; ALTER TABLE t MODIFY COLUMN a TINYINT, COMMENT = 'abc', CHARSET = utf8mb4",
+        )
+        .unwrap();
+        let Statement::AlterTable(alter) = &stmts[1] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            &alter.specs[1],
+            AlterTableSpec::TableOption { name, value } if name == "COMMENT" && value == "'abc'"
+        ));
+        assert!(matches!(
+            &alter.specs[2],
+            AlterTableSpec::TableOption { name, value } if name == "CHARSET" && value == "utf8mb4"
+        ));
+
         // Several options in one comma-separated item (`DEFAULT` noise,
         // `CHARACTER SET` alias, `COLLATE x CHARSET y` ordering).
         let stmts = parse_sql(
@@ -15472,8 +15425,8 @@ mod token_normalization_tests {
             assert_eq!(create.affinity.as_deref(), Some("table"), "{sql}");
         }
 
-        // `ALTER TABLE t AFFINITY` is rewritten into the `SET (...)` marker
-        // for both spellings.
+        // `ALTER TABLE t AFFINITY` is replaced by a placeholder plus an
+        // `AlterSpecOverride` for both spellings.
         for sql in [
             "ALTER TABLE t AFFINITY = 'table'",
             "ALTER TABLE t /*T![affinity] AFFINITY='table' */",
@@ -15491,6 +15444,20 @@ mod token_normalization_tests {
                 alter.specs
             );
         }
+
+        // Statement/operation ordinals stay aligned after leading statements
+        // and other ALTER specs.
+        let stmts =
+            parse_sql("SELECT 1; ALTER TABLE t MODIFY COLUMN a INT, AFFINITY = 'table'; SELECT 2")
+                .unwrap();
+        let Statement::AlterTable(alter) = &stmts[1] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert_eq!(alter.specs.len(), 2);
+        assert!(matches!(
+            &alter.specs[1],
+            AlterTableSpec::SetAffinity(v) if v == "table"
+        ));
 
         // String literals mentioning AFFINITY are untouched.
         let stmts = parse_sql("SELECT 'AFFINITY = ''table'''").unwrap();
@@ -15916,6 +15883,16 @@ mod token_normalization_tests {
             [AlterTableSpec::HypoTiFlashReplica(0)]
         ));
 
+        // A leading statement keeps the statement ordinal aligned.
+        let stmts = parse_sql("SELECT 1; ALTER TABLE t SET HYPO TIFLASH REPLICA 2").unwrap();
+        let Statement::AlterTable(alter) = &stmts[1] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            alter.specs.as_slice(),
+            [AlterTableSpec::HypoTiFlashReplica(2)]
+        ));
+
         // A replica count out of range is not rewritten.
         assert!(parse_sql("ALTER TABLE t SET HYPO TIFLASH REPLICA 256").is_err());
 
@@ -16130,6 +16107,16 @@ mod token_normalization_tests {
             value.datum,
             Datum::Bytes(b"ALTER TABLE t COMMENT 'x'".to_vec())
         );
+
+        // A leading statement keeps the statement ordinal aligned.
+        let stmts = parse_sql("SELECT 1; ALTER TABLE t COMMENT 'later'").unwrap();
+        let Statement::AlterTable(alter) = &stmts[1] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert!(matches!(
+            alter.specs.as_slice(),
+            [AlterTableSpec::TableComment(comment)] if comment == "later"
+        ));
 
         // Trailing specs mean the statement is not a pure comment clause.
         assert!(parse_sql("ALTER TABLE t COMMENT 'x' ADD COLUMN c int").is_err());

@@ -3100,14 +3100,18 @@ fn as_of_primary_end_tokens(tokens: &[TokenWithSpan], start: usize) -> Option<us
 pub(crate) const HYPO_INDEX_MARKER: &str = "sealdb_hypo_index";
 
 /// TiDB `TYPE HYPO` index DDL and `SET HYPO TIFLASH REPLICA` are not in
-/// sqlparser's grammar. Carry the flags through internal markers:
+/// sqlparser's grammar:
 /// `CREATE INDEX … TYPE HYPO` appends an index COMMENT marker recovered by
 /// `index_def_hypo`; `DROP HYPO INDEX` drops the `HYPO` keyword; and
-/// `ALTER TABLE … SET HYPO TIFLASH REPLICA n` becomes the `SET (...)` marker
-/// recovered in `lower_alter_table_spec`.
-fn normalize_hypo_ddl_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// `ALTER TABLE … SET HYPO TIFLASH REPLICA n` is replaced with a placeholder
+/// and returned as [`AlterSpecOverride::HypoTiFlashReplica`].
+fn normalize_hypo_ddl_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, AlterSpecOverrides) {
     let mut out = Vec::with_capacity(tokens.len());
+    let mut overrides = Vec::new();
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     let mut i = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
@@ -3124,12 +3128,17 @@ fn normalize_hypo_ddl_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         }
         if at_statement_start {
             at_statement_start = false;
+            let current_index = stmt_index;
+            stmt_index += 1;
             let end = tokens[i..]
                 .iter()
                 .position(|t| matches!(t.token, Token::SemiColon))
                 .map_or(tokens.len(), |rel| i + rel);
-            if let Some(rewritten) = rewrite_hypo_statement_tokens(&tokens[i..end]) {
+            if let Some((rewritten, ov)) = rewrite_hypo_statement_tokens(&tokens[i..end]) {
                 out.extend(rewritten);
+                if let Some(ov) = ov {
+                    overrides.push((current_index, 0, ov));
+                }
                 i = end;
                 continue;
             }
@@ -3137,13 +3146,16 @@ fn normalize_hypo_ddl_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         out.push(token.clone());
         i += 1;
     }
-    out
+    (out, overrides)
 }
 
-fn rewrite_hypo_statement_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
+fn rewrite_hypo_statement_tokens(
+    tokens: &[TokenWithSpan],
+) -> Option<(Vec<TokenWithSpan>, Option<AlterSpecOverride>)> {
     let first = tokens.first()?;
     if token_is_unquoted_word(&first.token, "ALTER") {
-        return rewrite_hypo_alter_tokens(tokens);
+        return rewrite_hypo_alter_tokens(tokens)
+            .map(|(tokens, count)| (tokens, Some(AlterSpecOverride::HypoTiFlashReplica(count))));
     }
     if token_is_unquoted_word(&first.token, "DROP") {
         let hypo = next_non_trivia_token(tokens, 1);
@@ -3160,22 +3172,23 @@ fn rewrite_hypo_statement_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<TokenWi
         {
             return None;
         }
-        return Some(
+        return Some((
             tokens
                 .iter()
                 .enumerate()
                 .filter(|(idx, _)| *idx != hypo)
                 .map(|(_, token)| token.clone())
                 .collect(),
-        );
+            None,
+        ));
     }
     if token_is_unquoted_word(&first.token, "CREATE") {
-        return rewrite_hypo_create_index_tokens(tokens);
+        return rewrite_hypo_create_index_tokens(tokens).map(|tokens| (tokens, None));
     }
     None
 }
 
-fn rewrite_hypo_alter_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
+fn rewrite_hypo_alter_tokens(tokens: &[TokenWithSpan]) -> Option<(Vec<TokenWithSpan>, u8)> {
     let table_kw = next_non_trivia_token(tokens, 1);
     if !tokens
         .get(table_kw)
@@ -3211,7 +3224,7 @@ fn rewrite_hypo_alter_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<TokenWithSp
     if count_text.is_empty() || !count_text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    count_text.parse::<u8>().ok()?;
+    let count = count_text.parse::<u8>().ok()?;
     if tokens[number + 1..]
         .iter()
         .any(|t| !matches!(t.token, Token::Whitespace(_)))
@@ -3221,28 +3234,8 @@ fn rewrite_hypo_alter_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<TokenWithSp
     let span = tokens[set].span;
     let mut out: Vec<TokenWithSpan> = tokens[..after_table].to_vec();
     out.push(space_token(span));
-    out.push(replacement_word("SET", &tokens[set]));
-    out.push(space_token(span));
-    out.push(TokenWithSpan {
-        token: Token::LParen,
-        span,
-    });
-    out.push(replacement_word(
-        "sealdb_hypo_tiflash_replica",
-        &tokens[set],
-    ));
-    out.push(space_token(span));
-    out.push(TokenWithSpan {
-        token: Token::Eq,
-        span,
-    });
-    out.push(space_token(span));
-    out.push(number_token.clone());
-    out.push(TokenWithSpan {
-        token: Token::RParen,
-        span,
-    });
-    Some(out)
+    push_alter_spec_placeholder(&mut out, span);
+    Some((out, count))
 }
 
 fn rewrite_hypo_create_index_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
@@ -3487,10 +3480,6 @@ fn expand_tidb_comment_hints_tokens(
     Ok(out)
 }
 
-/// Table option key carrying an `ALTER TABLE … AFFINITY` value through
-/// sqlparser's `SET (...)` option grammar.
-pub(crate) const ALTER_AFFINITY_MARKER: &str = "sealdb_alter_affinity";
-
 /// Match `CREATE [GLOBAL] [TEMPORARY] TABLE [IF NOT EXISTS] <name> (` and
 /// return the index of the column list `(`.
 fn create_table_affinity_open(tokens: &[TokenWithSpan], create: usize) -> Option<usize> {
@@ -3554,52 +3543,20 @@ fn affinity_option_at(tokens: &[TokenWithSpan], index: usize) -> Option<(String,
     Some((value, value_index + 1))
 }
 
-/// Tokens for `SET (sealdb_alter_affinity = '<value>')`, carrying an
-/// `ALTER TABLE … AFFINITY` clause through sqlparser's `SET (...)` grammar.
-fn alter_affinity_set_tokens(value: &str, span: sqlparser::tokenizer::Span) -> Vec<TokenWithSpan> {
-    vec![
-        TokenWithSpan {
-            token: Token::make_word("SET", None),
-            span,
-        },
-        space_token(span),
-        TokenWithSpan {
-            token: Token::LParen,
-            span,
-        },
-        TokenWithSpan {
-            token: Token::make_word(ALTER_AFFINITY_MARKER, None),
-            span,
-        },
-        space_token(span),
-        TokenWithSpan {
-            token: Token::Eq,
-            span,
-        },
-        space_token(span),
-        TokenWithSpan {
-            token: Token::SingleQuotedString(value.to_string()),
-            span,
-        },
-        TokenWithSpan {
-            token: Token::RParen,
-            span,
-        },
-    ]
-}
-
 /// Strip TiDB `AFFINITY [=] '…'` table options (including those expanded from
 /// `/*T![affinity] … */` comments) from `CREATE TABLE` and `ALTER TABLE`
 /// statements. `CREATE TABLE` affinities are returned per statement for
-/// lowering; `ALTER TABLE` affinities are rewritten to the
-/// [`ALTER_AFFINITY_MARKER`] `SET (...)` option.
+/// lowering; `ALTER TABLE` affinities are replaced with a placeholder and
+/// returned as [`AlterSpecOverride::SetAffinity`].
 fn normalize_affinity_options_tokens(
     tokens: Vec<TokenWithSpan>,
-) -> (Vec<TokenWithSpan>, Vec<Option<String>>) {
+) -> (Vec<TokenWithSpan>, Vec<Option<String>>, AlterSpecOverrides) {
     let mut out = Vec::with_capacity(tokens.len());
     let mut create_affinities: Vec<Option<String>> = Vec::new();
+    let mut overrides = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -3615,6 +3572,8 @@ fn normalize_affinity_options_tokens(
         }
         if at_statement_start {
             at_statement_start = false;
+            let current_index = stmt_index;
+            stmt_index += 1;
             if token_is_unquoted_word(&token.token, "CREATE")
                 && let Some(open) = create_table_affinity_open(&tokens, i)
                 && let Some(close) = matching_token_paren(&tokens, open)
@@ -3680,6 +3639,7 @@ fn normalize_affinity_options_tokens(
                     let mut j = after_name;
                     let mut depth = 0i32;
                     let mut spec_start = true;
+                    let mut op_index = 0usize;
                     while j < stmt_end {
                         match &tokens[j].token {
                             Token::Whitespace(_) => {
@@ -3699,6 +3659,7 @@ fn normalize_affinity_options_tokens(
                             }
                             Token::Comma if depth == 0 => {
                                 spec_start = true;
+                                op_index += 1;
                                 j += 1;
                                 continue;
                             }
@@ -3707,11 +3668,14 @@ fn normalize_affinity_options_tokens(
                         if spec_start && depth == 0 {
                             spec_start = false;
                             if let Some((value, after)) = affinity_option_at(&tokens, j) {
-                                replacements.push((
-                                    j,
-                                    after,
-                                    alter_affinity_set_tokens(&value, tokens[j].span),
+                                overrides.push((
+                                    current_index,
+                                    op_index,
+                                    AlterSpecOverride::SetAffinity(value),
                                 ));
+                                let mut placeholder = Vec::new();
+                                push_alter_spec_placeholder(&mut placeholder, tokens[j].span);
+                                replacements.push((j, after, placeholder));
                                 j = after;
                                 continue;
                             }
@@ -3738,7 +3702,7 @@ fn normalize_affinity_options_tokens(
         out.push(token.clone());
         i += 1;
     }
-    (out, create_affinities)
+    (out, create_affinities, overrides)
 }
 
 fn is_numeric_ident_byte(byte: u8) -> bool {
@@ -4395,56 +4359,52 @@ fn normalize_into_outfile_tokens(tokens: Vec<TokenWithSpan>) -> (Vec<TokenWithSp
 }
 
 /// `ALTER TABLE <table> COMMENT [=] '<text>'`: sqlparser has no pure table
-/// comment spec, so rewrite the statement into the internal
-/// `SET (sealdb_table_comment = '<text>')` option form the lowering step
-/// turns back into `AlterTableSpec::TableComment`. Only a statement whose
-/// whole spec list is a single `COMMENT` clause is rewritten.
-fn normalize_alter_table_comment_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// comment spec, so replace the spec with a placeholder and return
+/// [`AlterSpecOverride::TableComment`]. Only a statement whose whole spec
+/// list is a single `COMMENT` clause is rewritten.
+fn normalize_alter_table_comment_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, AlterSpecOverrides) {
     let mut out = Vec::with_capacity(tokens.len());
+    let mut overrides = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
-        if at_statement_start
-            && token_is_unquoted_word(&token.token, "ALTER")
-            && let Some((table_end, value_pos)) = alter_table_comment_value(&tokens, i)
-        {
-            out.extend_from_slice(&tokens[i..=table_end]);
-            let span = token.span;
-            let word = |value: &str| replacement_word(value, token);
-            out.push(space_token(span));
-            out.push(word("SET"));
-            out.push(space_token(span));
-            out.push(TokenWithSpan {
-                token: Token::LParen,
-                span,
-            });
-            out.push(word("sealdb_table_comment"));
-            out.push(space_token(span));
-            out.push(TokenWithSpan {
-                token: Token::Eq,
-                span,
-            });
-            out.push(space_token(span));
-            out.push(tokens[value_pos].clone());
-            out.push(space_token(span));
-            out.push(TokenWithSpan {
-                token: Token::RParen,
-                span,
-            });
-            i = value_pos + 1;
-            at_statement_start = false;
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
             continue;
+        }
+        if at_statement_start {
+            let current_index = stmt_index;
+            stmt_index += 1;
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "ALTER")
+                && let Some((table_end, value_pos)) = alter_table_comment_value(&tokens, i)
+                && let Token::SingleQuotedString(text) = &tokens[value_pos].token
+            {
+                out.extend_from_slice(&tokens[i..=table_end]);
+                let span = token.span;
+                out.push(space_token(span));
+                push_alter_spec_placeholder(&mut out, span);
+                overrides.push((
+                    current_index,
+                    0,
+                    AlterSpecOverride::TableComment(text.clone()),
+                ));
+                i = value_pos + 1;
+                continue;
+            }
         }
         if matches!(token.token, Token::SemiColon) {
             at_statement_start = true;
-        } else if !matches!(token.token, Token::Whitespace(_)) {
-            at_statement_start = false;
         }
         out.push(token.clone());
         i += 1;
     }
-    out
+    (out, overrides)
 }
 
 /// Match `ALTER TABLE <table> COMMENT [=] '<text>'` with nothing else in the
@@ -4526,14 +4486,17 @@ pub(crate) const ALTER_TABLE_OPTION_KEYWORDS: &[&str] = &[
 
 /// TiDB accepts table options mixed into an `ALTER TABLE` spec list
 /// (`MODIFY COLUMN …, COMMENT = 'x', CHARSET = utf8mb4`); sqlparser only knows
-/// DDL operations. Rewrite each option spec into the internal
-/// `SET (sealdb_alter_option_…)` marker that lowering turns back into
-/// `AlterTableSpec::TableOption`. Whole-option statements are handled by
+/// DDL operations. Replace each option spec with a placeholder and return
+/// [`AlterSpecOverride::TableOption`]. Whole-option statements are handled by
 /// `extract_alter_partitions` / `normalize_alter_table_comment_tokens`.
-fn normalize_alter_table_mixed_options_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+fn normalize_alter_table_mixed_options_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, AlterSpecOverrides) {
     let mut out = Vec::with_capacity(tokens.len());
+    let mut overrides = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -4549,11 +4512,18 @@ fn normalize_alter_table_mixed_options_tokens(tokens: Vec<TokenWithSpan>) -> Vec
         }
         if at_statement_start {
             at_statement_start = false;
+            let current_index = stmt_index;
+            stmt_index += 1;
             if token_is_unquoted_word(&token.token, "ALTER")
-                && let Some((end, rewritten)) =
+                && let Some((end, rewritten, specs)) =
                     rewrite_alter_table_mixed_specs(&tokens, i, token.span)
             {
                 out.extend(rewritten);
+                overrides.extend(
+                    specs
+                        .into_iter()
+                        .map(|(spec_index, ov)| (current_index, spec_index, ov)),
+                );
                 i = end;
                 continue;
             }
@@ -4561,17 +4531,17 @@ fn normalize_alter_table_mixed_options_tokens(tokens: Vec<TokenWithSpan>) -> Vec
         out.push(token.clone());
         i += 1;
     }
-    out
+    (out, overrides)
 }
 
 /// Rewrite a mixed `ALTER TABLE` spec list starting at the `ALTER` token
-/// `alter`. Returns the statement end (the `;` index or token count) and the
-/// replacement tokens for the whole statement.
+/// `alter`. Returns the statement end (the `;` index or token count), the
+/// replacement tokens for the whole statement, and the spec-indexed overrides.
 fn rewrite_alter_table_mixed_specs(
     tokens: &[TokenWithSpan],
     alter: usize,
     span: sqlparser::tokenizer::Span,
-) -> Option<(usize, Vec<TokenWithSpan>)> {
+) -> Option<MixedAlterSpecsRewrite> {
     let table_kw = next_non_trivia_token(tokens, alter + 1);
     if !tokens
         .get(table_kw)
@@ -4610,13 +4580,18 @@ fn rewrite_alter_table_mixed_specs(
         return None;
     }
     let mut parts: Vec<Vec<TokenWithSpan>> = Vec::new();
+    let mut overrides: Vec<(usize, AlterSpecOverride)> = Vec::new();
     let mut changed = false;
     for (start, end) in ranges {
         let item = &specs[start..end];
         if let Some(options) = parse_alter_table_options_tokens(item) {
             changed = true;
             for (name, value) in options {
-                parts.push(alter_table_set_option_tokens(&name, &value, span));
+                let spec_index = parts.len();
+                let mut placeholder = Vec::new();
+                push_alter_spec_placeholder(&mut placeholder, span);
+                parts.push(placeholder);
+                overrides.push((spec_index, AlterSpecOverride::TableOption { name, value }));
             }
         } else {
             let first = next_non_trivia_token(item, 0);
@@ -4644,7 +4619,7 @@ fn rewrite_alter_table_mixed_specs(
         }
         out.extend(part);
     }
-    Some((stmt_end, out))
+    Some((stmt_end, out, overrides))
 }
 
 /// Parse one comma-separated `ALTER TABLE` spec item as a list of table
@@ -4741,52 +4716,25 @@ fn alter_table_option_value_tokens(
     }
 }
 
-/// Tokens for the `SET (sealdb_alter_option_<name> = '<value>')` marker that
-/// carries a mixed-in table option through sqlparser's `SET (…)` grammar.
-fn alter_table_set_option_tokens(
-    name: &str,
-    value: &str,
-    span: sqlparser::tokenizer::Span,
-) -> Vec<TokenWithSpan> {
-    let key = format!("sealdb_alter_option_{}", name.to_ascii_lowercase());
-    vec![
-        TokenWithSpan {
-            token: Token::make_word("SET", None),
-            span,
-        },
-        space_token(span),
-        TokenWithSpan {
-            token: Token::LParen,
-            span,
-        },
-        TokenWithSpan {
-            token: Token::make_word(&key, None),
-            span,
-        },
-        space_token(span),
-        TokenWithSpan {
-            token: Token::Eq,
-            span,
-        },
-        space_token(span),
-        TokenWithSpan {
-            token: Token::SingleQuotedString(value.to_string()),
-            span,
-        },
-        TokenWithSpan {
-            token: Token::RParen,
-            span,
-        },
-    ]
-}
-
 /// TiDB `ALTER TABLE …` operation shapes sqlparser lacks, carried out-of-band
 /// keyed by `(statement ordinal, operation ordinal)`.
 pub(crate) enum AlterSpecOverride {
     RenameIndex { old_name: String, new_name: String },
     AlterCheck { name: String, enforced: bool },
     AlterIndexVisibility { name: String, invisible: bool },
+    SetAffinity(String),
+    TableComment(String),
+    TableOption { name: String, value: String },
+    HypoTiFlashReplica(u8),
 }
+
+/// `(statement ordinal, operation ordinal, override)` overrides collected by
+/// the `ALTER TABLE` normalization passes.
+type AlterSpecOverrides = Vec<(usize, usize, AlterSpecOverride)>;
+
+/// `(statement end, rewritten tokens, spec-indexed overrides)` returned by the
+/// mixed `ALTER TABLE` option rewrite.
+type MixedAlterSpecsRewrite = (usize, Vec<TokenWithSpan>, Vec<(usize, AlterSpecOverride)>);
 
 /// TiDB `ALTER TABLE …` spec forms sqlparser lacks, normalized at the token
 /// level into a plain `ALGORITHM = DEFAULT` placeholder and recorded as an
@@ -4797,7 +4745,7 @@ pub(crate) enum AlterSpecOverride {
 ///   `PRIMARY` is rejected before parsing, so it is left untouched here).
 fn normalize_alter_spec_tokens(
     tokens: Vec<TokenWithSpan>,
-) -> (Vec<TokenWithSpan>, Vec<(usize, usize, AlterSpecOverride)>) {
+) -> (Vec<TokenWithSpan>, AlterSpecOverrides) {
     let mut out = Vec::with_capacity(tokens.len());
     let mut overrides = Vec::new();
     let mut i = 0usize;
@@ -13266,7 +13214,7 @@ pub(crate) struct ParsedStatements {
     pub load_data_error: Option<Error>,
     /// `(statement ordinal, operation ordinal, override)` for `ALTER TABLE`
     /// operations canonicalized to `ALGORITHM = DEFAULT` placeholders.
-    pub alter_spec_overrides: Vec<(usize, usize, AlterSpecOverride)>,
+    pub alter_spec_overrides: AlterSpecOverrides,
     /// `(statement ordinal, operation ordinal)` for `ALTER TABLE … ADD COLUMN
     /// IF NOT EXISTS` operations whose clause sqlparser drops.
     pub add_column_if_not_exists: Vec<(usize, usize)>,
@@ -13296,7 +13244,8 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let (tokens, analyze_extras, analyze_incremental) = normalize_analyze_table_tokens(tokens);
     let (tokens, create_placement) = normalize_create_table_placement_tokens(tokens);
     let (tokens, create_checks) = normalize_create_table_checks_tokens(sql, tokens);
-    let (tokens, create_affinities) = normalize_affinity_options_tokens(tokens);
+    let (tokens, create_affinities, mut alter_spec_overrides) =
+        normalize_affinity_options_tokens(tokens);
     let (tokens, tidb_table_options) = normalize_tidb_table_options_tokens(sql, tokens);
     if let Some(err) = tidb_table_options.error {
         return Ok(ParsedStatements {
@@ -13318,9 +13267,12 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     show_overrides.extend(describe_overrides);
     let (tokens, add_column_if_not_exists) = normalize_alter_add_columns_tokens(tokens);
     let tokens = normalize_lock_of_list_tokens(tokens);
-    let tokens = normalize_alter_table_comment_tokens(tokens);
-    let tokens = normalize_alter_table_mixed_options_tokens(tokens);
-    let (tokens, alter_spec_overrides) = normalize_alter_spec_tokens(tokens);
+    let (tokens, comment_overrides) = normalize_alter_table_comment_tokens(tokens);
+    alter_spec_overrides.extend(comment_overrides);
+    let (tokens, option_overrides) = normalize_alter_table_mixed_options_tokens(tokens);
+    alter_spec_overrides.extend(option_overrides);
+    let (tokens, spec_overrides) = normalize_alter_spec_tokens(tokens);
+    alter_spec_overrides.extend(spec_overrides);
     let tokens = normalize_index_visibility_tokens(tokens);
     let tokens = normalize_table_statement_tokens(tokens);
     let (tokens, into_outfile) = normalize_into_outfile_tokens(tokens);
@@ -13332,7 +13284,8 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     show_overrides.extend(grants_overrides);
     show_overrides.sort_by_key(|(index, _)| *index);
     let tokens = normalize_weight_string_padding_tokens(tokens);
-    let tokens = normalize_hypo_ddl_tokens(tokens);
+    let (tokens, hypo_overrides) = normalize_hypo_ddl_tokens(tokens);
+    alter_spec_overrides.extend(hypo_overrides);
     let tokens = normalize_comment_double_quotes_tokens(tokens);
     let tokens = normalize_enum_set_tokens(tokens);
     let tokens = normalize_insert_partition_columns_tokens(tokens);
