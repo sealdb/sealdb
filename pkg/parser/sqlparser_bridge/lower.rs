@@ -671,7 +671,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
     let (rewritten, create_checks) = extract_create_table_checks(&rewritten)?;
-    let (rewritten, create_placement) = extract_create_table_placement(&rewritten)?;
     let (rewritten, partitions) = extract_create_table_partitions(&rewritten)?;
     let (rewritten, alter_parts) = extract_alter_partitions(&rewritten)?;
     // sqlparser rejects `GRANT … IDENTIFIED BY|REQUIRE …`; strip it before the
@@ -705,6 +704,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let begin_as_of = parsed.begin_as_of;
     let view_checks = parsed.view_check_options;
     let create_affinities = parsed.create_affinities;
+    let create_placement = parsed.create_placement;
     ctx.pending_group_by_order.set(group_by_order_seen);
     ctx.pending_as_of_count.set(parsed.as_of_count);
     let mut ttls = ttls.into_iter();
@@ -9796,77 +9796,6 @@ fn extract_create_table_checks(sql: &str) -> Result<(String, Vec<Vec<CheckDef>>)
         i += ch.len_utf8();
     }
     Ok((out, all_checks))
-}
-
-/// Strip `PLACEMENT POLICY [=] 'name'` from CREATE TABLE.
-fn extract_create_table_placement(sql: &str) -> Result<(String, Vec<Option<String>>)> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut policies = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "CREATE") {
-            let after_create = skip_ws(bytes, i + "CREATE".len());
-            let mut j = after_create;
-            if keyword_at(bytes, j, "GLOBAL") {
-                j = skip_ws(bytes, j + "GLOBAL".len());
-            }
-            if keyword_at(bytes, j, "TEMPORARY") {
-                j = skip_ws(bytes, j + "TEMPORARY".len());
-            }
-            if keyword_at(bytes, j, "TABLE") {
-                let end = stmt_end(bytes, i);
-                let stmt = &sql[i..end];
-                let (stripped, policy) = strip_placement_from_create(stmt);
-                policies.push(policy);
-                out.push_str(&stripped);
-                i = end;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Ok((out, policies))
-}
-
-fn strip_placement_from_create(stmt: &str) -> (String, Option<String>) {
-    let bytes = stmt.as_bytes();
-    let mut out = String::new();
-    let mut policy = None;
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "PLACEMENT") {
-            let after = skip_ws(bytes, i + "PLACEMENT".len());
-            if keyword_at(bytes, after, "POLICY") {
-                let mut j = skip_ws(bytes, after + "POLICY".len());
-                if j < bytes.len() && bytes[j] == b'=' {
-                    j = skip_ws(bytes, j + 1);
-                }
-                if j < bytes.len()
-                    && (bytes[j] == b'\'' || bytes[j] == b'"')
-                    && let Ok((value, next)) = read_sql_string(bytes, j)
-                {
-                    policy = Some(value);
-                    i = next;
-                    continue;
-                }
-                // Unquoted identifier (`placement policy fivereplicas`) — the
-                // form TiDB's own tests use.
-                let (value, next) = read_ident(bytes, j);
-                if !value.is_empty() {
-                    policy = Some(value);
-                    i = next;
-                    continue;
-                }
-            }
-        }
-        let ch = stmt[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    (out, policy)
 }
 
 /// Keywords that start a table-level constraint inside the column list.
@@ -20886,6 +20815,60 @@ mod token_normalization_tests {
             panic!("expected CREATE DATABASE");
         };
         assert_eq!(create.name, "PLACEMENT");
+    }
+
+    #[test]
+    fn create_table_placement_normalizes_at_token_level() {
+        let policy = |sql: &str| {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::CreateTable(create) = &stmts[0] else {
+                panic!("expected CREATE TABLE");
+            };
+            create.placement_policy.clone()
+        };
+        assert_eq!(
+            policy("CREATE TABLE t (a INT) PLACEMENT POLICY 'p1'"),
+            Some("p1".to_string())
+        );
+        assert_eq!(
+            policy("CREATE TABLE t (a INT) PLACEMENT POLICY = fivereplicas"),
+            Some("fivereplicas".to_string())
+        );
+        assert_eq!(
+            policy("CREATE GLOBAL TEMPORARY TABLE t (a INT) PLACEMENT POLICY p2"),
+            Some("p2".to_string())
+        );
+        assert_eq!(policy("CREATE TABLE t (a INT)"), None);
+        assert_eq!(
+            restored("CREATE TABLE t (a INT) PLACEMENT POLICY 'p1'"),
+            restored("CREATE TABLE t (a INT)")
+        );
+
+        // Multiple statements pair each policy with its own CREATE TABLE.
+        let stmts =
+            parse_sql("CREATE TABLE a (x INT) PLACEMENT POLICY p; CREATE TABLE b (y INT)").unwrap();
+        assert_eq!(stmts.len(), 2);
+        let Statement::CreateTable(first) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let Statement::CreateTable(second) = &stmts[1] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(first.placement_policy.as_deref(), Some("p"));
+        assert_eq!(second.placement_policy, None);
+
+        // A string literal holding the clause is not touched.
+        let stmts = parse_sql("SELECT 'CREATE TABLE t (a INT) PLACEMENT POLICY p'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"CREATE TABLE t (a INT) PLACEMENT POLICY p".to_vec())
+        );
     }
 
     #[test]

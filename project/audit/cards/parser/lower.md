@@ -638,3 +638,14 @@
   - 扩展 parser 单测 `as_of_timestamp_normalizes_at_token_level`：覆盖 `START TRANSACTION READ ONLY AS OF TIMESTAMP`、`BEGIN AS OF TIMESTAMP NOW(6) - INTERVAL …`、普通 `START TRANSACTION` 无操作数、多行操作数 `@ts`。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（167 passed）；`cargo test -p sealdb-session --lib stale`（1 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`extract_*` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 64. 修复记录（2027-01-02，AU-025 部分：TiDB `CREATE TABLE … PLACEMENT POLICY` token 级规范化）
+
+- **问题**：`extract_create_table_placement` 在解析前逐字节扫全文，遇到语句起始 `CREATE [GLOBAL] [TEMPORARY] TABLE` 时截取整条语句交 `strip_placement_from_create` 再扫描，自行处理引号字符串/反引号标识符并手工跳过 `PLACEMENT POLICY [=]`；每次解析复制并重写全文，且匹配不区分括号深度与语句 token 边界（字符串/注释外的误匹配风险）。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_create_table_placement_tokens` token pass（位于数字前缀标识符规范化之后），按 `;` 分段识别语句起始未加引号 `CREATE [GLOBAL] [TEMPORARY] TABLE`，为每个 `CREATE TABLE` 语句在 `create_placement: Vec<Option<String>>` 占一槽位；仅在括号深度 0 匹配未加引号 `PLACEMENT POLICY`、可选 `=` 及 `SingleQuotedString`/`DoubleQuotedString`/`Word`/`Number` 值 token，删除 `PLACEMENT` 至值 token 的区间并记录策略值（重复出现保留最后值）；字符串、注释与引号标识符由 tokenizer 区分，其余 token 原样保留。
+  - `ParsedStatements` 新增 `pub create_placement: Vec<Option<String>>`，随 token 规范化结果返回。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `extract_create_table_placement`、`strip_placement_from_create` 文本扫描器与流水线调用；`parse_sql_with_context` 改从 `parsed.create_placement` 顺序消费并回填 `TableInfo.placement_policy`。
+  - 新增 parser 单测 `create_table_placement_normalizes_at_token_level`：覆盖引号/裸标识符/`=`/`GLOBAL TEMPORARY`、无子句、restore 去除子句、多语句槽位对齐与字符串字面量不误改。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（168 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`extract_*` 等）、会话态线程局部广播与 34k 行单体仍 open。

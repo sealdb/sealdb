@@ -5516,6 +5516,100 @@ fn trailing_view_check_option(stmt: &[TokenWithSpan]) -> Option<String> {
     Some(mode.to_string())
 }
 
+/// Strip TiDB `PLACEMENT POLICY [=] <name>` from CREATE TABLE and record the
+/// policy per CREATE TABLE for lowering (`TableInfo.placement_policy`).
+fn normalize_create_table_placement_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<Option<String>>) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut policies: Vec<Option<String>> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    let mut in_create_table = false;
+    let mut depth = 0i32;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            in_create_table = false;
+            depth = 0;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "CREATE") {
+                let mut p = next_non_trivia_token(&tokens, i + 1);
+                if tokens
+                    .get(p)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "GLOBAL"))
+                {
+                    p = next_non_trivia_token(&tokens, p + 1);
+                }
+                if tokens
+                    .get(p)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "TEMPORARY"))
+                {
+                    p = next_non_trivia_token(&tokens, p + 1);
+                }
+                if tokens
+                    .get(p)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+                {
+                    in_create_table = true;
+                    policies.push(None);
+                }
+            }
+        }
+        if in_create_table {
+            match token.token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ if depth == 0 && token_is_unquoted_word(&token.token, "PLACEMENT") => {
+                    let policy = next_non_trivia_token(&tokens, i + 1);
+                    if tokens
+                        .get(policy)
+                        .is_some_and(|t| token_is_unquoted_word(&t.token, "POLICY"))
+                    {
+                        let mut value_idx = next_non_trivia_token(&tokens, policy + 1);
+                        if tokens
+                            .get(value_idx)
+                            .is_some_and(|t| matches!(t.token, Token::Eq))
+                        {
+                            value_idx = next_non_trivia_token(&tokens, value_idx + 1);
+                        }
+                        let value = tokens.get(value_idx).and_then(|t| match &t.token {
+                            Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => {
+                                Some(value.clone())
+                            }
+                            Token::Word(word) => Some(word.value.clone()),
+                            Token::Number(value, _) => Some(value.clone()),
+                            _ => None,
+                        });
+                        if let Some(value) = value {
+                            if let Some(slot) = policies.last_mut() {
+                                *slot = Some(value);
+                            }
+                            i = value_idx + 1;
+                            continue;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    (out, policies)
+}
+
 /// Parse SQL with the TiDB dialect after normalizing type aliases and
 /// token-level syntax extensions on the token stream.
 /// Output of the tokenized parse pass: the sqlparser statements plus the
@@ -5531,6 +5625,7 @@ pub(crate) struct ParsedStatements {
     pub begin_as_of: Vec<Option<String>>,
     pub view_check_options: Vec<Option<String>>,
     pub create_affinities: Vec<Option<String>>,
+    pub create_placement: Vec<Option<String>>,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -5540,6 +5635,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         .tokenize_with_location()?;
     let tokens = expand_tidb_comment_hints_tokens(&dialect, tokens)?;
     let tokens = normalize_numeric_prefixed_identifiers_tokens(&dialect, tokens);
+    let (tokens, create_placement) = normalize_create_table_placement_tokens(tokens);
     let (tokens, create_affinities) = normalize_affinity_options_tokens(tokens);
     let tokens = normalize_type_alias_tokens(tokens);
     let tokens = strip_delete_star_targets_tokens(tokens);
@@ -5591,6 +5687,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         begin_as_of,
         view_check_options,
         create_affinities,
+        create_placement,
     })
 }
 
