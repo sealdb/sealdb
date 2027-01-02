@@ -626,3 +626,15 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `affinity_options_normalize_at_token_level`，覆盖裸/注释形式 CREATE（含临时表）、ALTER 裸/注释形式产生 `SetAffinity`，以及字符串字面量内同形文本不被改写。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（167 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory -t ddl/affinity` → `PASS: memory=1 tikv=0 skipped=254`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`extract_*` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 63. 修复记录（2027-01-02，AU-025 部分：`START TRANSACTION|BEGIN … AS OF TIMESTAMP` token 级规范化）
+
+- **问题**：`extract_begin_as_of` 在解析前对全文做逐字节扫描，遇到语句起始为 `START TRANSACTION`/`START TRAN`/`BEGIN` 时复制整段 SQL（自行跳过引号与注释）并手工扫描 `AS OF TIMESTAMP <expr>`，同时携带 `scan_quoted_end`/`scan_comment_end`/`scan_as_of_expr_end`/`scan_as_of_primary` 一整套字节级辅助；且扫描范围覆盖全文（不区分语句边界），仅靠 trimming 恢复 SQL。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：
+    - 扩展 `normalize_as_of_timestamp_tokens` 签名接收原始 `sql`：按 `;` 分段识别语句起始 `BEGIN` 与 `START TRANSACTION`/`START TRAN`（未加引号 token），每个事务起始语句在 `begin_as_of: Vec<Option<String>>` 中占一个槽位；该语句内遇到 `AS OF TIMESTAMP <expr>` 时用现有 `as_of_expr_end_tokens` 定位操作数 token 区间并删除子句，再用 token Span 的 `Location` 反查原始 SQL 文本（`location_byte_offset`/`token_range_source_text`）写入槽位（支持多行与 `± INTERVAL` 运算链）；
+    - `ParsedStatements` 新增 `pub begin_as_of: Vec<Option<String>>`，随 token 规范化结果一并返回。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `extract_begin_as_of` 与流水线调用，以及 `scan_quoted_end`/`scan_comment_end`/`scan_as_of_expr_end`/`scan_as_of_primary` 四个字节级辅助；`parse_sql_with_context` 改从 `parsed.begin_as_of` 顺序消费并回填 `BeginStmt::as_of_ts`（无子句时 `None`）。
+  - 扩展 parser 单测 `as_of_timestamp_normalizes_at_token_level`：覆盖 `START TRANSACTION READ ONLY AS OF TIMESTAMP`、`BEGIN AS OF TIMESTAMP NOW(6) - INTERVAL …`、普通 `START TRANSACTION` 无操作数、多行操作数 `@ts`。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（167 passed）；`cargo test -p sealdb-session --lib stale`（1 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`extract_*` 等）、会话态线程局部广播与 34k 行单体仍 open。

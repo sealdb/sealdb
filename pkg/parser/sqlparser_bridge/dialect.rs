@@ -2852,18 +2852,81 @@ fn rewrite_foreign_key_inner_tokens(
     Some(out)
 }
 
+/// Byte offset in `sql` for a tokenizer `Location` (1-based line and column
+/// counted in characters, matching sqlparser's tokenizer).
+fn location_byte_offset(sql: &str, location: Location) -> Option<usize> {
+    if location.line == 0 || location.column == 0 {
+        return None;
+    }
+    let mut line = 1u64;
+    let mut line_start = 0usize;
+    if line != location.line {
+        for (idx, ch) in sql.char_indices() {
+            if ch == '\n' {
+                line += 1;
+                line_start = idx + 1;
+                if line == location.line {
+                    break;
+                }
+            }
+        }
+    }
+    if line != location.line {
+        return None;
+    }
+    let mut column = 1u64;
+    let mut offset = line_start;
+    while column < location.column {
+        let ch = sql[offset..].chars().next()?;
+        if ch == '\n' {
+            return None;
+        }
+        offset += ch.len_utf8();
+        column += 1;
+    }
+    Some(offset)
+}
+
+/// Original source text spanning the tokens in `start..end` (excluding
+/// surrounding whitespace).
+fn token_range_source_text(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+) -> Option<String> {
+    let last = prev_non_trivia_token(tokens, end)?;
+    if last < start {
+        return None;
+    }
+    let start_offset = location_byte_offset(sql, tokens.get(start)?.span.start)?;
+    let end_offset = location_byte_offset(sql, tokens.get(last)?.span.end)?;
+    if start_offset >= end_offset {
+        return None;
+    }
+    let text = sql.get(start_offset..end_offset)?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
 /// TiDB stale-read clauses sqlparser's grammar lacks:
 /// - `FROM t AS OF TIMESTAMP <expr>` becomes sqlparser's table version
 ///   `FROM t TIMESTAMP AS OF <expr>`; the count of rewritten clauses is
 ///   returned so lowering can accept exactly that many `TableVersion` nodes.
 /// - `SET [SESSION|GLOBAL] TRANSACTION … AS OF TIMESTAMP <expr>` drops the
 ///   clause (the session detects stale-read intent from the raw statement).
-fn normalize_as_of_timestamp_tokens(tokens: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, usize) {
+/// - `START TRANSACTION|BEGIN … AS OF TIMESTAMP <expr>` drops the clause and
+///   records the raw operand text for lowering into `BeginStmt::as_of_ts`.
+fn normalize_as_of_timestamp_tokens(
+    sql: &str,
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, usize, Vec<Option<String>>) {
     let mut out = Vec::with_capacity(tokens.len());
     let mut count = 0usize;
+    let mut begin_as_of: Vec<Option<String>> = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
     let mut set_transaction = false;
+    let mut begin_transaction = false;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -2875,6 +2938,7 @@ fn normalize_as_of_timestamp_tokens(tokens: Vec<TokenWithSpan>) -> (Vec<TokenWit
             out.push(token.clone());
             at_statement_start = true;
             set_transaction = false;
+            begin_transaction = false;
             i += 1;
             continue;
         }
@@ -2895,6 +2959,17 @@ fn normalize_as_of_timestamp_tokens(tokens: Vec<TokenWithSpan>) -> (Vec<TokenWit
                     set_transaction = true;
                 }
             }
+            begin_transaction = token_is_unquoted_word(&token.token, "BEGIN")
+                || (token_is_unquoted_word(&token.token, "START") && {
+                    let next = next_non_trivia_token(&tokens, i + 1);
+                    tokens.get(next).is_some_and(|t| {
+                        token_is_unquoted_word(&t.token, "TRANSACTION")
+                            || token_is_unquoted_word(&t.token, "TRAN")
+                    })
+                });
+            if begin_transaction {
+                begin_as_of.push(None);
+            }
         }
         if token_is_unquoted_word(&token.token, "AS") {
             let of = next_non_trivia_token(&tokens, i + 1);
@@ -2906,8 +2981,16 @@ fn normalize_as_of_timestamp_tokens(tokens: Vec<TokenWithSpan>) -> (Vec<TokenWit
                     .get(ts)
                     .is_some_and(|t| token_is_unquoted_word(&t.token, "TIMESTAMP"))
             {
-                if set_transaction {
+                if set_transaction || begin_transaction {
                     if let Some(end) = as_of_expr_end_tokens(&tokens, ts + 1) {
+                        if begin_transaction {
+                            let start = next_non_trivia_token(&tokens, ts + 1);
+                            if let Some(raw) = token_range_source_text(sql, &tokens, start, end)
+                                && let Some(slot) = begin_as_of.last_mut()
+                            {
+                                *slot = Some(raw);
+                            }
+                        }
                         i = end;
                         continue;
                     }
@@ -2927,7 +3010,7 @@ fn normalize_as_of_timestamp_tokens(tokens: Vec<TokenWithSpan>) -> (Vec<TokenWit
         out.push(token.clone());
         i += 1;
     }
-    (out, count)
+    (out, count, begin_as_of)
 }
 
 /// End token index of the `AS OF TIMESTAMP` operand starting at `start`:
@@ -5445,6 +5528,7 @@ pub(crate) struct ParsedStatements {
     pub explain_formats: Vec<Option<ExplainFormat>>,
     pub drop_global_temporary: Vec<bool>,
     pub as_of_count: usize,
+    pub begin_as_of: Vec<Option<String>>,
     pub view_check_options: Vec<Option<String>>,
     pub create_affinities: Vec<Option<String>>,
 }
@@ -5488,7 +5572,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_create_database_placement_tokens(tokens);
     let tokens = normalize_qualified_column_names_tokens(tokens);
     let tokens = normalize_foreign_key_expression_columns_tokens(tokens);
-    let (tokens, as_of_count) = normalize_as_of_timestamp_tokens(tokens);
+    let (tokens, as_of_count, begin_as_of) = normalize_as_of_timestamp_tokens(sql, tokens);
     let tokens = normalize_definer_accounts_tokens(tokens);
     let tokens = normalize_mysql_union_derived_parens_tokens(tokens);
     let tokens = normalize_mysql_paren_from_tokens(tokens);
@@ -5504,6 +5588,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         explain_formats,
         drop_global_temporary,
         as_of_count,
+        begin_as_of,
         view_check_options,
         create_affinities,
     })

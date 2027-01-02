@@ -696,15 +696,13 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     reject_union_arm_limit(&rewritten)?;
     // `SHOW … LIKE <identifier>` resolves the identifier as a column (1054).
     reject_show_like_identifier(&rewritten)?;
-    // TiDB `START TRANSACTION … AS OF TIMESTAMP <expr>` stale-read txn (the
-    // clause has no sqlparser grammar); the operand is resolved by `BEGIN`.
-    let (rewritten, begin_as_of) = extract_begin_as_of(&rewritten);
     let parsed = parse_sql_statements(&rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
     let stmts = parsed.statements;
     let group_by_order_seen = parsed.group_by_order_seen;
     let materialize_hints = parsed.cte_materialize_hints;
     let explain_formats = parsed.explain_formats;
     let drop_global_temporary = parsed.drop_global_temporary;
+    let begin_as_of = parsed.begin_as_of;
     let view_checks = parsed.view_check_options;
     let create_affinities = parsed.create_affinities;
     ctx.pending_group_by_order.set(group_by_order_seen);
@@ -763,7 +761,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             create.check_option = opt;
         }
         if let Statement::Begin(begin) = &mut lowered
-            && let Some(Some(raw)) = begin_as_of.next()
+            && let Some(raw) = begin_as_of.next().flatten()
         {
             begin.as_of_ts = Some(raw);
         }
@@ -4869,167 +4867,6 @@ fn partial_index_name(item: &str) -> Option<String> {
     } else {
         Some(name.to_string())
     }
-}
-
-/// End (exclusive) of the quoted token starting at `start`.
-fn scan_quoted_end(bytes: &[u8], start: usize) -> usize {
-    let quote = bytes[start];
-    let mut i = start + 1;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && quote != b'`' {
-            i += 2;
-            continue;
-        }
-        if b == quote {
-            if bytes.get(i + 1) == Some(&quote) {
-                i += 2;
-                continue;
-            }
-            return i + 1;
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-/// End (exclusive) of a `--` / `#` / `/* */` comment starting at `start`.
-fn scan_comment_end(sql: &str, start: usize) -> usize {
-    let bytes = sql.as_bytes();
-    if bytes.get(start) == Some(&b'/') {
-        return sql[start + 2..]
-            .find("*/")
-            .map(|p| start + 2 + p + 2)
-            .unwrap_or(bytes.len());
-    }
-    sql[start..]
-        .find('\n')
-        .map(|p| start + p + 1)
-        .unwrap_or(bytes.len())
-}
-
-/// TiDB `START TRANSACTION [READ ONLY] AS OF TIMESTAMP <expr>` (stale-read
-/// transaction). sqlparser's MySQL dialect has no `AS OF TIMESTAMP` clause, so
-/// strip it here and hand the raw operand text back for the session's `BEGIN`
-/// handler. The operand is later resolved by `BEGIN`, and a `NULL` operand must
-/// fail with TiDB's `ErrAsOf` (8135).
-fn extract_begin_as_of(sql: &str) -> (String, Vec<Option<String>>) {
-    let bytes = sql.as_bytes();
-    let trim_start = sql.len() - sql.trim_start().len();
-    let begins_txn = keyword_at(bytes, trim_start, "START") && {
-        let after = skip_ws(bytes, trim_start + "START".len());
-        keyword_at(bytes, after, "TRANSACTION") || keyword_at(bytes, after, "TRAN")
-    } || keyword_at(bytes, trim_start, "BEGIN");
-    if !begins_txn {
-        return (sql.to_string(), Vec::new());
-    }
-    let mut out = String::with_capacity(sql.len());
-    let mut found: Vec<Option<String>> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == b'`' {
-            let end = scan_quoted_end(bytes, i);
-            out.push_str(&sql[i..end]);
-            i = end;
-            continue;
-        }
-        if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') || bytes[i] == b'#' {
-            let end = scan_comment_end(sql, i);
-            out.push_str(&sql[i..end]);
-            i = end;
-            continue;
-        }
-        if keyword_at(bytes, i, "AS") {
-            let of = skip_ws(bytes, i + 2);
-            if keyword_at(bytes, of, "OF") {
-                let ts = skip_ws(bytes, of + 2);
-                if keyword_at(bytes, ts, "TIMESTAMP") {
-                    let expr_start = skip_ws(bytes, ts + "TIMESTAMP".len());
-                    let expr_end = scan_as_of_expr_end(bytes, expr_start);
-                    if expr_end > expr_start {
-                        found.push(Some(sql[expr_start..expr_end].trim().to_string()));
-                        i = expr_end;
-                        continue;
-                    }
-                }
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    (out.trim_end().to_string(), found)
-}
-
-/// End (exclusive) of the `AS OF TIMESTAMP` operand. Accepts the shapes TiDB
-/// allows in practice: user/system variables, quoted literals, function
-/// calls, bracketed expressions, plain identifiers/numbers, and arithmetic
-/// with `INTERVAL` (`NOW(6) - INTERVAL 0.05 SECOND`).
-fn scan_as_of_expr_end(bytes: &[u8], start: usize) -> usize {
-    let mut i = scan_as_of_primary(bytes, start);
-    loop {
-        let after = skip_ws(bytes, i);
-        let op = match bytes.get(after).copied() {
-            Some(b'+') | Some(b'-') => after,
-            _ => break,
-        };
-        // Do not treat `--` comment as arithmetic.
-        if bytes[op] == b'-' && bytes.get(op + 1) == Some(&b'-') {
-            break;
-        }
-        let rhs = skip_ws(bytes, op + 1);
-        if rhs >= bytes.len() {
-            break;
-        }
-        // `INTERVAL <n> <unit>` or another primary (`@a`, `now()`, …).
-        if keyword_at(bytes, rhs, "INTERVAL") {
-            let mut j = skip_ws(bytes, rhs + "INTERVAL".len());
-            j = scan_as_of_primary(bytes, j);
-            j = skip_ws(bytes, j);
-            // unit identifier (`SECOND`, `DAY`, …)
-            while j < bytes.len() && is_ident_byte(bytes[j]) {
-                j += 1;
-            }
-            i = j;
-            continue;
-        }
-        let next = scan_as_of_primary(bytes, rhs);
-        if next <= rhs {
-            break;
-        }
-        i = next;
-    }
-    i
-}
-
-/// One primary operand of an `AS OF TIMESTAMP` expression.
-fn scan_as_of_primary(bytes: &[u8], start: usize) -> usize {
-    let mut i = skip_ws(bytes, start);
-    if i >= bytes.len() {
-        return i;
-    }
-    match bytes[i] {
-        b'\'' | b'"' | b'`' => return scan_quoted_end(bytes, i),
-        b'(' => {
-            return matching_paren(bytes, i)
-                .map(|p| p + 1)
-                .unwrap_or(bytes.len());
-        }
-        _ => {}
-    }
-    while i < bytes.len() {
-        let b = bytes[i];
-        if is_ident_byte(b) || b == b'@' || b == b'.' || b == b'$' || b == b':' {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let after = skip_ws(bytes, i);
-    if bytes.get(after) == Some(&b'(')
-        && let Some(close) = matching_paren(bytes, after)
-    {
-        return close + 1;
-    }
-    i
 }
 
 /// `.78$123` is a numeric literal with an implicit `$123` alias. If an
@@ -21199,6 +21036,36 @@ mod token_normalization_tests {
             parse_sql("SET TRANSACTION READ ONLY AS OF TIMESTAMP NOW(6) - INTERVAL 0.05 SECOND")
                 .unwrap();
         assert!(matches!(&stmts[0], Statement::SetTxn(_)));
+
+        // `START TRANSACTION|BEGIN … AS OF TIMESTAMP` drops the clause and
+        // records the raw operand text for the session's BEGIN handler.
+        let stmts =
+            parse_sql("START TRANSACTION READ ONLY AS OF TIMESTAMP '2026-01-01 00:00:00'").unwrap();
+        let Statement::Begin(begin) = &stmts[0] else {
+            panic!("expected BEGIN");
+        };
+        assert_eq!(begin.as_of_ts.as_deref(), Some("'2026-01-01 00:00:00'"));
+
+        let stmts = parse_sql("BEGIN AS OF TIMESTAMP NOW(6) - INTERVAL 0.05 SECOND").unwrap();
+        let Statement::Begin(begin) = &stmts[0] else {
+            panic!("expected BEGIN");
+        };
+        let raw = begin.as_of_ts.clone().expect("begin as of timestamp");
+        assert!(raw.to_ascii_lowercase().contains("now(6)"), "{raw}");
+        assert!(raw.to_ascii_lowercase().contains("interval"), "{raw}");
+
+        // Plain `START TRANSACTION` keeps no stale-read operand, and a
+        // multi-line operand still slices the original source text.
+        let stmts = parse_sql("START TRANSACTION").unwrap();
+        let Statement::Begin(begin) = &stmts[0] else {
+            panic!("expected BEGIN");
+        };
+        assert!(begin.as_of_ts.is_none());
+        let stmts = parse_sql("START TRANSACTION AS OF TIMESTAMP\n  @ts").unwrap();
+        let Statement::Begin(begin) = &stmts[0] else {
+            panic!("expected BEGIN");
+        };
+        assert_eq!(begin.as_of_ts.as_deref(), Some("@ts"));
     }
 
     #[test]
