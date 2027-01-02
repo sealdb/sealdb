@@ -1,13 +1,13 @@
 use super::dialect::{
-    ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_AFFINITY_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER,
-    ALTER_TABLE_OPTION_KEYWORDS, AdminDdlExtra, AlterPartOp, BindingDdlExtra, CLUSTERED_MARKER,
+    ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_AFFINITY_MARKER, ALTER_TABLE_OPTION_KEYWORDS,
+    AdminDdlExtra, AlterPartOp, AlterSpecOverride, BindingDdlExtra, CLUSTERED_MARKER,
     DML_IGNORE_HINT, GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER,
-    LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP,
-    SYNTAX_ERROR_PREFIX, SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr,
-    parse_sql_statements, rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
-    rewrite_create_table_partitions, rewrite_create_table_ttl, rewrite_grant_auth_suffix,
-    rewrite_misc_allowlist, rewrite_prepare_from_statements, rewrite_role_grants,
-    rewrite_update_comma_join, rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
+    LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER, SYNTAX_ERROR_PREFIX, SequenceDdlExtra,
+    cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements, rewrite_admin_show_ddl,
+    rewrite_alter_partitions, rewrite_binding_ddl, rewrite_create_table_partitions,
+    rewrite_create_table_ttl, rewrite_grant_auth_suffix, rewrite_misc_allowlist,
+    rewrite_prepare_from_statements, rewrite_role_grants, rewrite_update_comma_join,
+    rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
 };
 pub use super::dialect::{AdminOp, AdminReloadKind, BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -676,6 +676,13 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
         .load_extras
         .into_iter()
         .collect::<HashMap<usize, _>>();
+    let mut alter_spec_ops: HashMap<usize, Vec<(usize, AlterSpecOverride)>> = HashMap::new();
+    for (stmt_idx, spec_idx, ov) in parsed.alter_spec_overrides {
+        alter_spec_ops
+            .entry(stmt_idx)
+            .or_default()
+            .push((spec_idx, ov));
+    }
     let mut view_checks = view_checks.into_iter();
     let mut explain_formats = explain_formats.into_iter();
     let mut drop_global_temporary = drop_global_temporary.into_iter();
@@ -711,6 +718,26 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
                 show.table = None;
                 show.pattern = None;
                 show.column = limit;
+            }
+        }
+        if let Statement::AlterTable(alter) = &mut lowered
+            && let Some(overrides) = alter_spec_ops.remove(&stmt_index)
+        {
+            for (spec_idx, ov) in overrides {
+                let Some(spec) = alter.specs.get_mut(spec_idx) else {
+                    continue;
+                };
+                *spec = match ov {
+                    AlterSpecOverride::RenameIndex { old_name, new_name } => {
+                        AlterTableSpec::RenameIndex { old_name, new_name }
+                    }
+                    AlterSpecOverride::AlterCheck { name, enforced } => {
+                        AlterTableSpec::AlterCheck { name, enforced }
+                    }
+                    AlterSpecOverride::AlterIndexVisibility { name, invisible } => {
+                        AlterTableSpec::AlterIndexVisibility { name, invisible }
+                    }
+                };
             }
         }
         if into_outfile {
@@ -2525,13 +2552,6 @@ fn validate_alter_index_primary(sql: &str) -> Result<()> {
         i += ch.len_utf8();
     }
     Ok(())
-}
-
-fn split_rename_index_marker(encoded: &str) -> Result<(String, String)> {
-    let (old_name, new_name) = encoded
-        .split_once(RENAME_INDEX_SEP)
-        .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "malformed RENAME INDEX marker"))?;
-    Ok((old_name.to_string(), new_name.to_string()))
 }
 
 /// TiDB accepts a bare (or backticked) identifier after `LIKE` in
@@ -11472,27 +11492,10 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
         AlterTableOperation::RenameColumn {
             old_column_name,
             new_column_name,
-        } => {
-            if old_column_name.value == RENAME_INDEX_MARKER {
-                let (old_name, new_name) = split_rename_index_marker(&new_column_name.value)?;
-                Ok(AlterTableSpec::RenameIndex { old_name, new_name })
-            } else if let Some(name) = old_column_name.value.strip_prefix(ALTER_CHECK_MARKER) {
-                Ok(AlterTableSpec::AlterCheck {
-                    name: name.to_string(),
-                    enforced: !new_column_name.value.eq_ignore_ascii_case("NOT ENFORCED"),
-                })
-            } else if let Some(name) = old_column_name.value.strip_prefix(ALTER_INDEX_MARKER) {
-                Ok(AlterTableSpec::AlterIndexVisibility {
-                    name: name.to_string(),
-                    invisible: new_column_name.value.eq_ignore_ascii_case("INVISIBLE"),
-                })
-            } else {
-                Ok(AlterTableSpec::RenameColumn {
-                    old_name: old_column_name.value.clone(),
-                    new_name: new_column_name.value.clone(),
-                })
-            }
-        }
+        } => Ok(AlterTableSpec::RenameColumn {
+            old_name: old_column_name.value.clone(),
+            new_name: new_column_name.value.clone(),
+        }),
         AlterTableOperation::DropConstraint {
             name,
             drop_behavior,
@@ -13626,6 +13629,49 @@ mod token_normalization_tests {
         let err = parse_sql("ALTER TABLE t ALTER INDEX PRIMARY VISIBLE").unwrap_err();
         assert_eq!(err.code, ERR_PARSE_ERROR);
         assert!(err.message.contains("line 1 column"));
+
+        // Overrides align by statement ordinal and operation ordinal, mixed
+        // with ordinary operations in the same ALTER TABLE.
+        let stmts = parse_sql(
+            "ALTER TABLE t RENAME COLUMN a TO b, ALTER INDEX idx INVISIBLE, \
+             RENAME INDEX k1 TO k2; SELECT 1; \
+             ALTER TABLE t ADD COLUMN c INT, ALTER CONSTRAINT c2 NOT ENFORCED",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 3);
+        assert!(matches!(stmts[1], Statement::Select(_)));
+        let Statement::AlterTable(first) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert_eq!(first.specs.len(), 3);
+        assert!(matches!(
+            &first.specs[0],
+            AlterTableSpec::RenameColumn { old_name, new_name }
+                if old_name == "a" && new_name == "b"
+        ));
+        assert!(matches!(
+            &first.specs[1],
+            AlterTableSpec::AlterIndexVisibility { name, invisible }
+                if name == "idx" && *invisible
+        ));
+        assert!(matches!(
+            &first.specs[2],
+            AlterTableSpec::RenameIndex { old_name, new_name }
+                if old_name == "k1" && new_name == "k2"
+        ));
+        let Statement::AlterTable(last) = &stmts[2] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert_eq!(last.specs.len(), 2);
+        assert!(matches!(
+            &last.specs[0],
+            AlterTableSpec::AddColumn { column, .. } if column.name == "c"
+        ));
+        assert!(matches!(
+            &last.specs[1],
+            AlterTableSpec::AlterCheck { name, enforced }
+                if name == "c2" && !enforced
+        ));
 
         // Keywords inside string literals are untouched.
         let stmts = parse_sql(

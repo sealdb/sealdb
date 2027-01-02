@@ -642,10 +642,6 @@ fn normalize_backslash_null_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithS
 
 pub(crate) const LOCK_OF_MARKER: &str = "__sealdb_lock_of__";
 pub(crate) const LOCK_OF_SEP: char = '\u{001f}';
-pub(crate) const RENAME_INDEX_MARKER: &str = "__sealdb_rename_index__";
-pub(crate) const RENAME_INDEX_SEP: char = '\u{1f}';
-pub(crate) const ALTER_INDEX_MARKER: &str = "__sealdb_alter_index__";
-pub(crate) const ALTER_CHECK_MARKER: &str = "__sealdb_alter_check__";
 /// Structured override applied to a `SHOW` statement lowered from a
 /// canonicalized `SHOW TABLES` stub (sqlparser lacks native variants for many
 /// TiDB/MySQL SHOW forms). Pattern/filter parsed from trailing tokens stay on
@@ -1632,27 +1628,23 @@ fn token_ident_value(token: &Token) -> Option<String> {
     }
 }
 
-/// Push a `RENAME COLUMN \`old\` TO \`new\`` token sequence spread over
-/// single spaces, keeping the original span on every synthesized token.
-fn push_marked_rename_column(
-    out: &mut Vec<TokenWithSpan>,
-    old: &str,
-    new: &str,
-    span: sqlparser::tokenizer::Span,
-) {
-    let word = |value: &str, quote: Option<char>| TokenWithSpan {
-        token: Token::make_word(value, quote),
+/// Emit a plain `ALGORITHM = DEFAULT` placeholder operation for an
+/// `ALTER TABLE` spec carried out-of-band in [`AlterSpecOverride`].
+fn push_alter_spec_placeholder(out: &mut Vec<TokenWithSpan>, span: sqlparser::tokenizer::Span) {
+    out.push(TokenWithSpan {
+        token: Token::make_word("ALGORITHM", None),
         span,
-    };
-    out.push(word("RENAME", None));
+    });
     out.push(space_token(span));
-    out.push(word("COLUMN", None));
+    out.push(TokenWithSpan {
+        token: Token::Eq,
+        span,
+    });
     out.push(space_token(span));
-    out.push(word(old, Some('`')));
-    out.push(space_token(span));
-    out.push(word("TO", None));
-    out.push(space_token(span));
-    out.push(word(new, Some('`')));
+    out.push(TokenWithSpan {
+        token: Token::make_word("DEFAULT", None),
+        span,
+    });
 }
 
 /// Index of the last non-whitespace token before `index`, if any.
@@ -4816,20 +4808,58 @@ fn alter_table_set_option_tokens(
     ]
 }
 
+/// TiDB `ALTER TABLE …` operation shapes sqlparser lacks, carried out-of-band
+/// keyed by `(statement ordinal, operation ordinal)`.
+pub(crate) enum AlterSpecOverride {
+    RenameIndex { old_name: String, new_name: String },
+    AlterCheck { name: String, enforced: bool },
+    AlterIndexVisibility { name: String, invisible: bool },
+}
+
 /// TiDB `ALTER TABLE …` spec forms sqlparser lacks, normalized at the token
-/// level into a marked `RENAME COLUMN` that `lower_alter_spec` decodes back:
-/// - `RENAME INDEX|KEY old TO new` → `RENAME COLUMN <rename-marker> TO
-///   <old><sep><new>`;
-/// - `ALTER CONSTRAINT name [NOT] ENFORCED` → `RENAME COLUMN
-///   <check-marker><name> TO <mode>`;
-/// - `ALTER INDEX name [IN]VISIBLE` → `RENAME COLUMN <index-marker><name> TO
-///   <VISIBLE|INVISIBLE>` (unquoted `PRIMARY` is rejected before parsing, so
-///   it is left untouched here).
-fn normalize_alter_spec_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// level into a plain `ALGORITHM = DEFAULT` placeholder and recorded as an
+/// [`AlterSpecOverride`] keyed by statement and operation ordinal:
+/// - `RENAME INDEX|KEY old TO new` → `RenameIndex`;
+/// - `ALTER CONSTRAINT name [NOT] ENFORCED` → `AlterCheck`;
+/// - `ALTER INDEX name [IN]VISIBLE` → `AlterIndexVisibility` (unquoted
+///   `PRIMARY` is rejected before parsing, so it is left untouched here).
+fn normalize_alter_spec_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<(usize, usize, AlterSpecOverride)>) {
     let mut out = Vec::with_capacity(tokens.len());
+    let mut overrides = Vec::new();
     let mut i = 0usize;
+    let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
+    let mut current_index = 0usize;
+    let mut spec_index = 0usize;
+    let mut paren_depth = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            spec_index = 0;
+            paren_depth = 0;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            current_index = stmt_index;
+            stmt_index += 1;
+        }
+        match token.token {
+            Token::Comma if paren_depth == 0 => spec_index += 1,
+            Token::LParen => paren_depth += 1,
+            Token::RParen => paren_depth = paren_depth.saturating_sub(1),
+            _ => {}
+        }
         if token_is_unquoted_word(&token.token, "RENAME") {
             let op = next_non_trivia_token(&tokens, i + 1);
             let is_index = tokens.get(op).is_some_and(|t| {
@@ -4842,7 +4872,7 @@ fn normalize_alter_spec_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan>
                 if tokens
                     .get(to_pos)
                     .is_some_and(|t| token_is_unquoted_word(&t.token, "TO"))
-                    && let (Some(old), Some(new)) = (
+                    && let (Some(old_name), Some(new_name)) = (
                         tokens
                             .get(old_pos)
                             .and_then(|t| token_ident_value(&t.token)),
@@ -4850,15 +4880,15 @@ fn normalize_alter_spec_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan>
                             .get(new_pos)
                             .and_then(|t| token_ident_value(&t.token)),
                     )
-                    && !old.is_empty()
-                    && !new.is_empty()
+                    && !old_name.is_empty()
+                    && !new_name.is_empty()
                 {
-                    push_marked_rename_column(
-                        &mut out,
-                        RENAME_INDEX_MARKER,
-                        &format!("{old}{RENAME_INDEX_SEP}{new}"),
-                        token.span,
-                    );
+                    overrides.push((
+                        current_index,
+                        spec_index,
+                        AlterSpecOverride::RenameIndex { old_name, new_name },
+                    ));
+                    push_alter_spec_placeholder(&mut out, token.span);
                     i = new_pos + 1;
                     continue;
                 }
@@ -4877,7 +4907,7 @@ fn normalize_alter_spec_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan>
                     && !name.is_empty()
                 {
                     let mode_pos = next_non_trivia_token(&tokens, name_pos + 1);
-                    let (mode, last) = if tokens
+                    let (enforced, last) = if tokens
                         .get(mode_pos)
                         .is_some_and(|t| token_is_unquoted_word(&t.token, "NOT"))
                     {
@@ -4886,25 +4916,25 @@ fn normalize_alter_spec_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan>
                             .get(enforced)
                             .is_some_and(|t| token_is_unquoted_word(&t.token, "ENFORCED"))
                         {
-                            ("NOT ENFORCED", enforced)
+                            (Some(false), enforced)
                         } else {
-                            ("", mode_pos)
+                            (None, mode_pos)
                         }
                     } else if tokens
                         .get(mode_pos)
                         .is_some_and(|t| token_is_unquoted_word(&t.token, "ENFORCED"))
                     {
-                        ("ENFORCED", mode_pos)
+                        (Some(true), mode_pos)
                     } else {
-                        ("", mode_pos)
+                        (None, mode_pos)
                     };
-                    if !mode.is_empty() {
-                        push_marked_rename_column(
-                            &mut out,
-                            &format!("{ALTER_CHECK_MARKER}{name}"),
-                            mode,
-                            token.span,
-                        );
+                    if let Some(enforced) = enforced {
+                        overrides.push((
+                            current_index,
+                            spec_index,
+                            AlterSpecOverride::AlterCheck { name, enforced },
+                        ));
+                        push_alter_spec_placeholder(&mut out, token.span);
                         i = last + 1;
                         continue;
                     }
@@ -4926,22 +4956,22 @@ fn normalize_alter_spec_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan>
                     && !unquoted_primary
                 {
                     let vis_pos = next_non_trivia_token(&tokens, name_pos + 1);
-                    let visibility = tokens.get(vis_pos).and_then(|t| {
+                    let invisible = tokens.get(vis_pos).and_then(|t| {
                         if token_is_unquoted_word(&t.token, "INVISIBLE") {
-                            Some("INVISIBLE")
+                            Some(true)
                         } else if token_is_unquoted_word(&t.token, "VISIBLE") {
-                            Some("VISIBLE")
+                            Some(false)
                         } else {
                             None
                         }
                     });
-                    if let Some(visibility) = visibility {
-                        push_marked_rename_column(
-                            &mut out,
-                            &format!("{ALTER_INDEX_MARKER}{name}"),
-                            visibility,
-                            token.span,
-                        );
+                    if let Some(invisible) = invisible {
+                        overrides.push((
+                            current_index,
+                            spec_index,
+                            AlterSpecOverride::AlterIndexVisibility { name, invisible },
+                        ));
+                        push_alter_spec_placeholder(&mut out, token.span);
                         i = vis_pos + 1;
                         continue;
                     }
@@ -4951,7 +4981,7 @@ fn normalize_alter_spec_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan>
         out.push(tokens[i].clone());
         i += 1;
     }
-    out
+    (out, overrides)
 }
 
 /// MySQL's tokenizer folds `@` into unquoted identifiers, so `DEFINER =
@@ -13262,6 +13292,9 @@ pub(crate) struct ParsedStatements {
     pub sequence_ddl_error: Option<Error>,
     pub load_extras: LoadDataExtras,
     pub load_data_error: Option<Error>,
+    /// `(statement ordinal, operation ordinal, override)` for `ALTER TABLE`
+    /// operations canonicalized to `ALGORITHM = DEFAULT` placeholders.
+    pub alter_spec_overrides: Vec<(usize, usize, AlterSpecOverride)>,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -13312,7 +13345,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_lock_of_list_tokens(tokens);
     let tokens = normalize_alter_table_comment_tokens(tokens);
     let tokens = normalize_alter_table_mixed_options_tokens(tokens);
-    let tokens = normalize_alter_spec_tokens(tokens);
+    let (tokens, alter_spec_overrides) = normalize_alter_spec_tokens(tokens);
     let tokens = normalize_index_visibility_tokens(tokens);
     let tokens = normalize_table_statement_tokens(tokens);
     let (tokens, into_outfile) = normalize_into_outfile_tokens(tokens);
@@ -13365,6 +13398,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         sequence_ddl_error: None,
         load_extras,
         load_data_error: None,
+        alter_spec_overrides,
     })
 }
 
