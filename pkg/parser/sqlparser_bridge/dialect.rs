@@ -640,8 +640,6 @@ fn normalize_backslash_null_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithS
     out
 }
 
-pub(crate) const LOCK_OF_MARKER: &str = "__sealdb_lock_of__";
-pub(crate) const LOCK_OF_SEP: char = '\u{001f}';
 /// Structured override applied to a `SHOW` statement lowered from a
 /// canonicalized `SHOW TABLES` stub (sqlparser lacks native variants for many
 /// TiDB/MySQL SHOW forms). Pattern/filter parsed from trailing tokens stay on
@@ -1504,11 +1502,17 @@ fn normalize_table_statement_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWith
     out
 }
 
+/// `(statement ordinal, clause ordinal, targets)` for `FOR ... OF` clauses;
+/// single-target clauses record `None`.
+type LockOfOverrides = Vec<(usize, usize, Option<Vec<String>>)>;
+
 /// `FOR UPDATE|SHARE OF t1, t2`: sqlparser only accepts a single object name
-/// after `OF`. Encode a comma-separated target list into one quoted identifier
-/// marker that lowering expands back. A single target is left untouched (it
-/// parses natively).
-fn normalize_lock_of_list_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// after `OF`. Keep the first target natively and record the full target list
+/// as `(statement ordinal, clause ordinal, targets)` for lowering. Single
+/// targets record `None` so lowering falls back to its native spelling.
+fn normalize_lock_of_list_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, LockOfOverrides) {
     fn parse_lock_ident(tokens: &[TokenWithSpan], index: usize) -> Option<(usize, String)> {
         let Token::Word(word) = &tokens.get(index)?.token else {
             return None;
@@ -1542,8 +1546,32 @@ fn normalize_lock_of_list_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
     }
 
     let mut out = Vec::with_capacity(tokens.len());
+    let mut overrides = Vec::new();
+    let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
+    let mut current_index = 0usize;
+    let mut lock_of_index = 0usize;
     let mut i = 0usize;
     while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            lock_of_index = 0;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            current_index = stmt_index;
+            stmt_index += 1;
+            lock_of_index = 0;
+        }
         if token_is_unquoted_word(&tokens[i].token, "FOR") {
             let kind = next_non_trivia_token(&tokens, i + 1);
             let of = next_non_trivia_token(&tokens, kind + 1);
@@ -1557,8 +1585,9 @@ fn normalize_lock_of_list_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
                     .is_some_and(|t| token_is_unquoted_word(&t.token, "OF"))
             {
                 let list_start = next_non_trivia_token(&tokens, of + 1);
-                if let Some((mut last_end, first)) = parse_lock_ident(&tokens, list_start) {
+                if let Some((first_end, first)) = parse_lock_ident(&tokens, list_start) {
                     let mut targets = vec![first];
+                    let mut last_end = first_end;
                     loop {
                         let comma = next_non_trivia_token(&tokens, last_end + 1);
                         if !matches!(tokens.get(comma).map(|t| &t.token), Some(Token::Comma)) {
@@ -1572,23 +1601,21 @@ fn normalize_lock_of_list_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
                         last_end = end;
                     }
                     if targets.len() > 1 {
-                        out.extend(tokens[i..list_start].iter().cloned());
-                        let encoded =
-                            format!("{LOCK_OF_MARKER}{}", targets.join(&LOCK_OF_SEP.to_string()));
-                        out.push(TokenWithSpan {
-                            token: Token::make_word(&encoded, Some('`')),
-                            span: tokens[last_end].span,
-                        });
+                        overrides.push((current_index, lock_of_index, Some(targets)));
+                        out.extend(tokens[i..=first_end].iter().cloned());
                         i = last_end + 1;
+                        lock_of_index += 1;
                         continue;
                     }
+                    overrides.push((current_index, lock_of_index, None));
+                    lock_of_index += 1;
                 }
             }
         }
         out.push(tokens[i].clone());
         i += 1;
     }
-    out
+    (out, overrides)
 }
 
 /// Identifier spelling carried by a `Word` or quoted-string token.
@@ -13218,6 +13245,9 @@ pub(crate) struct ParsedStatements {
     /// `(statement ordinal, operation ordinal)` for `ALTER TABLE … ADD COLUMN
     /// IF NOT EXISTS` operations whose clause sqlparser drops.
     pub add_column_if_not_exists: Vec<(usize, usize)>,
+    /// `(statement ordinal, clause ordinal, targets)` for `SELECT ... FOR
+    /// UPDATE|SHARE OF <targets>` clauses with multiple targets.
+    pub lock_of_overrides: LockOfOverrides,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -13266,7 +13296,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let (tokens, describe_overrides) = normalize_describe_column_tokens(tokens);
     show_overrides.extend(describe_overrides);
     let (tokens, add_column_if_not_exists) = normalize_alter_add_columns_tokens(tokens);
-    let tokens = normalize_lock_of_list_tokens(tokens);
+    let (tokens, lock_of_overrides) = normalize_lock_of_list_tokens(tokens);
     let (tokens, comment_overrides) = normalize_alter_table_comment_tokens(tokens);
     alter_spec_overrides.extend(comment_overrides);
     let (tokens, option_overrides) = normalize_alter_table_mixed_options_tokens(tokens);
@@ -13328,6 +13358,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         load_data_error: None,
         alter_spec_overrides,
         add_column_if_not_exists,
+        lock_of_overrides,
     })
 }
 

@@ -1,12 +1,12 @@
 use super::dialect::{
     ALTER_TABLE_OPTION_KEYWORDS, AdminDdlExtra, AlterPartOp, AlterSpecOverride, BindingDdlExtra,
     CLUSTERED_MARKER, DML_IGNORE_HINT, GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER,
-    INVISIBLE_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER, SYNTAX_ERROR_PREFIX,
-    SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements,
-    rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
-    rewrite_create_table_partitions, rewrite_create_table_ttl, rewrite_grant_auth_suffix,
-    rewrite_misc_allowlist, rewrite_prepare_from_statements, rewrite_role_grants,
-    rewrite_update_comma_join, rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
+    INVISIBLE_INDEX_MARKER, NONCLUSTERED_MARKER, SYNTAX_ERROR_PREFIX, SequenceDdlExtra,
+    cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements, rewrite_admin_show_ddl,
+    rewrite_alter_partitions, rewrite_binding_ddl, rewrite_create_table_partitions,
+    rewrite_create_table_ttl, rewrite_grant_auth_suffix, rewrite_misc_allowlist,
+    rewrite_prepare_from_statements, rewrite_role_grants, rewrite_update_comma_join,
+    rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
 };
 pub use super::dialect::{AdminOp, AdminReloadKind, BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -75,6 +75,9 @@ pub struct ParseContext {
     pending_as_of_count: Cell<usize>,
     oracle_dup_derived: RefCell<Vec<String>>,
     oracle_dup_counter: RefCell<HashMap<String, usize>>,
+    /// Per-statement `FOR ... OF` target overrides in clause order.
+    lock_of_overrides: RefCell<Vec<Option<Vec<String>>>>,
+    lock_of_cursor: Cell<usize>,
 }
 
 impl ParseContext {
@@ -140,6 +143,24 @@ impl ParseContext {
         self.pending_group_by_order.replace(false)
     }
 
+    /// Install the `FOR ... OF` target lists recorded for one statement.
+    fn set_lock_of_overrides(&self, overrides: Vec<Option<Vec<String>>>) {
+        *self.lock_of_overrides.borrow_mut() = overrides;
+        self.lock_of_cursor.set(0);
+    }
+
+    /// Consume the next `FOR ... OF` target list for the statement being
+    /// lowered; `None` means the clause keeps its natively parsed target.
+    fn take_lock_of_override(&self) -> Option<Vec<String>> {
+        let index = self.lock_of_cursor.get();
+        self.lock_of_cursor.set(index + 1);
+        self.lock_of_overrides
+            .borrow()
+            .get(index)
+            .cloned()
+            .flatten()
+    }
+
     /// Clear per-statement slots at the start of a parse. The caller-supplied
     /// projection text source is preserved.
     fn reset_pending(&self) {
@@ -155,6 +176,8 @@ impl ParseContext {
         self.derived_update_aliases.borrow_mut().clear();
         self.oracle_dup_derived.borrow_mut().clear();
         self.oracle_dup_counter.borrow_mut().clear();
+        self.lock_of_overrides.borrow_mut().clear();
+        self.lock_of_cursor.set(0);
     }
 }
 
@@ -689,6 +712,14 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             .or_default()
             .push(spec_idx);
     }
+    let mut lock_of_ops: HashMap<usize, Vec<Option<Vec<String>>>> = HashMap::new();
+    for (stmt_idx, clause_idx, override_targets) in parsed.lock_of_overrides {
+        let entry = lock_of_ops.entry(stmt_idx).or_default();
+        if entry.len() <= clause_idx {
+            entry.resize(clause_idx + 1, None);
+        }
+        entry[clause_idx] = override_targets;
+    }
     let mut view_checks = view_checks.into_iter();
     let mut explain_formats = explain_formats.into_iter();
     let mut drop_global_temporary = drop_global_temporary.into_iter();
@@ -698,6 +729,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let mut into_outfile = parsed.into_outfile;
     let mut show_overrides = show_overrides.into_iter().peekable();
     for (stmt_index, stmt) in stmts.iter().enumerate() {
+        ctx.set_lock_of_overrides(lock_of_ops.remove(&stmt_index).unwrap_or_default());
         let mut lowered = lower_statement(stmt, ctx)?;
         if let Some(&(idx, _)) = show_overrides.peek()
             && idx == stmt_index
@@ -6197,7 +6229,10 @@ pub(crate) fn parse_u64_at(bytes: &[u8], i: usize) -> Result<(u64, usize)> {
     Ok((n, end))
 }
 
-fn lower_select_lock(locks: &[LockClause]) -> Result<(SelectLock, SelectLockWait, Vec<String>)> {
+fn lower_select_lock(
+    locks: &[LockClause],
+    ctx: &ParseContext,
+) -> Result<(SelectLock, SelectLockWait, Vec<String>)> {
     if locks.is_empty() {
         return Ok((SelectLock::None, SelectLockWait::Block, Vec::new()));
     }
@@ -6214,6 +6249,11 @@ fn lower_select_lock(locks: &[LockClause]) -> Result<(SelectLock, SelectLockWait
         LockType::Update => SelectLock::ForUpdate,
         LockType::Share => SelectLock::ForShare,
     };
+    if lock.of.is_some()
+        && let Some(targets) = ctx.take_lock_of_override()
+    {
+        return Ok((kind, wait, targets));
+    }
     let mut lock_of = Vec::new();
     for name in lock.of.iter() {
         let parts: Vec<&str> = name
@@ -6224,16 +6264,6 @@ fn lower_select_lock(locks: &[LockClause]) -> Result<(SelectLock, SelectLockWait
                 _ => None,
             })
             .collect();
-        if parts.len() == 1
-            && let Some(rest) = parts[0].strip_prefix(LOCK_OF_MARKER)
-        {
-            for target in rest.split(LOCK_OF_SEP) {
-                if !target.is_empty() {
-                    lock_of.push(target.to_string());
-                }
-            }
-            continue;
-        }
         if !parts.is_empty() {
             lock_of.push(parts.join("."));
         }
@@ -6311,7 +6341,7 @@ fn lower_set_opr(query: &Query, ctx: &ParseContext) -> Result<SetOprStmt> {
     let (limit, offset) = lower_limit(query.limit_clause.as_ref())?;
     // `a UNION b FOR UPDATE` locks rows read by every arm (TiDB places the
     // locking option on the whole union).
-    let (lock, lock_wait, lock_of) = lower_select_lock(&query.locks)?;
+    let (lock, lock_wait, lock_of) = lower_select_lock(&query.locks, ctx)?;
     if lock != SelectLock::None {
         first.lock = lock;
         first.lock_wait = lock_wait;
@@ -6830,18 +6860,21 @@ fn lower_query(query: &Query, ctx: &ParseContext) -> Result<SelectStmt> {
     match query.body.as_ref() {
         SetExpr::Select(select) => {
             let (limit, offset) = lower_limit(query.limit_clause.as_ref())?;
-            let (lock, lock_wait, lock_of) = lower_select_lock(&query.locks)?;
             let mut stmt = lower_select(
                 select,
                 query.order_by.as_ref(),
                 limit,
                 offset,
-                lock,
-                lock_wait,
-                lock_of,
+                SelectLock::None,
+                SelectLockWait::Block,
+                Vec::new(),
                 query.to_string(),
                 ctx,
             )?;
+            let (lock, lock_wait, lock_of) = lower_select_lock(&query.locks, ctx)?;
+            stmt.lock = lock;
+            stmt.lock_wait = lock_wait;
+            stmt.lock_of = lock_of;
             let derived = stmt.with.take().map(|with| with.ctes).unwrap_or_default();
             stmt.with = merge_with_ctes(lower_with(query.with.as_ref(), ctx)?, derived)?;
             Ok(stmt)
@@ -13512,6 +13545,33 @@ mod token_normalization_tests {
             panic!("expected SELECT");
         };
         assert_eq!(select.lock_of, vec!["t1".to_string()]);
+
+        // Leading statements and single-target clauses keep the statement and
+        // clause ordinals aligned.
+        let stmts = parse_sql(
+            "SELECT 1; SELECT * FROM t1 FOR UPDATE OF t1; \
+             SELECT * FROM t2 FOR SHARE OF a, b NOWAIT",
+        )
+        .unwrap();
+        let Statement::Select(single) = &stmts[1] else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(single.lock_of, vec!["t1".to_string()]);
+        let Statement::Select(multi) = &stmts[2] else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(multi.lock_of, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(multi.lock_wait, SelectLockWait::Nowait);
+
+        // A nested locking clause is consumed before the outer clause, matching
+        // source order.
+        let stmts =
+            parse_sql("SELECT * FROM (SELECT * FROM t1 FOR UPDATE OF a, b) d FOR SHARE OF c, e")
+                .unwrap();
+        let Statement::Select(outer) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(outer.lock_of, vec!["c".to_string(), "e".to_string()]);
 
         // A string literal is untouched and not read as a locking clause.
         let stmts = parse_sql("SELECT 'FOR UPDATE OF t1, t2' FROM t1").unwrap();

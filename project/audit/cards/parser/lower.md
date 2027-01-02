@@ -859,3 +859,13 @@
   - 扩展 parser 单测 `affinity_options_normalize_at_token_level`、`alter_table_comment_normalizes_at_token_level`、`alter_table_mixed_options_normalize_at_token_level`、`hypo_ddl_normalizes_at_token_level`：在 `SELECT` 前置语句与多 `ALTER TABLE` 操作（如 `MODIFY COLUMN …, AFFINITY = 'table'`、`COMMENT`/`CHARSET` 混合）下验证语句/操作序号对齐与结构化结果，既有单测保持通过。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（184 passed）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余占位/注释标记（`LOCK_OF_MARKER`/`LOCK_OF_SEP`、`HYPO_INDEX_MARKER`、`INVISIBLE_INDEX_MARKER`、`CLUSTERED_MARKER`/`NONCLUSTERED_MARKER`、`GLOBAL_INDEX_MARKER` 等）、`rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 86. 修复记录（2027-01-02，AU-025 部分：`SELECT … FOR UPDATE|SHARE OF t1, t2` 标记标识符改为结构化 `LockOfOverrides`）
+
+- **问题**：`normalize_lock_of_list_tokens` 为绕过 sqlparser 只接受单个 `OF` 对象名的限制，把多目标列表编码为反引号标识符 `__sealdb_lock_of__` + `\u{1f}` 拼接的目标串，`lower_select_lock` 再按前缀/分隔符反解；标记与真实别名可能混淆，且目标串被当作标识符文本重新解析。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：删除 `LOCK_OF_MARKER`/`LOCK_OF_SEP`；`normalize_lock_of_list_tokens` 改为返回 `(tokens, LockOfOverrides)`（`LockOfOverrides = Vec<(usize, usize, Option<Vec<String>>)>`），跟踪语句序号与语句内 `FOR … OF` 子句序号：多目标子句仅保留首个目标 token 作为原生占位并记录 `Some(targets)`，单目标子句记录 `None` 以便 lowering 走原生路径；`ParsedStatements` 新增 `lock_of_overrides` 随解析返回。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：`ParseContext` 新增 per-statement `lock_of_overrides: RefCell<Vec<Option<Vec<String>>>>` 与 `lock_of_cursor: Cell<usize>`（`reset_pending` 清理，`set_lock_of_overrides`/`take_lock_of_override` 方法），`parse_sql_with_context` 按语句序号分组并在每条语句 lowering 前安装；`lower_select_lock` 接收 `&ParseContext`，对带 `OF` 的子句消费一个覆盖槽位，`Some` 时直接返回完整目标列表，`None` 时保留原生单目标解析；删除 `LOCK_OF_MARKER`/`LOCK_OF_SEP` 导入与标记解码分支；`lower_query` 调整为先 lowering 查询体再解析锁子句，使嵌套锁子句按源码顺序消费覆盖槽位（`lower_set_opr` 原本已先 lowering 各分支）。
+  - 扩展 parser 单测 `lock_of_list_encodes_multiple_targets`：在 `SELECT` 前置语句、原生单目标子句、`NOWAIT` 多目标子句、嵌套派生表锁子句与字符串字面量场景下验证语句/子句序号对齐、完整目标还原与不误改。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（184 passed）；`./tests/integrationtest/run-tests.sh -s memory -t executor/executor` → PASS；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析标记（`HYPO_INDEX_MARKER`、`INVISIBLE_INDEX_MARKER`、`CLUSTERED_MARKER`/`NONCLUSTERED_MARKER`、`GLOBAL_INDEX_MARKER` 等）、派生表/集合运算内部名称与内部函数注册表、`rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
