@@ -640,54 +640,85 @@ fn normalize_backslash_null_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithS
     out
 }
 
-pub(crate) const SHOW_ENGINES_SCHEMA: &str = "__sealdb_show_engines__";
 /// Marker schema for `ADMIN SHOW DDL JOBS` (rewritten to `SHOW TABLES`).
 pub(crate) const SHOW_DDL_JOBS_SCHEMA: &str = "__sealdb_ddl_jobs__";
-pub(crate) const SHOW_MASTER_STATUS_SCHEMA: &str = "__sealdb_show_master_status__";
-pub(crate) const SHOW_PRIVILEGES_SCHEMA: &str = "__sealdb_show_privileges__";
 pub(crate) const LOCK_OF_MARKER: &str = "__sealdb_lock_of__";
 pub(crate) const LOCK_OF_SEP: char = '\u{001f}';
 pub(crate) const RENAME_INDEX_MARKER: &str = "__sealdb_rename_index__";
 pub(crate) const RENAME_INDEX_SEP: char = '\u{1f}';
 pub(crate) const ALTER_INDEX_MARKER: &str = "__sealdb_alter_index__";
 pub(crate) const ALTER_CHECK_MARKER: &str = "__sealdb_alter_check__";
-pub(crate) const SHOW_CREATE_DB_SCHEMA: &str = "__sealdb_db__";
-pub(crate) const SHOW_INDEX_SCHEMA: &str = "__sealdb_index__";
-pub(crate) const SHOW_BINDINGS_SCHEMA: &str = "__sealdb_bindings__";
-pub(crate) const DESC_COL_MARKER: &str = "__sealdb_desc_col__";
-pub(crate) const SHOW_OPEN_TABLES_SCHEMA: &str = "__sealdb_open_tables__";
-/// Marker schema for `SHOW TABLE <tbl> NEXT_ROW_ID` (rewritten to SHOW TABLES).
-pub(crate) const SHOW_NEXT_ROW_ID_SCHEMA: &str = "__sealdb_next_row_id__";
-/// Separates a marker schema from an encoded payload (database/table names).
-pub(crate) const SHOW_MARKER_SEP: char = '\u{1f}';
+/// Structured override applied to a `SHOW` statement lowered from a
+/// canonicalized `SHOW TABLES` stub (sqlparser lacks native variants for many
+/// TiDB/MySQL SHOW forms). Pattern/filter parsed from trailing tokens stay on
+/// the lower `ShowStmt`; the fields here replace the stub's placeholder data.
+#[derive(Clone, Debug)]
+pub(crate) struct ShowOverride {
+    pub kind: ShowStmtKind,
+    pub db_name: Option<String>,
+    pub table: Option<TableName>,
+    pub column: Option<String>,
+    pub user: Option<UserIdentity>,
+    pub using_roles: Vec<UserIdentity>,
+}
+
+impl ShowOverride {
+    fn of_kind(kind: ShowStmtKind) -> Self {
+        Self {
+            kind,
+            db_name: None,
+            table: None,
+            column: None,
+            user: None,
+            using_roles: Vec::new(),
+        }
+    }
+
+    fn with_db_name(mut self, db_name: Option<String>) -> Self {
+        self.db_name = db_name;
+        self
+    }
+
+    fn with_table(mut self, table: TableName) -> Self {
+        self.table = Some(table);
+        self
+    }
+
+    fn with_column(mut self, column: String) -> Self {
+        self.column = Some(column);
+        self
+    }
+
+    fn with_user(mut self, user: Option<UserIdentity>) -> Self {
+        self.user = user;
+        self
+    }
+
+    fn with_using_roles(mut self, using_roles: Vec<UserIdentity>) -> Self {
+        self.using_roles = using_roles;
+        self
+    }
+}
 /// Marker put in front of a column name expanded from
 /// `ADD COLUMN IF NOT EXISTS …`: sqlparser's MySQL dialect drops the clause, so
 /// the rewrite carries it to `lower_alter_spec` through the name.
 pub(crate) const ADD_COLUMN_IF_NOT_EXISTS_MARKER: &str = "__sealdb_add_if_not_exists__";
 
-pub(crate) const SHOW_WARNINGS_SCHEMA: &str = "__sealdb_warnings__";
-pub(crate) const SHOW_ERRORS_SCHEMA: &str = "__sealdb_errors__";
-pub(crate) const SHOW_BUILTINS_SCHEMA: &str = "__sealdb_builtins__";
-pub(crate) const SHOW_TABLE_STATUS_SCHEMA: &str = "__sealdb_table_status__";
-pub(crate) const SHOW_STATS_TOPN_SCHEMA: &str = "__sealdb_stats_topn__";
-pub(crate) const SHOW_STATS_BUCKETS_SCHEMA: &str = "__sealdb_stats_buckets__";
-pub(crate) const SHOW_STATS_HISTOGRAMS_SCHEMA: &str = "__sealdb_stats_histograms__";
-
 /// `SHOW <name>` forms that sqlparser has no dedicated statement variant for;
-/// keyword, extra trailing keyword (if two-word) and the pseudo schema marker
-/// that lowering decodes back to the real `ShowStmtKind`.
-const SHOW_MARKER_FORMS: &[(&str, Option<&str>, &str)] = &[
-    ("ENGINES", None, SHOW_ENGINES_SCHEMA),
-    ("MASTER", Some("STATUS"), SHOW_MASTER_STATUS_SCHEMA),
-    ("PRIVILEGES", None, SHOW_PRIVILEGES_SCHEMA),
-    ("BINDINGS", None, SHOW_BINDINGS_SCHEMA),
-    ("WARNINGS", None, SHOW_WARNINGS_SCHEMA),
-    ("ERRORS", None, SHOW_ERRORS_SCHEMA),
-    ("BUILTINS", None, SHOW_BUILTINS_SCHEMA),
-    ("TABLE", Some("STATUS"), SHOW_TABLE_STATUS_SCHEMA),
-    ("STATS_TOPN", None, SHOW_STATS_TOPN_SCHEMA),
-    ("STATS_BUCKETS", None, SHOW_STATS_BUCKETS_SCHEMA),
-    ("STATS_HISTOGRAMS", None, SHOW_STATS_HISTOGRAMS_SCHEMA),
+/// keyword, extra trailing keyword (if two-word) and the real `ShowStmtKind`
+/// carried out-of-band to lowering.
+const SHOW_CATALOG_FORMS: &[(&str, Option<&str>, ShowStmtKind)] = &[
+    ("ENGINES", None, ShowStmtKind::Engines),
+    ("MASTER", Some("STATUS"), ShowStmtKind::MasterStatus),
+    ("PRIVILEGES", None, ShowStmtKind::Privileges),
+    ("BINDINGS", None, ShowStmtKind::Bindings),
+    ("WARNINGS", None, ShowStmtKind::Warnings),
+    ("ERRORS", None, ShowStmtKind::Errors),
+    ("BUILTINS", None, ShowStmtKind::Builtins),
+    ("TABLE", Some("STATUS"), ShowStmtKind::TableStatus),
+    ("STATS_TOPN", None, ShowStmtKind::StatsTopN),
+    ("STATS_BUCKETS", None, ShowStmtKind::StatsBuckets),
+    ("STATS_HISTOGRAMS", None, ShowStmtKind::StatsHistograms),
 ];
 
 /// TiDB accepts `ALTER TABLE … DROP KEY name` as a synonym for `DROP INDEX`.
@@ -738,12 +769,17 @@ fn normalize_alter_drop_key_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithS
 
 /// TiDB `SHOW <name>` statements that sqlparser cannot parse (`SHOW ENGINES`,
 /// `SHOW MASTER STATUS`, `SHOW WARNINGS`, `SHOW TABLE STATUS`, `SHOW
-/// STATS_*`, …): canonicalize them to a `SHOW TABLES FROM <marker>` statement
-/// that lowering decodes back.
-fn normalize_show_catalog_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let mut out = Vec::with_capacity(tokens.len() + 8);
+/// STATS_*`, …): canonicalize them to a plain `SHOW TABLES` (keeping any
+/// trailing `LIKE`/`WHERE`/`LIMIT` filter tokens) and carry the real
+/// `ShowStmtKind` out-of-band keyed by statement ordinal.
+fn normalize_show_catalog_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<(usize, ShowOverride)>) {
+    let mut out = Vec::with_capacity(tokens.len() + 4);
+    let mut kinds = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -758,50 +794,48 @@ fn normalize_show_catalog_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpa
             continue;
         }
         let is_start = at_statement_start;
-        at_statement_start = false;
-        if is_start && token_is_unquoted_word(&token.token, "SHOW") {
-            let after = next_non_trivia_token(&tokens, i + 1);
-            let mut matched = None;
-            for (head, tail, schema) in SHOW_MARKER_FORMS {
-                if !tokens
-                    .get(after)
-                    .is_some_and(|next| token_is_unquoted_word(&next.token, head))
-                {
-                    continue;
-                }
-                if let Some(tail) = tail {
-                    let second = next_non_trivia_token(&tokens, after + 1);
-                    if tokens
-                        .get(second)
-                        .is_some_and(|next| token_is_unquoted_word(&next.token, tail))
+        if is_start {
+            at_statement_start = false;
+            let current_index = stmt_index;
+            stmt_index += 1;
+            if token_is_unquoted_word(&token.token, "SHOW") {
+                let after = next_non_trivia_token(&tokens, i + 1);
+                let mut matched = None;
+                for (head, tail, kind) in SHOW_CATALOG_FORMS {
+                    if !tokens
+                        .get(after)
+                        .is_some_and(|next| token_is_unquoted_word(&next.token, head))
                     {
-                        matched = Some((second, *schema));
+                        continue;
+                    }
+                    if let Some(tail) = tail {
+                        let second = next_non_trivia_token(&tokens, after + 1);
+                        if tokens
+                            .get(second)
+                            .is_some_and(|next| token_is_unquoted_word(&next.token, tail))
+                        {
+                            matched = Some((second, *kind));
+                            break;
+                        }
+                    } else {
+                        matched = Some((after, *kind));
                         break;
                     }
-                } else {
-                    matched = Some((after, *schema));
-                    break;
                 }
-            }
-            if let Some((last, schema)) = matched {
-                out.push(token.clone());
-                out.push(space_token(token.span));
-                out.push(replacement_word("TABLES", token));
-                out.push(space_token(token.span));
-                out.push(replacement_word("FROM", token));
-                out.push(space_token(token.span));
-                out.push(TokenWithSpan {
-                    token: Token::make_word(schema, Some('`')),
-                    span: tokens[last].span,
-                });
-                i = last + 1;
-                continue;
+                if let Some((last, kind)) = matched {
+                    kinds.push((current_index, ShowOverride::of_kind(kind)));
+                    out.push(token.clone());
+                    out.push(space_token(token.span));
+                    out.push(replacement_word("TABLES", token));
+                    i = last + 1;
+                    continue;
+                }
             }
         }
         out.push(token.clone());
         i += 1;
     }
-    out
+    (out, kinds)
 }
 
 /// Keywords that begin a statement, so `EXPLAIN <kw>` is never a table name.
@@ -858,14 +892,18 @@ pub(crate) fn starts_statement(word: &str) -> bool {
     KEYWORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word))
 }
 
-/// `SHOW CREATE DATABASE|SCHEMA <name>` and `SHOW INDEX|INDEXES|KEYS
-/// [FROM|IN] [db.]<table>` — sqlparser has no matching SHOW statements, so
-/// normalize them to `SHOW CREATE TABLE` / `SHOW COLUMNS FROM` with a marker
-/// schema that lowering decodes back.
-fn normalize_show_extended_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// `SHOW CREATE DATABASE|SCHEMA <name>`, `SHOW OPEN TABLES`, `SHOW TABLE
+/// <tbl> NEXT_ROW_ID` and `SHOW INDEX|INDEXES|KEYS [FROM|IN] [db.]<table>` —
+/// sqlparser has no matching SHOW statements, so normalize them to a plain
+/// `SHOW TABLES` stub and carry a structured `ShowOverride` per statement.
+fn normalize_show_extended_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<(usize, ShowOverride)>) {
     let mut out = Vec::with_capacity(tokens.len() + 8);
+    let mut overrides = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -881,6 +919,13 @@ fn normalize_show_extended_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSp
         }
         let is_start = at_statement_start;
         at_statement_start = false;
+        let current_index = if is_start {
+            let idx = stmt_index;
+            stmt_index += 1;
+            idx
+        } else {
+            0
+        };
         if is_start && token_is_unquoted_word(&token.token, "SHOW") {
             let op = next_non_trivia_token(&tokens, i + 1);
             let create_pos = next_non_trivia_token(&tokens, op + 1);
@@ -900,22 +945,12 @@ fn normalize_show_extended_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSp
                 {
                     out.push(replacement_word("SHOW", token));
                     out.push(space_token(token.span));
-                    out.push(replacement_word("CREATE", &tokens[op]));
-                    out.push(space_token(token.span));
-                    out.push(replacement_word("TABLE", &tokens[create_pos]));
-                    out.push(space_token(token.span));
-                    out.push(TokenWithSpan {
-                        token: Token::make_word(SHOW_CREATE_DB_SCHEMA, Some('`')),
-                        span: token.span,
-                    });
-                    out.push(TokenWithSpan {
-                        token: Token::Period,
-                        span: token.span,
-                    });
-                    out.push(TokenWithSpan {
-                        token: Token::make_word(&name, Some('`')),
-                        span: tokens[name_pos].span,
-                    });
+                    out.push(replacement_word("TABLES", &tokens[op]));
+                    overrides.push((
+                        current_index,
+                        ShowOverride::of_kind(ShowStmtKind::CreateDatabase)
+                            .with_db_name(Some(name)),
+                    ));
                     i = name_pos + 1;
                     continue;
                 }
@@ -946,20 +981,13 @@ fn normalize_show_extended_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSp
                             last = name_pos;
                         }
                     }
-                    let schema = match db {
-                        Some(db) => format!("{SHOW_OPEN_TABLES_SCHEMA}{SHOW_MARKER_SEP}{db}"),
-                        None => SHOW_OPEN_TABLES_SCHEMA.to_string(),
-                    };
                     out.push(replacement_word("SHOW", token));
                     out.push(space_token(token.span));
                     out.push(replacement_word("TABLES", &tokens[op]));
-                    out.push(space_token(token.span));
-                    out.push(replacement_word("FROM", &tokens[op]));
-                    out.push(space_token(token.span));
-                    out.push(TokenWithSpan {
-                        token: Token::make_word(&schema, Some('`')),
-                        span: token.span,
-                    });
+                    overrides.push((
+                        current_index,
+                        ShowOverride::of_kind(ShowStmtKind::OpenTables).with_db_name(db),
+                    ));
                     i = last + 1;
                     continue;
                 }
@@ -995,20 +1023,14 @@ fn normalize_show_extended_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSp
                         .get(next_row_id)
                         .is_some_and(|t| token_is_unquoted_word(&t.token, "NEXT_ROW_ID"))
                     {
-                        let schema = format!(
-                            "{SHOW_NEXT_ROW_ID_SCHEMA}{SHOW_MARKER_SEP}{}{SHOW_MARKER_SEP}{table}",
-                            db.as_deref().unwrap_or("")
-                        );
                         out.push(replacement_word("SHOW", token));
                         out.push(space_token(token.span));
                         out.push(replacement_word("TABLES", &tokens[op]));
-                        out.push(space_token(token.span));
-                        out.push(replacement_word("FROM", &tokens[op]));
-                        out.push(space_token(token.span));
-                        out.push(TokenWithSpan {
-                            token: Token::make_word(&schema, Some('`')),
-                            span: token.span,
-                        });
+                        overrides.push((
+                            current_index,
+                            ShowOverride::of_kind(ShowStmtKind::NextRowId)
+                                .with_table(TableName::new(db, table)),
+                        ));
                         i = next_row_id + 1;
                         continue;
                     }
@@ -1034,6 +1056,7 @@ fn normalize_show_extended_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSp
                     .and_then(|t| token_ident_value(&t.token))
                     && !first.is_empty()
                 {
+                    let mut db: Option<String> = None;
                     let mut name = first;
                     let mut last = target_pos;
                     let dot = next_non_trivia_token(&tokens, target_pos + 1);
@@ -1044,7 +1067,8 @@ fn normalize_show_extended_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSp
                             .and_then(|t| token_ident_value(&t.token))
                         {
                             Some(second) if !second.is_empty() => {
-                                name = format!("{name}.{second}");
+                                db = Some(name);
+                                name = second;
                                 last = second_pos;
                             }
                             _ => {
@@ -1056,22 +1080,12 @@ fn normalize_show_extended_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSp
                     }
                     out.push(replacement_word("SHOW", token));
                     out.push(space_token(token.span));
-                    out.push(replacement_word("COLUMNS", &tokens[op]));
-                    out.push(space_token(token.span));
-                    out.push(replacement_word("FROM", &tokens[op]));
-                    out.push(space_token(token.span));
-                    out.push(TokenWithSpan {
-                        token: Token::make_word(SHOW_INDEX_SCHEMA, Some('`')),
-                        span: token.span,
-                    });
-                    out.push(TokenWithSpan {
-                        token: Token::Period,
-                        span: token.span,
-                    });
-                    out.push(TokenWithSpan {
-                        token: Token::make_word(&name, Some('`')),
-                        span: tokens[last].span,
-                    });
+                    out.push(replacement_word("TABLES", &tokens[op]));
+                    overrides.push((
+                        current_index,
+                        ShowOverride::of_kind(ShowStmtKind::Index)
+                            .with_table(TableName::new(db, name)),
+                    ));
                     i = last + 1;
                     continue;
                 }
@@ -1080,21 +1094,25 @@ fn normalize_show_extended_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSp
         out.push(token.clone());
         i += 1;
     }
-    out
+    (out, overrides)
 }
 
 /// `EXPLAIN|DESC|DESCRIBE <table[.db]> <column>` at statement end: TiDB treats
-/// it as `SHOW COLUMNS` filtered to one column. Normalize to a marked
-/// `SHOW COLUMNS FROM` whose schema slot carries the column name.
-fn normalize_describe_column_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// it as `SHOW COLUMNS` filtered to one column. Normalize to a plain
+/// `SHOW TABLES` stub plus a `ShowOverride` carrying table and column.
+fn normalize_describe_column_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<(usize, ShowOverride)>) {
     let ident_at = |pos: usize| -> Option<String> {
         let token = tokens.get(pos)?;
         let value = token_ident_value(&token.token)?;
         if value.is_empty() { None } else { Some(value) }
     };
     let mut out = Vec::with_capacity(tokens.len() + 8);
+    let mut overrides = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -1110,6 +1128,13 @@ fn normalize_describe_column_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWith
         }
         let is_start = at_statement_start;
         at_statement_start = false;
+        let current_index = if is_start {
+            let idx = stmt_index;
+            stmt_index += 1;
+            idx
+        } else {
+            0
+        };
         let is_describe_kw = is_start
             && (token_is_unquoted_word(&token.token, "EXPLAIN")
                 || token_is_unquoted_word(&token.token, "DESCRIBE")
@@ -1119,13 +1144,15 @@ fn normalize_describe_column_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWith
             let table = ident_at(first_pos)
                 .filter(|first| !first.as_bytes()[0].is_ascii_digit() && !starts_statement(first));
             if let Some(first) = table {
+                let mut db: Option<String> = None;
                 let mut table = first;
                 let mut after = first_pos;
                 let dot_pos = next_non_trivia_token(&tokens, first_pos + 1);
                 if matches!(tokens.get(dot_pos).map(|t| &t.token), Some(Token::Period)) {
                     let second_pos = next_non_trivia_token(&tokens, dot_pos + 1);
                     if let Some(second) = ident_at(second_pos) {
-                        table = format!("{table}.{second}");
+                        db = Some(table);
+                        table = second;
                         after = second_pos;
                     } else {
                         out.push(token.clone());
@@ -1142,25 +1169,15 @@ fn normalize_describe_column_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWith
                 if let Some(column) = column
                     && tail_ok
                 {
-                    let schema = format!("{DESC_COL_MARKER}{column}");
                     out.push(replacement_word("SHOW", token));
                     out.push(space_token(token.span));
-                    out.push(replacement_word("COLUMNS", token));
-                    out.push(space_token(token.span));
-                    out.push(replacement_word("FROM", token));
-                    out.push(space_token(token.span));
-                    out.push(TokenWithSpan {
-                        token: Token::make_word(&schema, Some('`')),
-                        span: tokens[column_pos].span,
-                    });
-                    out.push(TokenWithSpan {
-                        token: Token::Period,
-                        span: token.span,
-                    });
-                    out.push(TokenWithSpan {
-                        token: Token::make_word(&table, Some('`')),
-                        span: tokens[after].span,
-                    });
+                    out.push(replacement_word("TABLES", token));
+                    overrides.push((
+                        current_index,
+                        ShowOverride::of_kind(ShowStmtKind::Columns)
+                            .with_table(TableName::new(db, table))
+                            .with_column(column),
+                    ));
                     i = column_pos + 1;
                     continue;
                 }
@@ -1169,7 +1186,7 @@ fn normalize_describe_column_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWith
         out.push(token.clone());
         i += 1;
     }
-    out
+    (out, overrides)
 }
 
 /// Prefix `ADD COLUMN IF NOT EXISTS`'s marker onto the column name token,
@@ -1857,34 +1874,17 @@ fn normalize_explain_format_tokens(
     (out, formats)
 }
 
-pub(crate) const SHOW_GRANT_MARKER: &str = "__sealdb_grant__";
-pub(crate) const SHOW_GRANT_CURRENT_MARKER: &str = "__sealdb_grant_current__";
-pub(crate) const SHOW_GRANT_PREFIX: &str = "__sealdb_grant_";
-/// Separates the grant marker from the encoded `USING` role list.
-pub(crate) const SHOW_GRANT_USING_MARKER: &str = "__using__";
-
-/// Escape the characters that structure the encoded `USING` role list.
-pub(crate) fn encode_marker_part(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '%' => out.push_str("%25"),
-            '@' => out.push_str("%40"),
-            ',' => out.push_str("%2C"),
-            '`' => out.push_str("%60"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// `SHOW GRANTS [FOR user|CURRENT_USER] [USING role_list]`: sqlparser has no
-/// grammar for it, so encode the request into a backtick marker on a
-/// `DESC \`marker\`` statement that `decode_show_grants` unpacks.
-fn normalize_show_grants_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    let mut out = Vec::with_capacity(tokens.len());
+/// grammar for it, so canonicalize to `SHOW TABLES` and carry the parsed
+/// request as a `ShowOverride`.
+fn normalize_show_grants_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<(usize, ShowOverride)>) {
+    let mut out = Vec::with_capacity(tokens.len() + 4);
+    let mut overrides = Vec::new();
     let mut at_statement_start = true;
     let mut i = 0usize;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -1900,19 +1900,25 @@ fn normalize_show_grants_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan
         }
         if at_statement_start {
             at_statement_start = false;
+            let current_index = stmt_index;
+            stmt_index += 1;
             if token_is_unquoted_word(&token.token, "SHOW") {
                 let grants = next_non_trivia_token(&tokens, i + 1);
                 if tokens
                     .get(grants)
                     .is_some_and(|t| token_is_unquoted_word(&t.token, "GRANTS"))
-                    && let Some((marker, end)) = show_grants_marker_tokens(&tokens, grants + 1)
+                    && let Some((user, using_roles, end)) =
+                        show_grants_override_tokens(&tokens, grants + 1)
                 {
-                    out.push(replacement_word("DESC", token));
+                    out.push(replacement_word("SHOW", token));
                     out.push(space_token(token.span));
-                    out.push(TokenWithSpan {
-                        token: Token::make_word(&marker, Some('`')),
-                        span: tokens[grants].span,
-                    });
+                    out.push(replacement_word("TABLES", &tokens[grants]));
+                    overrides.push((
+                        current_index,
+                        ShowOverride::of_kind(ShowStmtKind::Grants)
+                            .with_user(user)
+                            .with_using_roles(using_roles),
+                    ));
                     i = end;
                     continue;
                 }
@@ -1921,15 +1927,18 @@ fn normalize_show_grants_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan
         out.push(token.clone());
         i += 1;
     }
-    out
+    (out, overrides)
 }
 
-/// Build the `SHOW GRANTS` marker (and the token index after the statement
-/// prefix) from the tokens following `GRANTS`. `None` when an identity cannot
-/// be read, leaving the statement to fail in the parser.
-fn show_grants_marker_tokens(tokens: &[TokenWithSpan], from: usize) -> Option<(String, usize)> {
+/// Parse the `FOR …` / `USING …` clauses following `GRANTS` into a structured
+/// override and the token index after the statement prefix. `None` when an
+/// identity cannot be read, leaving the statement to fail in the parser.
+fn show_grants_override_tokens(
+    tokens: &[TokenWithSpan],
+    from: usize,
+) -> Option<(Option<UserIdentity>, Vec<UserIdentity>, usize)> {
     let next = next_non_trivia_token(tokens, from);
-    let (mut marker, mut end) = if tokens
+    let (user, mut end) = if tokens
         .get(next)
         .is_some_and(|t| token_is_unquoted_word(&t.token, "FOR"))
     {
@@ -1946,30 +1955,25 @@ fn show_grants_marker_tokens(tokens: &[TokenWithSpan], from: usize) -> Option<(S
                     end = close + 1;
                 }
             }
-            (SHOW_GRANT_CURRENT_MARKER.to_string(), end)
+            // Empty identity = `CURRENT_USER()` (resolved to the caller at run time).
+            (Some(UserIdentity::new("", "")), end)
         } else {
             let (user, host, after) = parse_user_identity_tokens(tokens, after_for)?;
-            (format!("{SHOW_GRANT_PREFIX}{user}@{host}__"), after)
+            (Some(UserIdentity::new(user, host)), after)
         }
     } else {
-        (SHOW_GRANT_MARKER.to_string(), from)
+        (None, from)
     };
-    // `SHOW GRANTS … USING role_list`: carry the roles in the marker (they
-    // are resolved after the SQL parser returns).
+    let mut using_roles = Vec::new();
     let using_at = next_non_trivia_token(tokens, end);
     if tokens
         .get(using_at)
         .is_some_and(|t| token_is_unquoted_word(&t.token, "USING"))
     {
         let mut j = next_non_trivia_token(tokens, using_at + 1);
-        let mut roles = Vec::new();
         loop {
             let (user, host, next) = parse_user_identity_tokens(tokens, j)?;
-            roles.push(format!(
-                "{}@{}",
-                encode_marker_part(&user),
-                encode_marker_part(&host)
-            ));
+            using_roles.push(UserIdentity::new(user, host));
             j = next_non_trivia_token(tokens, next);
             if matches!(tokens.get(j).map(|t| &t.token), Some(Token::Comma)) {
                 j = next_non_trivia_token(tokens, j + 1);
@@ -1978,9 +1982,8 @@ fn show_grants_marker_tokens(tokens: &[TokenWithSpan], from: usize) -> Option<(S
             break;
         }
         end = j;
-        marker = format!("{marker}{SHOW_GRANT_USING_MARKER}{}", roles.join(","));
     }
-    Some((marker, end))
+    Some((user, using_roles, end))
 }
 
 /// Read `user[@host]` from the token stream. The host defaults to `%`.
@@ -13233,6 +13236,10 @@ fn normalize_sequence_ddl_tokens(
 #[derive(Default)]
 pub(crate) struct ParsedStatements {
     pub statements: Vec<Statement>,
+    /// `(statement ordinal, override)` overrides for `SHOW` forms
+    /// canonicalized to `SHOW TABLES` because sqlparser has no native variant
+    /// for them.
+    pub show_overrides: Vec<(usize, ShowOverride)>,
     pub group_by_order_seen: bool,
     pub cte_materialize_hints: Vec<(String, CteMaterialize)>,
     pub into_outfile: bool,
@@ -13297,9 +13304,11 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = normalize_tablesample_tokens(tokens);
     let tokens = normalize_backslash_null_tokens(tokens);
     let tokens = normalize_alter_drop_key_tokens(tokens);
-    let tokens = normalize_show_catalog_tokens(tokens);
-    let tokens = normalize_show_extended_tokens(tokens);
-    let tokens = normalize_describe_column_tokens(tokens);
+    let (tokens, mut show_overrides) = normalize_show_catalog_tokens(tokens);
+    let (tokens, extended_overrides) = normalize_show_extended_tokens(tokens);
+    show_overrides.extend(extended_overrides);
+    let (tokens, describe_overrides) = normalize_describe_column_tokens(tokens);
+    show_overrides.extend(describe_overrides);
     let tokens = normalize_alter_add_columns_tokens(tokens);
     let tokens = normalize_lock_of_list_tokens(tokens);
     let tokens = normalize_alter_table_comment_tokens(tokens);
@@ -13312,7 +13321,9 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let (tokens, explain_formats) = normalize_explain_format_tokens(tokens);
     let (tokens, drop_global_temporary) = normalize_drop_global_temporary_tokens(tokens);
     let tokens = normalize_primary_key_clustered_tokens(tokens);
-    let tokens = normalize_show_grants_tokens(tokens);
+    let (tokens, grants_overrides) = normalize_show_grants_tokens(tokens);
+    show_overrides.extend(grants_overrides);
+    show_overrides.sort_by_key(|(index, _)| *index);
     let tokens = normalize_weight_string_padding_tokens(tokens);
     let tokens = normalize_hypo_ddl_tokens(tokens);
     let tokens = normalize_comment_double_quotes_tokens(tokens);
@@ -13331,6 +13342,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         .parse_statements()?;
     Ok(ParsedStatements {
         statements,
+        show_overrides,
         group_by_order_seen,
         cte_materialize_hints,
         into_outfile,

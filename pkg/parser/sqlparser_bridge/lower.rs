@@ -1,16 +1,10 @@
 use super::dialect::{
     ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_AFFINITY_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER,
-    ALTER_TABLE_OPTION_KEYWORDS, AlterPartOp, BindingDdlExtra, CLUSTERED_MARKER, DESC_COL_MARKER,
-    DML_IGNORE_HINT, GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER,
-    LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP,
-    SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA, SHOW_DDL_JOBS_SCHEMA,
-    SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA, SHOW_GRANT_CURRENT_MARKER, SHOW_GRANT_MARKER,
-    SHOW_GRANT_PREFIX, SHOW_GRANT_USING_MARKER, SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP,
-    SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA,
-    SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA,
-    SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, SYNTAX_ERROR_PREFIX,
-    SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements,
-    rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
+    ALTER_TABLE_OPTION_KEYWORDS, AlterPartOp, BindingDdlExtra, CLUSTERED_MARKER, DML_IGNORE_HINT,
+    GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP,
+    NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_DDL_JOBS_SCHEMA,
+    SYNTAX_ERROR_PREFIX, SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr,
+    parse_sql_statements, rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
     rewrite_create_table_partitions, rewrite_create_table_ttl, rewrite_grant_auth_suffix,
     rewrite_misc_allowlist, rewrite_prepare_from_statements, rewrite_role_grants,
     rewrite_update_comma_join, rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
@@ -645,6 +639,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
         .borrow_mut()
         .extend(parsed.partial_index_predicates);
     let stmts = parsed.statements;
+    let show_overrides = parsed.show_overrides;
     let group_by_order_seen = parsed.group_by_order_seen;
     let materialize_hints = parsed.cte_materialize_hints;
     let explain_formats = parsed.explain_formats;
@@ -678,8 +673,22 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let mut materialize_hints = materialize_hints;
     let mut out = Vec::new();
     let mut into_outfile = parsed.into_outfile;
-    for stmt in &stmts {
+    let mut show_overrides = show_overrides.into_iter().peekable();
+    for (stmt_index, stmt) in stmts.iter().enumerate() {
         let mut lowered = lower_statement(stmt, ctx)?;
+        if let Some(&(idx, _)) = show_overrides.peek()
+            && idx == stmt_index
+        {
+            let (_, ov) = show_overrides.next().expect("peeked show override");
+            if let Statement::Show(show) = &mut lowered {
+                show.kind = ov.kind;
+                show.db_name = ov.db_name;
+                show.table = ov.table;
+                show.column = ov.column;
+                show.user = ov.user;
+                show.using_roles = ov.using_roles;
+            }
+        }
         if into_outfile {
             match &mut lowered {
                 Statement::Select(select) => {
@@ -715,23 +724,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             begin.as_of_ts = Some(raw);
         }
         if let Statement::Show(show) = &mut lowered {
-            decode_show_grants(show);
-            decode_show_index(show);
-            decode_describe_column(show);
             decode_show_ddl_jobs(show);
-            decode_show_bindings(show);
-            decode_show_warnings(show);
-            decode_show_next_row_id(show);
-            decode_show_engines(show);
-            decode_show_master_status(show);
-            decode_show_privileges(show);
-            decode_show_stats_topn(show);
-            decode_show_stats_buckets(show);
-            decode_show_stats_histograms(show);
-            decode_show_open_tables(show);
-            decode_show_errors(show);
-            decode_show_builtins(show);
-            decode_show_table_status(show);
         }
         if let Statement::CreateTable(create) = &mut lowered {
             create.ttl = ttls.next().flatten();
@@ -1883,40 +1876,18 @@ fn lower_statement(stmt: &SqlStatement, ctx: &ParseContext) -> Result<Statement>
         SqlStatement::ShowCreate {
             obj_type: ShowCreateObject::Table,
             obj_name,
-        } => {
-            let table = object_table_name(obj_name)?;
-            if table
-                .schema
-                .as_deref()
-                .is_some_and(|schema| schema.eq_ignore_ascii_case(SHOW_CREATE_DB_SCHEMA))
-            {
-                Ok(Statement::Show(ShowStmt {
-                    kind: ShowStmtKind::CreateDatabase,
-                    db_name: Some(table.name),
-                    table: None,
-                    user: None,
-                    using_roles: Vec::new(),
-                    full: false,
-                    pattern: None,
-                    column: None,
-                    var_scope: ShowVarScope::Session,
-                    filter: None,
-                }))
-            } else {
-                Ok(Statement::Show(ShowStmt {
-                    kind: ShowStmtKind::CreateTable,
-                    db_name: None,
-                    table: Some(table),
-                    user: None,
-                    using_roles: Vec::new(),
-                    full: false,
-                    pattern: None,
-                    column: None,
-                    var_scope: ShowVarScope::Session,
-                    filter: None,
-                }))
-            }
-        }
+        } => Ok(Statement::Show(ShowStmt {
+            kind: ShowStmtKind::CreateTable,
+            db_name: None,
+            table: Some(object_table_name(obj_name)?),
+            user: None,
+            using_roles: Vec::new(),
+            full: false,
+            pattern: None,
+            column: None,
+            var_scope: ShowVarScope::Session,
+            filter: None,
+        })),
         SqlStatement::ShowCreate {
             obj_type: ShowCreateObject::View,
             obj_name,
@@ -2577,176 +2548,6 @@ fn decode_show_ddl_jobs(show: &mut ShowStmt) {
     }
 }
 
-fn decode_show_engines(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && show
-            .db_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_ENGINES_SCHEMA))
-    {
-        show.kind = ShowStmtKind::Engines;
-        show.db_name = None;
-    }
-}
-
-fn decode_show_master_status(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && show
-            .db_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_MASTER_STATUS_SCHEMA))
-    {
-        show.kind = ShowStmtKind::MasterStatus;
-        show.db_name = None;
-    }
-}
-
-fn decode_show_privileges(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && show
-            .db_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_PRIVILEGES_SCHEMA))
-    {
-        show.kind = ShowStmtKind::Privileges;
-        show.db_name = None;
-    }
-}
-
-fn decode_show_bindings(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && show
-            .db_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_BINDINGS_SCHEMA))
-    {
-        show.kind = ShowStmtKind::Bindings;
-        show.db_name = None;
-    }
-}
-
-fn decode_show_stats_buckets(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && show
-            .db_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_STATS_BUCKETS_SCHEMA))
-    {
-        show.kind = ShowStmtKind::StatsBuckets;
-        show.db_name = None;
-    }
-}
-
-fn decode_show_stats_histograms(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && show
-            .db_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_STATS_HISTOGRAMS_SCHEMA))
-    {
-        show.kind = ShowStmtKind::StatsHistograms;
-        show.db_name = None;
-    }
-}
-
-/// Strip an internal marker schema prefix case-insensitively, returning the
-/// remainder (payload) when `name` starts with `marker`.
-fn strip_marker_schema<'a>(name: &'a str, marker: &str) -> Option<&'a str> {
-    let head = name.get(..marker.len())?;
-    head.eq_ignore_ascii_case(marker)
-        .then(|| &name[marker.len()..])
-}
-
-fn decode_show_open_tables(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && let Some(rest) = show
-            .db_name
-            .as_deref()
-            .and_then(|name| strip_marker_schema(name, SHOW_OPEN_TABLES_SCHEMA))
-    {
-        show.kind = ShowStmtKind::OpenTables;
-        show.db_name = rest.strip_prefix(SHOW_MARKER_SEP).map(|db| db.to_string());
-    }
-}
-
-fn decode_show_errors(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && show
-            .db_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_ERRORS_SCHEMA))
-    {
-        show.kind = ShowStmtKind::Errors;
-        show.db_name = None;
-    }
-}
-
-fn decode_show_builtins(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && show
-            .db_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_BUILTINS_SCHEMA))
-    {
-        show.kind = ShowStmtKind::Builtins;
-        show.db_name = None;
-    }
-}
-
-fn decode_show_table_status(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && show
-            .db_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_TABLE_STATUS_SCHEMA))
-    {
-        show.kind = ShowStmtKind::TableStatus;
-        show.db_name = None;
-    }
-}
-
-fn decode_show_stats_topn(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && show
-            .db_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_STATS_TOPN_SCHEMA))
-    {
-        show.kind = ShowStmtKind::StatsTopN;
-        show.db_name = None;
-    }
-}
-
-fn decode_show_warnings(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && show
-            .db_name
-            .as_deref()
-            .is_some_and(|name| name.eq_ignore_ascii_case(SHOW_WARNINGS_SCHEMA))
-    {
-        show.kind = ShowStmtKind::Warnings;
-        show.db_name = None;
-    }
-}
-
-fn decode_show_next_row_id(show: &mut ShowStmt) {
-    if show.kind == ShowStmtKind::Tables
-        && let Some(rest) = show
-            .db_name
-            .as_deref()
-            .and_then(|name| strip_marker_schema(name, SHOW_NEXT_ROW_ID_SCHEMA))
-    {
-        let rest = rest.strip_prefix(SHOW_MARKER_SEP).unwrap_or(rest);
-        let (db, table) = match rest.split_once(SHOW_MARKER_SEP) {
-            Some((db, table)) => ((!db.is_empty()).then(|| db.to_string()), table.to_string()),
-            None => (None, rest.to_string()),
-        };
-        show.kind = ShowStmtKind::NextRowId;
-        show.db_name = None;
-        show.table = Some(TableName::new(db, table));
-    }
-}
-
 /// TiDB accepts a bare (or backticked) identifier after `LIKE` in
 /// `SHOW COLUMNS|FIELDS|TABLES`, treats it as a column reference, and fails
 /// resolving it with 1054. sqlparser requires a string literal there, so the
@@ -3219,119 +3020,6 @@ pub(crate) fn read_ident(bytes: &[u8], mut i: usize) -> (String, usize) {
         i += 1;
     }
     (String::from_utf8_lossy(&bytes[start..i]).into_owned(), i)
-}
-
-fn decode_describe_column(show: &mut ShowStmt) {
-    let Some(table) = show.table.as_mut() else {
-        return;
-    };
-    let Some(encoded) = table
-        .schema
-        .as_deref()
-        .and_then(|schema| schema.strip_prefix(DESC_COL_MARKER))
-    else {
-        return;
-    };
-    show.column = Some(encoded.replace("``", "`"));
-    if let Some((db, name)) = table.name.split_once('.') {
-        table.schema = Some(db.to_string());
-        table.name = name.to_string();
-    } else {
-        table.schema = None;
-    }
-}
-
-fn decode_show_index(show: &mut ShowStmt) {
-    let Some(table) = show.table.as_mut() else {
-        return;
-    };
-    if !table
-        .schema
-        .as_deref()
-        .is_some_and(|schema| schema.eq_ignore_ascii_case(SHOW_INDEX_SCHEMA))
-    {
-        return;
-    }
-    show.kind = ShowStmtKind::Index;
-    if let Some((db, name)) = table.name.split_once('.') {
-        table.schema = Some(db.to_string());
-        table.name = name.to_string();
-    } else {
-        table.schema = None;
-    }
-}
-
-fn decode_show_grants(show: &mut ShowStmt) {
-    let Some(table) = show.table.as_ref() else {
-        return;
-    };
-    let raw = table.name.clone();
-    // `SHOW GRANTS … USING r1, r2` appends the encoded role list to the marker.
-    let (name, using_roles) = match raw.split_once(SHOW_GRANT_USING_MARKER) {
-        Some((base, roles)) => {
-            let parsed = roles
-                .split(',')
-                .filter_map(|role| {
-                    let (user, host) = role.split_once('@')?;
-                    Some(UserIdentity::new(
-                        decode_marker_part(user),
-                        decode_marker_part(host),
-                    ))
-                })
-                .collect();
-            (base.to_string(), parsed)
-        }
-        None => (raw, Vec::new()),
-    };
-    if name == SHOW_GRANT_MARKER {
-        show.kind = ShowStmtKind::Grants;
-        show.table = None;
-        show.user = None;
-        show.using_roles = using_roles;
-        return;
-    }
-    if name == SHOW_GRANT_CURRENT_MARKER {
-        show.kind = ShowStmtKind::Grants;
-        show.table = None;
-        // Empty identity = `CURRENT_USER()` (resolved to the caller at run time).
-        show.user = Some(UserIdentity::new("", ""));
-        show.using_roles = using_roles;
-        return;
-    }
-    if let Some(rest) = name
-        .strip_prefix(SHOW_GRANT_PREFIX)
-        .and_then(|s| s.strip_suffix("__"))
-        && let Some((user, host)) = rest.split_once('@')
-    {
-        show.kind = ShowStmtKind::Grants;
-        show.table = None;
-        show.user = Some(UserIdentity::new(
-            decode_marker_part(user),
-            decode_marker_part(host),
-        ));
-        show.using_roles = using_roles;
-    }
-}
-
-fn decode_marker_part(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let hex: String = chars.by_ref().take(2).collect();
-            if hex.len() == 2
-                && let Ok(value) = u8::from_str_radix(&hex, 16)
-            {
-                out.push(value as char);
-                continue;
-            }
-            out.push('%');
-            out.push_str(&hex);
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 fn lower_analyze(analyze: &sqlparser::ast::Analyze) -> Result<Statement> {
@@ -14006,6 +13694,42 @@ mod token_normalization_tests {
             panic!("expected SHOW");
         };
         assert_eq!(show.kind, ShowStmtKind::Bindings);
+
+        // Statement ordinals keep real `SHOW TABLES` separate from catalog
+        // forms in the same multi-statement input.
+        let stmts = parse_sql(
+            "SHOW TABLES; SHOW ENGINES WHERE x = 1; SHOW TABLE STATUS LIKE 't%'; SHOW TABLES LIKE 'm'",
+        )
+        .unwrap();
+        let kinds: Vec<_> = stmts
+            .iter()
+            .map(|stmt| match stmt {
+                Statement::Show(show) => show.kind,
+                other => panic!("expected SHOW, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ShowStmtKind::Tables,
+                ShowStmtKind::Engines,
+                ShowStmtKind::TableStatus,
+                ShowStmtKind::Tables,
+            ]
+        );
+        let Statement::Show(engines) = &stmts[1] else {
+            panic!("expected SHOW ENGINES");
+        };
+        assert!(engines.filter.is_some());
+        assert_eq!(engines.db_name, None);
+        let Statement::Show(status) = &stmts[2] else {
+            panic!("expected SHOW TABLE STATUS");
+        };
+        assert_eq!(status.pattern.as_deref(), Some("t%"));
+        let Statement::Show(tables) = &stmts[3] else {
+            panic!("expected SHOW TABLES");
+        };
+        assert_eq!(tables.pattern.as_deref(), Some("m"));
 
         // SHOW inside a string literal is untouched.
         let stmts = parse_sql("SELECT 'SHOW ENGINES'").unwrap();
