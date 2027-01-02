@@ -3,17 +3,18 @@ use super::dialect::{
     ALTER_TABLE_OPTION_KEYWORDS, BindingDdlExtra, CLUSTERED_MARKER, DESC_COL_MARKER,
     DML_IGNORE_HINT, GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER,
     LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP,
-    SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA,
-    SHOW_ERRORS_SCHEMA, SHOW_GRANT_CURRENT_MARKER, SHOW_GRANT_MARKER, SHOW_GRANT_PREFIX,
-    SHOW_GRANT_USING_MARKER, SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA,
-    SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
-    SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA,
-    SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, SequenceDdlExtra, cast_charset_type, dialect,
-    normalize_ttl_expr, parse_sql_statements, rewrite_binding_ddl, rewrite_create_table_ttl,
+    SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA, SHOW_DDL_JOBS_SCHEMA,
+    SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA, SHOW_GRANT_CURRENT_MARKER, SHOW_GRANT_MARKER,
+    SHOW_GRANT_PREFIX, SHOW_GRANT_USING_MARKER, SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP,
+    SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA,
+    SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA,
+    SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, SYNTAX_ERROR_PREFIX,
+    SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements,
+    rewrite_admin_show_ddl, rewrite_binding_ddl, rewrite_create_table_ttl,
     rewrite_grant_auth_suffix, rewrite_prepare_from_statements, rewrite_role_grants,
-    rewrite_update_comma_join, rewrite_user_ddl, starts_statement,
+    rewrite_update_comma_join, rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
 };
-pub use super::dialect::{BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
+pub use super::dialect::{AdminOp, AdminReloadKind, BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
     AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, ColumnDef, ColumnDefault,
     ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt, CreateTableStmt,
@@ -54,51 +55,6 @@ use crate::ast::{ExplainFormat, ExplainStmt, Node, Statement, StmtNode};
 use crate::opcode::Op;
 
 use std::cell::{Cell, RefCell};
-
-/// Target of an `ADMIN RELOAD` statement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AdminReloadKind {
-    /// `ADMIN RELOAD OPT_RULE_BLACKLIST`
-    OptRuleBlacklist,
-    /// `ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST`
-    ExprPushdownBlacklist,
-    /// `ADMIN RELOAD BINDINGS` and any other target.
-    Other,
-}
-
-/// Operation named by an `ADMIN` command.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AdminOp {
-    /// `ADMIN SET BDR ROLE <role>`
-    SetBdr(String),
-    /// `ADMIN UNSET BDR ROLE`
-    UnsetBdr,
-    /// `ADMIN SHOW BDR ROLE`
-    ShowBdr,
-    /// `ADMIN RECOVER INDEX <table> <index>`: re-add missing index entries.
-    RecoverIndex { table: TableName, index: String },
-    /// `ADMIN CHECK TABLE <table>[, …]`: consistency check (no result rows).
-    CheckTable { tables: Vec<TableName> },
-    /// `ADMIN CHECK INDEX <table> <index> [(lo, hi), …]`: a ranged check
-    /// reports the covered rows.
-    CheckIndex {
-        table: TableName,
-        index: String,
-        ranges: Vec<(i64, i64)>,
-    },
-    /// `ADMIN CHECKSUM TABLE <table>[, …]`.
-    ChecksumTable { tables: Vec<TableName> },
-    /// `ADMIN RELOAD STATS_EXTENDED`: gated by `tidb_enable_extended_stats`.
-    ReloadStatsExtended,
-    /// `ADMIN FLUSH SESSION PLAN_CACHE`: clear this session's plan cache (a
-    /// warning when `tidb_enable_prepared_plan_cache` is off).
-    FlushSessionPlanCache,
-    /// `ADMIN FLUSH GLOBAL PLAN_CACHE`: TiDB only reports the unsupported
-    /// global scope (Error 1105).
-    FlushGlobalPlanCache,
-    /// Any other `ADMIN` command (SUPER-gated no-op until implemented).
-    Other,
-}
 
 /// Explicit per-parse state for the SQL bridge. Rewrite passes that need to
 /// hand extra information to lowering record it here instead of mutating
@@ -316,10 +272,6 @@ fn collect_factor_aliases(factor: &TableFactor, counts: &mut HashMap<String, usi
         _ => {}
     }
 }
-
-/// TiDB's MySQL-compatible syntax error prefix.
-const SYNTAX_ERROR_PREFIX: &str = "You have an error in your SQL syntax; check the manual that \
-     corresponds to your TiDB version for the right syntax to use";
 
 /// Translate a sqlparser failure into the TiDB-shaped syntax error
 /// (`line %d column %d near "%s"`).
@@ -590,25 +542,6 @@ fn tidb_error_after_digit_led_call(sql: &str, found: &str) -> Option<usize> {
     None
 }
 
-fn tidb_syntax_error_at(sql: &str, pos: usize) -> Error {
-    let before = &sql[..pos];
-    let line = before.matches('\n').count() + 1;
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    let token_len = sql[pos..]
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        .count()
-        .max(1);
-    // TiDB's reader resets `Col` to 0 on a newline and then increments for the
-    // newline itself, so every line after the first reports one extra column.
-    let column = pos - line_start + token_len + usize::from(line > 1);
-    let near = &sql[pos..];
-    Error::new(
-        ERR_PARSE_ERROR,
-        format!("{SYNTAX_ERROR_PREFIX} line {line} column {column} near \"{near}\" "),
-    )
-}
-
 pub fn parse_sql(sql: &str) -> Result<Vec<Statement>> {
     let ctx = ParseContext::new();
     parse_sql_with_context(sql, &ctx)
@@ -671,7 +604,9 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     ctx.derived_update_aliases
         .borrow_mut()
         .extend(derived_update_aliases);
-    let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
+    let (rewritten, admin_extra) = rewrite_admin_show_ddl(&rewritten)?;
+    *ctx.pending_admin_op.borrow_mut() = admin_extra.op;
+    ctx.pending_admin_reload.set(admin_extra.reload);
     let (rewritten, prepares) = rewrite_prepare_from_statements(&rewritten);
     let (rewritten, partitions) = extract_create_table_partitions(&rewritten)?;
     let (rewritten, alter_parts) = extract_alter_partitions(&rewritten)?;
@@ -2364,8 +2299,6 @@ fn lower_statement(stmt: &SqlStatement, ctx: &ParseContext) -> Result<Statement>
     }
 }
 
-const SHOW_DDL_JOBS_SCHEMA: &str = "__sealdb_ddl_jobs__";
-
 /// `CURRENT_TIME(-1)` / `NOW(2147483647)` etc: MySQL/TiDB reject a negative or
 /// oversized fractional-precision argument at parse time (1064 / 1426).
 fn validate_temporal_precision_calls(sql: &str) -> Result<()> {
@@ -2622,264 +2555,6 @@ fn split_rename_index_marker(encoded: &str) -> Result<(String, String)> {
         .split_once(RENAME_INDEX_SEP)
         .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "malformed RENAME INDEX marker"))?;
     Ok((old_name.to_string(), new_name.to_string()))
-}
-
-fn rewrite_admin_show_ddl(sql: &str, ctx: &ParseContext) -> Result<String> {
-    ctx.pending_admin_op.borrow_mut().take();
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 24);
-    let mut i = 0;
-    'stmt: while i < bytes.len() {
-        if keyword_at(bytes, i, "ADMIN") && at_statement_start(bytes, i) {
-            let after_admin = skip_ws(bytes, i + "ADMIN".len());
-            // `ADMIN CLEANUP TABLE LOCK <tables>` needs its table list, which
-            // the misc allowlist extractor lowers; leave it for that pass
-            // instead of the SUPER-only `DO 0` fallback below.
-            if keyword_at(bytes, after_admin, "CLEANUP") {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                continue;
-            }
-            // `ADMIN SET|UNSET BDR ROLE <role>`: record the operation and emit
-            // `DO 0`; the session checks SUPER and applies it.
-            let mut bdr = None;
-            if keyword_at(bytes, after_admin, "SET") {
-                let after_op = skip_ws(bytes, after_admin + "SET".len());
-                if keyword_at(bytes, after_op, "BDR") {
-                    let after_bdr = skip_ws(bytes, after_op + "BDR".len());
-                    if keyword_at(bytes, after_bdr, "ROLE") {
-                        let role_start = skip_ws(bytes, after_bdr + "ROLE".len());
-                        if let Ok((role, end)) = parse_quoted_or_ident(bytes, role_start) {
-                            if !role.eq_ignore_ascii_case("primary")
-                                && !role.eq_ignore_ascii_case("secondary")
-                            {
-                                return Err(tidb_syntax_error_at(sql, role_start));
-                            }
-                            bdr = Some((AdminOp::SetBdr(role), end));
-                        }
-                    }
-                }
-            } else if keyword_at(bytes, after_admin, "UNSET") {
-                let after_op = skip_ws(bytes, after_admin + "UNSET".len());
-                if keyword_at(bytes, after_op, "BDR") {
-                    let after_bdr = skip_ws(bytes, after_op + "BDR".len());
-                    if keyword_at(bytes, after_bdr, "ROLE") {
-                        bdr = Some((AdminOp::UnsetBdr, after_bdr + "ROLE".len()));
-                    }
-                }
-            }
-            if let Some((op, mut j)) = bdr {
-                while j < bytes.len() && bytes[j] != b';' {
-                    j += 1;
-                }
-                *ctx.pending_admin_op.borrow_mut() = Some(op);
-                out.push_str("DO 0");
-                i = j;
-                continue;
-            }
-            // `ADMIN FLUSH SESSION|GLOBAL PLAN_CACHE`: record the scope and
-            // emit `DO 0`; the session flushes (or errors for GLOBAL).
-            if keyword_at(bytes, after_admin, "FLUSH") {
-                let after_flush = skip_ws(bytes, after_admin + "FLUSH".len());
-                let (op, mut j) = if keyword_at(bytes, after_flush, "SESSION") {
-                    (
-                        Some(AdminOp::FlushSessionPlanCache),
-                        after_flush + "SESSION".len(),
-                    )
-                } else if keyword_at(bytes, after_flush, "GLOBAL") {
-                    (
-                        Some(AdminOp::FlushGlobalPlanCache),
-                        after_flush + "GLOBAL".len(),
-                    )
-                } else {
-                    (None, after_flush)
-                };
-                if let Some(op) = op {
-                    while j < bytes.len() && bytes[j] != b';' {
-                        j += 1;
-                    }
-                    *ctx.pending_admin_op.borrow_mut() = Some(op);
-                    out.push_str("DO 0");
-                    i = j;
-                    continue;
-                }
-            }
-            if keyword_at(bytes, after_admin, "CHECK") {
-                let after_check = skip_ws(bytes, after_admin + "CHECK".len());
-                // `ADMIN CHECK TABLE t[, …]`
-                if keyword_at(bytes, after_check, "TABLE")
-                    && let Ok((tables, after_tables)) =
-                        parse_table_name_list(bytes, skip_ws(bytes, after_check + "TABLE".len()))
-                {
-                    *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::CheckTable { tables });
-                    out.push_str("DO 0");
-                    let mut j = after_tables;
-                    while j < bytes.len() && bytes[j] != b';' {
-                        j += 1;
-                    }
-                    i = j;
-                    continue 'stmt;
-                }
-                // `ADMIN CHECK INDEX t idx [(lo, hi), …]`
-                if keyword_at(bytes, after_check, "INDEX")
-                    && let Ok((table, after_table)) =
-                        parse_table_name(bytes, skip_ws(bytes, after_check + "INDEX".len()))
-                    && let Ok((index, after_index)) =
-                        parse_quoted_or_ident(bytes, skip_ws(bytes, after_table))
-                    && !index.is_empty()
-                {
-                    let (ranges, after_ranges) = parse_handle_ranges(bytes, after_index);
-                    *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::CheckIndex {
-                        table,
-                        index,
-                        ranges,
-                    });
-                    out.push_str("DO 0");
-                    let mut j = after_ranges;
-                    while j < bytes.len() && bytes[j] != b';' {
-                        j += 1;
-                    }
-                    i = j;
-                    continue 'stmt;
-                }
-            }
-            if keyword_at(bytes, after_admin, "CHECKSUM") {
-                let after_checksum = skip_ws(bytes, after_admin + "CHECKSUM".len());
-                if keyword_at(bytes, after_checksum, "TABLE")
-                    && let Ok((tables, after_tables)) =
-                        parse_table_name_list(bytes, skip_ws(bytes, after_checksum + "TABLE".len()))
-                {
-                    *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::ChecksumTable { tables });
-                    out.push_str("DO 0");
-                    let mut j = after_tables;
-                    while j < bytes.len() && bytes[j] != b';' {
-                        j += 1;
-                    }
-                    i = j;
-                    continue 'stmt;
-                }
-            }
-            if keyword_at(bytes, after_admin, "RECOVER") {
-                // `ADMIN RECOVER INDEX <table> <index>`: record the target so
-                // the session can re-add missing index entries.
-                let after_recover = skip_ws(bytes, after_admin + "RECOVER".len());
-                if keyword_at(bytes, after_recover, "INDEX")
-                    && let Ok((table, after_table)) =
-                        parse_table_name(bytes, after_recover + "INDEX".len())
-                    && let Ok((index, after_index)) =
-                        parse_quoted_or_ident(bytes, skip_ws(bytes, after_table))
-                    && !index.is_empty()
-                {
-                    let mut j = after_index;
-                    while j < bytes.len() && bytes[j] != b';' {
-                        j += 1;
-                    }
-                    *ctx.pending_admin_op.borrow_mut() =
-                        Some(AdminOp::RecoverIndex { table, index });
-                    out.push_str("DO 0");
-                    i = j;
-                    continue;
-                }
-            }
-            if keyword_at(bytes, after_admin, "RELOAD") {
-                // `ADMIN RELOAD [OPT_RULE_BLACKLIST|EXPR_PUSHDOWN_BLACKLIST|BINDINGS]`:
-                // the blacklist tables are read into the Domain cache when the
-                // statement names one, so record the target and emit `DO 0`.
-                let mut j = after_admin + "RELOAD".len();
-                let mut kind = AdminReloadKind::Other;
-                let after_reload = skip_ws(bytes, j);
-                if keyword_at(bytes, after_reload, "STATS_EXTENDED") {
-                    let mut j = after_reload + "STATS_EXTENDED".len();
-                    while j < bytes.len() && bytes[j] != b';' {
-                        j += 1;
-                    }
-                    *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::ReloadStatsExtended);
-                    out.push_str("DO 0");
-                    i = j;
-                    continue;
-                }
-                for (keyword, target) in [
-                    ("OPT_RULE_BLACKLIST", AdminReloadKind::OptRuleBlacklist),
-                    (
-                        "EXPR_PUSHDOWN_BLACKLIST",
-                        AdminReloadKind::ExprPushdownBlacklist,
-                    ),
-                ] {
-                    if keyword_at(bytes, after_reload, keyword) {
-                        kind = target;
-                        j = after_reload + keyword.len();
-                        break;
-                    }
-                }
-                while j < bytes.len() && bytes[j] != b';' {
-                    j += 1;
-                }
-                ctx.pending_admin_reload.set(Some(kind));
-                *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::Other);
-                out.push_str("DO 0");
-                i = j;
-                continue;
-            }
-            if keyword_at(bytes, after_admin, "SHOW") {
-                let after_show = skip_ws(bytes, after_admin + "SHOW".len());
-                if keyword_at(bytes, after_show, "BDR") {
-                    let after_bdr = skip_ws(bytes, after_show + "BDR".len());
-                    if keyword_at(bytes, after_bdr, "ROLE") {
-                        let mut j = after_bdr + "ROLE".len();
-                        while j < bytes.len() && bytes[j] != b';' {
-                            j += 1;
-                        }
-                        *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::ShowBdr);
-                        out.push_str("DO 0");
-                        i = j;
-                        continue;
-                    }
-                }
-                if keyword_at(bytes, after_show, "DDL") {
-                    let after_ddl = skip_ws(bytes, after_show + "DDL".len());
-                    if keyword_at(bytes, after_ddl, "JOBS") {
-                        let after_jobs = after_ddl + "JOBS".len();
-                        let next = skip_ws(bytes, after_jobs);
-                        let mut num_end = next;
-                        if next > after_jobs {
-                            while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
-                                num_end += 1;
-                            }
-                        }
-                        out.push_str("SHOW TABLES FROM `");
-                        out.push_str(SHOW_DDL_JOBS_SCHEMA);
-                        out.push('`');
-                        let mut end;
-                        if num_end > next {
-                            out.push_str(" LIKE '");
-                            out.push_str(&sql[next..num_end]);
-                            out.push('\'');
-                            end = num_end;
-                        } else {
-                            end = after_jobs;
-                        }
-                        while end < bytes.len() && bytes[end] != b';' {
-                            end += 1;
-                        }
-                        i = end;
-                        continue;
-                    }
-                }
-            }
-            // Any other `ADMIN` command: only SUPER-gating is modeled today.
-            let mut j = after_admin;
-            while j < bytes.len() && bytes[j] != b';' {
-                j += 1;
-            }
-            *ctx.pending_admin_op.borrow_mut() = Some(AdminOp::Other);
-            out.push_str("DO 0");
-            i = j;
-            continue;
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    Ok(out)
 }
 
 fn decode_show_ddl_jobs(show: &mut ShowStmt) {
@@ -3675,34 +3350,6 @@ fn decode_marker_part(s: &str) -> String {
         }
     }
     out
-}
-
-fn parse_quoted_or_ident(bytes: &[u8], i: usize) -> Result<(String, usize)> {
-    if i >= bytes.len() {
-        return Err(Error::new(ERR_PARSE_ERROR, "missing user identity"));
-    }
-    let quote = bytes[i];
-    if quote == b'\'' || quote == b'"' || quote == b'`' {
-        let mut j = i + 1;
-        while j < bytes.len() && bytes[j] != quote {
-            j += 1;
-        }
-        if j >= bytes.len() {
-            return Err(Error::new(ERR_PARSE_ERROR, "unclosed user identity"));
-        }
-        return Ok((
-            String::from_utf8_lossy(&bytes[i + 1..j]).into_owned(),
-            j + 1,
-        ));
-    }
-    let mut j = i;
-    while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
-        j += 1;
-    }
-    if j == i {
-        return Err(Error::new(ERR_PARSE_ERROR, "missing user identity"));
-    }
-    Ok((String::from_utf8_lossy(&bytes[i..j]).into_owned(), j))
 }
 
 fn lower_analyze(analyze: &sqlparser::ast::Analyze) -> Result<Statement> {
@@ -4821,14 +4468,6 @@ fn reject_dot_numeric_alias_trailing(sql: &str) -> Result<()> {
 /// Whether `i` is the first token of a statement (only whitespace after the
 /// previous `;`), so qualified identifiers like `db.admin` are not mistaken
 /// for an `ADMIN` command.
-fn at_statement_start(bytes: &[u8], i: usize) -> bool {
-    let mut j = i;
-    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
-        j -= 1;
-    }
-    j == 0 || bytes[j - 1] == b';'
-}
-
 fn keyword_at(bytes: &[u8], i: usize, keyword: &str) -> bool {
     let end = i + keyword.len();
     if end > bytes.len() {
@@ -6051,51 +5690,6 @@ fn parse_table_name_list(bytes: &[u8], mut i: usize) -> Result<(Vec<TableName>, 
         break;
     }
     Ok((tables, i))
-}
-
-/// Parse the `[(lo, hi), …]` handle ranges of `ADMIN CHECK INDEX <t> <idx>`.
-/// TiDB treats each range as half-open `[lo, hi)` over the row handle.
-fn parse_handle_ranges(bytes: &[u8], i: usize) -> (Vec<(i64, i64)>, usize) {
-    fn number(bytes: &[u8], mut i: usize) -> Option<(i64, usize)> {
-        i = skip_ws(bytes, i);
-        let start = i;
-        if i < bytes.len() && (bytes[i] == b'-' || bytes[i] == b'+') {
-            i += 1;
-        }
-        let digits = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == digits {
-            return None;
-        }
-        let text = std::str::from_utf8(&bytes[start..i]).ok()?;
-        Some((text.parse().ok()?, i))
-    }
-    let mut ranges = Vec::new();
-    let mut j = skip_ws(bytes, i);
-    while j < bytes.len() && bytes[j] == b'(' {
-        let Some((lo, after_lo)) = number(bytes, j + 1) else {
-            break;
-        };
-        let after_lo = skip_ws(bytes, after_lo);
-        if after_lo >= bytes.len() || bytes[after_lo] != b',' {
-            break;
-        }
-        let Some((hi, after_hi)) = number(bytes, after_lo + 1) else {
-            break;
-        };
-        let after_hi = skip_ws(bytes, after_hi);
-        if after_hi >= bytes.len() || bytes[after_hi] != b')' {
-            break;
-        }
-        ranges.push((lo, hi));
-        j = skip_ws(bytes, after_hi + 1);
-        if j < bytes.len() && bytes[j] == b',' {
-            j = skip_ws(bytes, j + 1);
-        }
-    }
-    (ranges, j)
 }
 
 fn parse_alter_database(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)> {
@@ -18171,6 +17765,146 @@ mod token_normalization_tests {
         };
         assert!(update.join.is_some());
         assert_eq!(update.derived_tables, vec!["d".to_string()]);
+    }
+
+    #[test]
+    fn admin_statements_normalize_at_token_level() {
+        let ctx = ParseContext::new();
+        let stmts = parse_sql_with_context("admin check table db.t, t2", &ctx).unwrap();
+        assert_eq!(stmts.len(), 1);
+        assert!(matches!(stmts[0], Statement::Do(_)));
+        assert_eq!(
+            ctx.take_admin_op(),
+            Some(AdminOp::CheckTable {
+                tables: vec![
+                    TableName::new(Some("db".to_string()), "t"),
+                    TableName::new(None, "t2"),
+                ],
+            })
+        );
+
+        let ctx = ParseContext::new();
+        let stmts =
+            parse_sql_with_context("admin check index `db`.`t` `idx` (1, 2), (-3, 4)", &ctx)
+                .unwrap();
+        assert!(matches!(stmts[0], Statement::Do(_)));
+        assert_eq!(
+            ctx.take_admin_op(),
+            Some(AdminOp::CheckIndex {
+                table: TableName::new(Some("db".to_string()), "t"),
+                index: "idx".to_string(),
+                ranges: vec![(1, 2), (-3, 4)],
+            })
+        );
+
+        let ctx = ParseContext::new();
+        let stmts = parse_sql_with_context("admin checksum table db.t, t2", &ctx).unwrap();
+        assert!(matches!(stmts[0], Statement::Do(_)));
+        assert_eq!(
+            ctx.take_admin_op(),
+            Some(AdminOp::ChecksumTable {
+                tables: vec![
+                    TableName::new(Some("db".to_string()), "t"),
+                    TableName::new(None, "t2"),
+                ],
+            })
+        );
+
+        let ctx = ParseContext::new();
+        parse_sql_with_context("admin recover index t idx", &ctx).unwrap();
+        assert_eq!(
+            ctx.take_admin_op(),
+            Some(AdminOp::RecoverIndex {
+                table: TableName::new(None, "t"),
+                index: "idx".to_string(),
+            })
+        );
+
+        let ctx = ParseContext::new();
+        parse_sql_with_context("admin set bdr role primary", &ctx).unwrap();
+        assert_eq!(
+            ctx.take_admin_op(),
+            Some(AdminOp::SetBdr("primary".to_string()))
+        );
+        let ctx = ParseContext::new();
+        parse_sql_with_context("admin unset bdr role", &ctx).unwrap();
+        assert_eq!(ctx.take_admin_op(), Some(AdminOp::UnsetBdr));
+        let ctx = ParseContext::new();
+        parse_sql_with_context("admin show bdr role", &ctx).unwrap();
+        assert_eq!(ctx.take_admin_op(), Some(AdminOp::ShowBdr));
+        let err = parse_sql("admin set bdr role leader").unwrap_err();
+        assert_eq!(err.code, ERR_PARSE_ERROR);
+
+        let ctx = ParseContext::new();
+        parse_sql_with_context("admin flush session plan_cache", &ctx).unwrap();
+        assert_eq!(ctx.take_admin_op(), Some(AdminOp::FlushSessionPlanCache));
+        let ctx = ParseContext::new();
+        parse_sql_with_context("admin flush global plan_cache", &ctx).unwrap();
+        assert_eq!(ctx.take_admin_op(), Some(AdminOp::FlushGlobalPlanCache));
+
+        let ctx = ParseContext::new();
+        parse_sql_with_context("admin reload stats_extended", &ctx).unwrap();
+        assert_eq!(ctx.take_admin_op(), Some(AdminOp::ReloadStatsExtended));
+        assert_eq!(ctx.take_admin_reload(), None);
+        let ctx = ParseContext::new();
+        parse_sql_with_context("admin reload opt_rule_blacklist", &ctx).unwrap();
+        assert_eq!(ctx.take_admin_op(), Some(AdminOp::Other));
+        assert_eq!(
+            ctx.take_admin_reload(),
+            Some(AdminReloadKind::OptRuleBlacklist)
+        );
+        let ctx = ParseContext::new();
+        parse_sql_with_context("admin reload bindings", &ctx).unwrap();
+        assert_eq!(ctx.take_admin_op(), Some(AdminOp::Other));
+        assert_eq!(ctx.take_admin_reload(), Some(AdminReloadKind::Other));
+
+        for (sql, column) in [
+            ("admin show ddl jobs", None),
+            ("admin show ddl jobs 10", Some("10")),
+        ] {
+            let ctx = ParseContext::new();
+            let stmts = parse_sql_with_context(sql, &ctx).unwrap();
+            assert_eq!(stmts.len(), 1);
+            let Statement::Show(show) = &stmts[0] else {
+                panic!("expected SHOW for {sql}");
+            };
+            assert_eq!(show.kind, ShowStmtKind::DdlJobs);
+            assert_eq!(show.column.as_deref(), column);
+            assert_eq!(ctx.take_admin_op(), None);
+        }
+
+        // Other ADMIN forms stay SUPER-gated no-ops; `ADMIN CLEANUP TABLE LOCK`
+        // is still lowered by the misc allowlist pass.
+        let ctx = ParseContext::new();
+        let stmts = parse_sql_with_context("admin show ddl job queries 10", &ctx).unwrap();
+        assert!(matches!(stmts[0], Statement::Do(_)));
+        assert_eq!(ctx.take_admin_op(), Some(AdminOp::Other));
+        let ctx = ParseContext::new();
+        let stmts = parse_sql_with_context("admin cleanup table lock t", &ctx).unwrap();
+        assert!(matches!(stmts[0], Statement::CleanupTableLock(_)));
+        assert_eq!(ctx.take_admin_op(), None);
+
+        // String literals and comments are not rewritten.
+        let stmts =
+            parse_sql("SELECT 'ADMIN CHECK TABLE t' /* ADMIN FLUSH SESSION PLAN_CACHE */").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"ADMIN CHECK TABLE t".to_vec()));
+
+        // Multi-statement batches keep semicolons and slot alignment.
+        let ctx = ParseContext::new();
+        let stmts =
+            parse_sql_with_context("SELECT 1; ADMIN FLUSH SESSION PLAN_CACHE; SELECT 2", &ctx)
+                .unwrap();
+        assert_eq!(stmts.len(), 3);
+        assert!(matches!(stmts[0], Statement::Select(_)));
+        assert!(matches!(stmts[1], Statement::Do(_)));
+        assert!(matches!(stmts[2], Statement::Select(_)));
+        assert_eq!(ctx.take_admin_op(), Some(AdminOp::FlushSessionPlanCache));
     }
 
     #[test]

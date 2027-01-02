@@ -18,7 +18,7 @@ use crate::ast::CheckDef;
 use crate::ast::ExplainFormat;
 use crate::ast::RequireClause;
 use crate::ast::Statement as SealdbStatement;
-use crate::ast::ddl::{SequenceOptionSet, TtlInfo};
+use crate::ast::ddl::{SequenceOptionSet, TableName, TtlInfo};
 use crate::ast::dml::CteMaterialize;
 use crate::ast::internal;
 use crate::ast::misc::{
@@ -626,6 +626,8 @@ fn normalize_backslash_null_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithS
 }
 
 pub(crate) const SHOW_ENGINES_SCHEMA: &str = "__sealdb_show_engines__";
+/// Marker schema for `ADMIN SHOW DDL JOBS` (rewritten to `SHOW TABLES`).
+pub(crate) const SHOW_DDL_JOBS_SCHEMA: &str = "__sealdb_ddl_jobs__";
 pub(crate) const SHOW_MASTER_STATUS_SCHEMA: &str = "__sealdb_show_master_status__";
 pub(crate) const SHOW_PRIVILEGES_SCHEMA: &str = "__sealdb_show_privileges__";
 pub(crate) const LOCK_OF_MARKER: &str = "__sealdb_lock_of__";
@@ -8926,6 +8928,447 @@ pub(crate) fn normalize_ttl_expr(raw: &str) -> String {
         }
     }
     parts.join(" ")
+}
+
+/// TiDB's MySQL-compatible syntax error prefix.
+pub(crate) const SYNTAX_ERROR_PREFIX: &str = "You have an error in your SQL syntax; check the manual that \
+     corresponds to your TiDB version for the right syntax to use";
+
+pub(crate) fn tidb_syntax_error_at(sql: &str, pos: usize) -> Error {
+    let before = &sql[..pos];
+    let line = before.matches('\n').count() + 1;
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let token_len = sql[pos..]
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count()
+        .max(1);
+    // TiDB's reader resets `Col` to 0 on a newline and then increments for the
+    // newline itself, so every line after the first reports one extra column.
+    let column = pos - line_start + token_len + usize::from(line > 1);
+    let near = &sql[pos..];
+    Error::new(
+        ERR_PARSE_ERROR,
+        format!("{SYNTAX_ERROR_PREFIX} line {line} column {column} near \"{near}\" "),
+    )
+}
+
+/// Target of an `ADMIN RELOAD` statement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdminReloadKind {
+    /// `ADMIN RELOAD OPT_RULE_BLACKLIST`
+    OptRuleBlacklist,
+    /// `ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST`
+    ExprPushdownBlacklist,
+    /// `ADMIN RELOAD BINDINGS` and any other target.
+    Other,
+}
+
+/// Operation named by an `ADMIN` command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdminOp {
+    /// `ADMIN SET BDR ROLE <role>`
+    SetBdr(String),
+    /// `ADMIN UNSET BDR ROLE`
+    UnsetBdr,
+    /// `ADMIN SHOW BDR ROLE`
+    ShowBdr,
+    /// `ADMIN RECOVER INDEX <table> <index>`: re-add missing index entries.
+    RecoverIndex { table: TableName, index: String },
+    /// `ADMIN CHECK TABLE <table>[, …]`: consistency check (no result rows).
+    CheckTable { tables: Vec<TableName> },
+    /// `ADMIN CHECK INDEX <table> <index> [(lo, hi), …]`: a ranged check
+    /// reports the covered rows.
+    CheckIndex {
+        table: TableName,
+        index: String,
+        ranges: Vec<(i64, i64)>,
+    },
+    /// `ADMIN CHECKSUM TABLE <table>[, …]`.
+    ChecksumTable { tables: Vec<TableName> },
+    /// `ADMIN RELOAD STATS_EXTENDED`: gated by `tidb_enable_extended_stats`.
+    ReloadStatsExtended,
+    /// `ADMIN FLUSH SESSION PLAN_CACHE`: clear this session's plan cache (a
+    /// warning when `tidb_enable_prepared_plan_cache` is off).
+    FlushSessionPlanCache,
+    /// `ADMIN FLUSH GLOBAL PLAN_CACHE`: TiDB only reports the unsupported
+    /// global scope (Error 1105).
+    FlushGlobalPlanCache,
+    /// Any other `ADMIN` command (SUPER-gated no-op until implemented).
+    Other,
+}
+
+/// Side effects recorded by the statement-level `ADMIN` normalization.
+pub(crate) struct AdminDdlExtra {
+    /// Operation named by the last rewritten `ADMIN` command.
+    pub(crate) op: Option<AdminOp>,
+    /// Target of the last rewritten `ADMIN RELOAD` command.
+    pub(crate) reload: Option<AdminReloadKind>,
+}
+
+fn admin_keyword_at(tokens: &[TokenWithSpan], index: usize, expected: &str) -> bool {
+    tokens
+        .get(index)
+        .is_some_and(|token| token_is_unquoted_word(&token.token, expected))
+}
+
+fn parse_admin_table_name(tokens: &[TokenWithSpan], start: usize) -> Option<(TableName, usize)> {
+    let first_idx = next_non_trivia_token(tokens, start);
+    let first = tokens
+        .get(first_idx)
+        .and_then(|token| ident_token_value(&token.token))?;
+    if first.is_empty() {
+        return None;
+    }
+    let after_first = next_non_trivia_token(tokens, first_idx + 1);
+    if matches!(
+        tokens.get(after_first).map(|token| &token.token),
+        Some(Token::Period)
+    ) {
+        let second_idx = next_non_trivia_token(tokens, after_first + 1);
+        let second = tokens
+            .get(second_idx)
+            .and_then(|token| ident_token_value(&token.token))?;
+        if second.is_empty() {
+            return None;
+        }
+        return Some((TableName::new(Some(first), second), second_idx + 1));
+    }
+    Some((TableName::new(None, first), first_idx + 1))
+}
+
+fn parse_admin_table_name_list(tokens: &[TokenWithSpan], start: usize) -> Option<Vec<TableName>> {
+    let (first, mut end) = parse_admin_table_name(tokens, start)?;
+    let mut tables = vec![first];
+    loop {
+        let next = next_non_trivia_token(tokens, end);
+        if !matches!(
+            tokens.get(next).map(|token| &token.token),
+            Some(Token::Comma)
+        ) {
+            return Some(tables);
+        }
+        let (table, after) = parse_admin_table_name(tokens, next + 1)?;
+        tables.push(table);
+        end = after;
+    }
+}
+
+fn parse_admin_ident_token(tokens: &[TokenWithSpan], start: usize) -> Option<(String, usize)> {
+    let idx = next_non_trivia_token(tokens, start);
+    let value = tokens
+        .get(idx)
+        .and_then(|token| ident_token_value(&token.token))?;
+    (!value.is_empty()).then_some((value, idx + 1))
+}
+
+fn parse_admin_range_number(tokens: &[TokenWithSpan], start: usize) -> Option<(i64, usize)> {
+    let mut idx = next_non_trivia_token(tokens, start);
+    let negative = match tokens.get(idx).map(|token| &token.token) {
+        Some(Token::Plus) => {
+            idx = next_non_trivia_token(tokens, idx + 1);
+            false
+        }
+        Some(Token::Minus) => {
+            idx = next_non_trivia_token(tokens, idx + 1);
+            true
+        }
+        _ => false,
+    };
+    let Token::Number(value, _) = &tokens.get(idx)?.token else {
+        return None;
+    };
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let text = if negative {
+        format!("-{value}")
+    } else {
+        value.clone()
+    };
+    let number = text.parse::<i64>().ok()?;
+    Some((number, idx + 1))
+}
+
+fn parse_admin_handle_ranges(tokens: &[TokenWithSpan], start: usize) -> Vec<(i64, i64)> {
+    let mut ranges = Vec::new();
+    let mut pos = next_non_trivia_token(tokens, start);
+    while matches!(
+        tokens.get(pos).map(|token| &token.token),
+        Some(Token::LParen)
+    ) {
+        let Some((lo, after_lo)) = parse_admin_range_number(tokens, pos + 1) else {
+            break;
+        };
+        let comma = next_non_trivia_token(tokens, after_lo);
+        if !matches!(
+            tokens.get(comma).map(|token| &token.token),
+            Some(Token::Comma)
+        ) {
+            break;
+        }
+        let Some((hi, after_hi)) = parse_admin_range_number(tokens, comma + 1) else {
+            break;
+        };
+        let rparen = next_non_trivia_token(tokens, after_hi);
+        if !matches!(
+            tokens.get(rparen).map(|token| &token.token),
+            Some(Token::RParen)
+        ) {
+            break;
+        }
+        ranges.push((lo, hi));
+        pos = next_non_trivia_token(tokens, rparen + 1);
+        if matches!(
+            tokens.get(pos).map(|token| &token.token),
+            Some(Token::Comma)
+        ) {
+            pos = next_non_trivia_token(tokens, pos + 1);
+        }
+    }
+    ranges
+}
+
+/// `ADMIN SHOW DDL JOBS [n]` row limit: only read when whitespace separates
+/// `JOBS` from the digits (`JOBS10` is a single word and not a limit).
+fn admin_show_ddl_jobs_limit(tokens: &[TokenWithSpan], start: usize) -> Option<String> {
+    if !tokens
+        .get(start)
+        .is_some_and(|token| matches!(token.token, Token::Whitespace(_)))
+    {
+        return None;
+    }
+    let idx = next_non_trivia_token(tokens, start + 1);
+    match tokens.get(idx).map(|token| &token.token) {
+        Some(Token::Number(value, _)) if value.bytes().all(|b| b.is_ascii_digit()) => {
+            Some(value.clone())
+        }
+        _ => None,
+    }
+}
+
+/// Rewrite statement-initial TiDB `ADMIN …` commands to `DO 0` (or the
+/// `SHOW TABLES` marker form for `ADMIN SHOW DDL JOBS`) on a tokenized view of
+/// `sql` and return the operation for the session to apply.
+///
+/// `ADMIN CLEANUP TABLE LOCK` is left untouched: the misc allowlist pass lowers
+/// it because it needs the table list.
+pub(crate) fn rewrite_admin_show_ddl(sql: &str) -> Result<(String, AdminDdlExtra), Error> {
+    let mut extra = AdminDdlExtra {
+        op: None,
+        reload: None,
+    };
+    if !sql_contains_ignore_case(sql, "admin") {
+        return Ok((sql.to_string(), extra));
+    }
+    let dialect = TiDBDialect::new();
+    let Ok(tokens) = Tokenizer::new(&dialect, sql)
+        .with_unescape(true)
+        .tokenize_with_location()
+    else {
+        return Ok((sql.to_string(), extra));
+    };
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if !at_statement_start {
+            i += 1;
+            continue;
+        }
+        at_statement_start = false;
+        if !token_is_unquoted_word(&token.token, "ADMIN") {
+            i += 1;
+            continue;
+        }
+        let stmt_end = tokens[i + 1..]
+            .iter()
+            .position(|t| matches!(t.token, Token::SemiColon))
+            .map_or(tokens.len(), |rel| i + 1 + rel);
+        let after_admin = next_non_trivia_token(&tokens, i + 1);
+        // `ADMIN CLEANUP TABLE LOCK <tables>` is lowered by the misc allowlist
+        // pass, which needs the table list.
+        if admin_keyword_at(&tokens, after_admin, "CLEANUP") {
+            i = stmt_end.max(i + 1);
+            continue;
+        }
+        let replacement: String = if admin_keyword_at(&tokens, after_admin, "SET")
+            || admin_keyword_at(&tokens, after_admin, "UNSET")
+        {
+            let after_op = next_non_trivia_token(&tokens, after_admin + 1);
+            let mut bdr: Option<AdminOp> = None;
+            if admin_keyword_at(&tokens, after_admin, "SET") {
+                if admin_keyword_at(&tokens, after_op, "BDR") {
+                    let after_bdr = next_non_trivia_token(&tokens, after_op + 1);
+                    if admin_keyword_at(&tokens, after_bdr, "ROLE") {
+                        let role_idx = next_non_trivia_token(&tokens, after_bdr + 1);
+                        if let Some(role) = tokens
+                            .get(role_idx)
+                            .and_then(|token| ident_token_value(&token.token))
+                        {
+                            if !role.eq_ignore_ascii_case("primary")
+                                && !role.eq_ignore_ascii_case("secondary")
+                            {
+                                let role_start = tokens
+                                    .get(role_idx)
+                                    .and_then(|token| location_byte_offset(sql, token.span.start))
+                                    .unwrap_or(sql.len());
+                                return Err(tidb_syntax_error_at(sql, role_start));
+                            }
+                            bdr = Some(AdminOp::SetBdr(role));
+                        }
+                    }
+                }
+            } else if admin_keyword_at(&tokens, after_op, "BDR")
+                && admin_keyword_at(
+                    &tokens,
+                    next_non_trivia_token(&tokens, after_op + 1),
+                    "ROLE",
+                )
+            {
+                bdr = Some(AdminOp::UnsetBdr);
+            }
+            extra.op = Some(bdr.unwrap_or(AdminOp::Other));
+            "DO 0".to_string()
+        } else if admin_keyword_at(&tokens, after_admin, "FLUSH") {
+            let after_flush = next_non_trivia_token(&tokens, after_admin + 1);
+            extra.op = Some(if admin_keyword_at(&tokens, after_flush, "SESSION") {
+                AdminOp::FlushSessionPlanCache
+            } else if admin_keyword_at(&tokens, after_flush, "GLOBAL") {
+                AdminOp::FlushGlobalPlanCache
+            } else {
+                AdminOp::Other
+            });
+            "DO 0".to_string()
+        } else if admin_keyword_at(&tokens, after_admin, "CHECK") {
+            let after_check = next_non_trivia_token(&tokens, after_admin + 1);
+            let mut op: Option<AdminOp> = None;
+            if admin_keyword_at(&tokens, after_check, "TABLE")
+                && let Some(tables) = parse_admin_table_name_list(&tokens, after_check + 1)
+            {
+                op = Some(AdminOp::CheckTable { tables });
+            }
+            if op.is_none()
+                && admin_keyword_at(&tokens, after_check, "INDEX")
+                && let Some((table, after_table)) = parse_admin_table_name(&tokens, after_check + 1)
+                && let Some((index, after_index)) = parse_admin_ident_token(&tokens, after_table)
+            {
+                let ranges = parse_admin_handle_ranges(&tokens, after_index);
+                op = Some(AdminOp::CheckIndex {
+                    table,
+                    index,
+                    ranges,
+                });
+            }
+            extra.op = Some(op.unwrap_or(AdminOp::Other));
+            "DO 0".to_string()
+        } else if admin_keyword_at(&tokens, after_admin, "CHECKSUM") {
+            let after_checksum = next_non_trivia_token(&tokens, after_admin + 1);
+            let mut op: Option<AdminOp> = None;
+            if admin_keyword_at(&tokens, after_checksum, "TABLE")
+                && let Some(tables) = parse_admin_table_name_list(&tokens, after_checksum + 1)
+            {
+                op = Some(AdminOp::ChecksumTable { tables });
+            }
+            extra.op = Some(op.unwrap_or(AdminOp::Other));
+            "DO 0".to_string()
+        } else if admin_keyword_at(&tokens, after_admin, "RECOVER") {
+            let after_recover = next_non_trivia_token(&tokens, after_admin + 1);
+            let mut op = AdminOp::Other;
+            if admin_keyword_at(&tokens, after_recover, "INDEX")
+                && let Some((table, after_table)) =
+                    parse_admin_table_name(&tokens, after_recover + 1)
+                && let Some((index, _)) = parse_admin_ident_token(&tokens, after_table)
+            {
+                op = AdminOp::RecoverIndex { table, index };
+            }
+            extra.op = Some(op);
+            "DO 0".to_string()
+        } else if admin_keyword_at(&tokens, after_admin, "RELOAD") {
+            let after_reload = next_non_trivia_token(&tokens, after_admin + 1);
+            if admin_keyword_at(&tokens, after_reload, "STATS_EXTENDED") {
+                extra.op = Some(AdminOp::ReloadStatsExtended);
+            } else {
+                let kind = if admin_keyword_at(&tokens, after_reload, "OPT_RULE_BLACKLIST") {
+                    AdminReloadKind::OptRuleBlacklist
+                } else if admin_keyword_at(&tokens, after_reload, "EXPR_PUSHDOWN_BLACKLIST") {
+                    AdminReloadKind::ExprPushdownBlacklist
+                } else {
+                    AdminReloadKind::Other
+                };
+                extra.reload = Some(kind);
+                extra.op = Some(AdminOp::Other);
+            }
+            "DO 0".to_string()
+        } else if admin_keyword_at(&tokens, after_admin, "SHOW") {
+            let after_show = next_non_trivia_token(&tokens, after_admin + 1);
+            let show_bdr = admin_keyword_at(&tokens, after_show, "BDR")
+                && admin_keyword_at(
+                    &tokens,
+                    next_non_trivia_token(&tokens, after_show + 1),
+                    "ROLE",
+                );
+            let show_ddl_jobs = admin_keyword_at(&tokens, after_show, "DDL")
+                && admin_keyword_at(
+                    &tokens,
+                    next_non_trivia_token(&tokens, after_show + 1),
+                    "JOBS",
+                );
+            if show_bdr {
+                extra.op = Some(AdminOp::ShowBdr);
+                "DO 0".to_string()
+            } else if show_ddl_jobs {
+                let jobs_idx = next_non_trivia_token(&tokens, after_show + 1);
+                let mut show_sql = format!("SHOW TABLES FROM `{SHOW_DDL_JOBS_SCHEMA}`");
+                if let Some(limit) = admin_show_ddl_jobs_limit(&tokens, jobs_idx + 1) {
+                    show_sql.push_str(&format!(" LIKE '{limit}'"));
+                }
+                show_sql
+            } else {
+                extra.op = Some(AdminOp::Other);
+                "DO 0".to_string()
+            }
+        } else {
+            extra.op = Some(AdminOp::Other);
+            "DO 0".to_string()
+        };
+        let end_offset = if stmt_end < tokens.len() {
+            location_byte_offset(sql, tokens[stmt_end].span.start)
+        } else {
+            Some(sql.len())
+        };
+        if let (Some(start_offset), Some(end_offset)) =
+            (location_byte_offset(sql, token.span.start), end_offset)
+        {
+            replacements.push((start_offset, end_offset, replacement));
+        }
+        i = stmt_end.max(i + 1);
+    }
+    if replacements.is_empty() {
+        return Ok((sql.to_string(), extra));
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    for (start, end, replacement) in replacements {
+        if start < last || end > sql.len() || start > end {
+            continue;
+        }
+        out.push_str(&sql[last..start]);
+        out.push_str(&replacement);
+        last = end;
+    }
+    out.push_str(&sql[last..]);
+    Ok((out, extra))
 }
 
 /// Per-`ANALYZE TABLE` side-channel data: `(indexes, tables, columns,
