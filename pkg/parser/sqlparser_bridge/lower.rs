@@ -9,9 +9,9 @@ use super::dialect::{
     SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
     SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA,
     SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, SUPPORTED_CIPHERS, SequenceDdlExtra,
-    cast_charset_type, dialect, parse_sql_statements, rewrite_binding_ddl,
-    rewrite_grant_auth_suffix, rewrite_prepare_from_statements, rewrite_role_grants,
-    starts_statement, valid_x509_name,
+    cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements, rewrite_binding_ddl,
+    rewrite_create_table_ttl, rewrite_grant_auth_suffix, rewrite_prepare_from_statements,
+    rewrite_role_grants, starts_statement, valid_x509_name,
 };
 pub use super::dialect::{BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -19,7 +19,7 @@ use crate::ast::ddl::{
     ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt, CreateTableStmt,
     CreateViewStmt, DropDatabaseStmt, DropIndexStmt, DropSequenceStmt, DropTableStmt,
     ForeignKeyDef, GeneratedColumn, IndexDef, IndexPart, IndexUpdate, ListInEntry, ListLiteral,
-    PartitionDef, PartitionOption, PartitionType, TableName, TruncateTableStmt, TtlInfo,
+    PartitionDef, PartitionOption, PartitionType, TableName, TruncateTableStmt,
 };
 use crate::ast::dml::{
     Assignment, ByItem, CommonTableExpression, CteMaterialize, DeleteStmt, InsertStmt, Join,
@@ -267,8 +267,8 @@ use sealdb_errno::{
     ERR_OPERAND_COLUMNS, ERR_PARSE_ERROR, ERR_PRIMARY_KEY_ON_EXPR_COLUMN,
     ERR_TABLE_MUST_HAVE_COLUMNS, ERR_TABLE_OPTION_INSERT_METHOD_UNSUPPORTED,
     ERR_TABLE_OPTION_UNION_UNSUPPORTED, ERR_TOO_BIG_PRECISION, ERR_TTL_MULTI_SCHEMA_CHANGE,
-    ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE, ERR_UNKNOWN_CHARACTER_SET, ERR_UNKNOWN_ERROR,
-    ERR_UNKNOWN_FUNCTION, ERR_UNSUPPORTED, ERR_UNSUPPORTED_DDL_OPERATION, Error, Result,
+    ERR_UNKNOWN_CHARACTER_SET, ERR_UNKNOWN_ERROR, ERR_UNKNOWN_FUNCTION, ERR_UNSUPPORTED,
+    ERR_UNSUPPORTED_DDL_OPERATION, Error, Result,
 };
 use sealdb_types::{Datum, parse_date_literal, parse_time_literal, parse_timestamp_literal};
 use sqlparser::ast::{
@@ -667,7 +667,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = strip_tidb_create_table_options(sql, ctx)?;
     // Extract TiDB `TTL = expr` before the composite-interval rewrite below so
     // the stored TTL expression keeps its original unit spelling.
-    let (rewritten, ttls) = extract_create_table_ttl(&rewritten)?;
+    let (rewritten, ttls) = rewrite_create_table_ttl(&rewritten)?;
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
     let (rewritten, prepares) = rewrite_prepare_from_statements(&rewritten);
@@ -8375,120 +8375,6 @@ fn parse_add_partition_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<V
     Ok(defs)
 }
 
-/// Rewritten SQL plus the `TTL` option extracted from each CREATE TABLE.
-type CreateTableOptions = (String, Vec<Option<TtlInfo>>);
-
-/// Strip `TTL = expr` / `TTL_ENABLE = …` / `TTL_JOB_INTERVAL = …` table
-/// options so sqlparser / PARTITION extract see a clean CREATE TABLE (...).
-/// One slot per CREATE TABLE. Repeated options keep the last value (TiDB
-/// semantics).
-fn extract_create_table_ttl(sql: &str) -> Result<CreateTableOptions> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut ttls = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "CREATE") {
-            let mut p = skip_ws(bytes, i + "CREATE".len());
-            if keyword_at(bytes, p, "GLOBAL") {
-                p = skip_ws(bytes, p + "GLOBAL".len());
-            }
-            let mut temporary = false;
-            if keyword_at(bytes, p, "TEMPORARY") {
-                temporary = true;
-                p = skip_ws(bytes, p + "TEMPORARY".len());
-            }
-            if keyword_at(bytes, p, "TABLE") {
-                let after_table = skip_ws(bytes, p + "TABLE".len());
-                let after_name = skip_ws(bytes, skip_create_table_name(bytes, after_table));
-                if after_name < bytes.len()
-                    && bytes[after_name] == b'('
-                    && let Some(close) = matching_paren(bytes, after_name)
-                {
-                    out.push_str(&sql[i..close + 1]);
-                    let mut ttl: Option<TtlInfo> = None;
-                    let mut enable: Option<bool> = None;
-                    let mut interval: Option<String> = None;
-                    let mut j = close + 1;
-                    while j < bytes.len() {
-                        if bytes[j].is_ascii_whitespace() {
-                            out.push(bytes[j] as char);
-                            j += 1;
-                            continue;
-                        }
-                        if bytes[j] == b';' {
-                            break;
-                        }
-                        if keyword_at(bytes, j, "TTL_ENABLE")
-                            || keyword_at(bytes, j, "TTL_JOB_INTERVAL")
-                        {
-                            let is_enable = keyword_at(bytes, j, "TTL_ENABLE");
-                            let kw_len = if is_enable {
-                                "TTL_ENABLE".len()
-                            } else {
-                                "TTL_JOB_INTERVAL".len()
-                            };
-                            let after = skip_ws(bytes, j + kw_len);
-                            if after < bytes.len() && bytes[after] == b'=' {
-                                let value_start = skip_ws(bytes, after + 1);
-                                let (value, next) = read_ttl_option_value(sql, bytes, value_start);
-                                if is_enable {
-                                    enable = Some(value.eq_ignore_ascii_case("on") || value == "1");
-                                } else {
-                                    interval = Some(value);
-                                }
-                                j = next;
-                                continue;
-                            }
-                        }
-                        if keyword_at(bytes, j, "TTL") {
-                            let after = skip_ws(bytes, j + "TTL".len());
-                            if after < bytes.len() && bytes[after] == b'=' {
-                                let expr_start = skip_ws(bytes, after + 1);
-                                let expr_end = scan_ttl_expr_end(bytes, expr_start);
-                                let raw = sql[expr_start..expr_end].trim();
-                                ttl = Some(TtlInfo::new(normalize_ttl_expr(raw)));
-                                j = skip_ws(bytes, expr_end);
-                                continue;
-                            }
-                        }
-                        j = copy_sql_token(&mut out, sql, bytes, j);
-                    }
-                    if ttl.is_none() && (enable.is_some() || interval.is_some()) {
-                        let name = if enable.is_some() {
-                            "TTL_ENABLE"
-                        } else {
-                            "TTL_JOB_INTERVAL"
-                        };
-                        return Err(Error::new(
-                            ERR_TTL_NO_CONFIG,
-                            format!("Cannot set {name} on a table without TTL config"),
-                        ));
-                    }
-                    if let Some(mut ttl) = ttl {
-                        if temporary {
-                            return Err(Error::new(
-                                ERR_TTL_TEMPORARY_TABLE,
-                                "Set TTL for temporary table is not allowed",
-                            ));
-                        }
-                        ttl.enable = enable.unwrap_or(true);
-                        ttl.job_interval = interval.unwrap_or_else(|| "1h".to_string());
-                        ttls.push(Some(ttl));
-                    } else {
-                        ttls.push(None);
-                    }
-                    i = j;
-                    continue;
-                }
-            }
-        }
-        out.push(sql[i..].chars().next().unwrap());
-        i += sql[i..].chars().next().unwrap().len_utf8();
-    }
-    Ok((out, ttls))
-}
-
 /// Value of `TTL_ENABLE = …` / `TTL_JOB_INTERVAL = …`: a quoted literal or a
 /// bare word. Returns the value and the position right after it.
 fn read_ttl_option_value(sql: &str, bytes: &[u8], start: usize) -> (String, usize) {
@@ -8515,37 +8401,6 @@ fn read_ttl_option_value(sql: &str, bytes: &[u8], start: usize) -> (String, usiz
         }
         (sql[start..end].to_string(), end)
     }
-}
-
-/// Copy one SQL token (quoted literal, backticked name, word run or single
-/// character) starting at `i`. Whitespace is copied by the caller so options
-/// stay separated.
-fn copy_sql_token(out: &mut String, sql: &str, bytes: &[u8], i: usize) -> usize {
-    if matches!(bytes[i], b'\'' | b'"' | b'`') {
-        let quote = bytes[i];
-        out.push(quote as char);
-        let mut j = i + 1;
-        while j < bytes.len() {
-            let ch = sql[j..].chars().next().expect("sql index in bounds");
-            j += ch.len_utf8();
-            out.push(ch);
-            if ch as u8 == quote {
-                break;
-            }
-        }
-        return j;
-    }
-    if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$' {
-        let mut j = i;
-        while j < bytes.len()
-            && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'$'))
-        {
-            out.push(bytes[j] as char);
-            j += 1;
-        }
-        return j;
-    }
-    push_sql_char(out, sql, i)
 }
 
 /// End of `TTL = <expr>`: stop before PARTITION / ENGINE / CHARSET / `;`.
@@ -8592,53 +8447,6 @@ fn scan_ttl_expr_end(bytes: &[u8], start: usize) -> usize {
         i = rest + 1;
     }
     bytes.len()
-}
-
-fn normalize_ttl_expr(raw: &str) -> String {
-    // `created_time + interval 1 hour` → `` `created_time` + INTERVAL 1 HOUR ``
-    let units = [
-        "INTERVAL",
-        "YEAR_MONTH",
-        "DAY_HOUR",
-        "DAY_MINUTE",
-        "DAY_SECOND",
-        "HOUR_MINUTE",
-        "HOUR_SECOND",
-        "MINUTE_SECOND",
-        "MICROSECOND",
-        "HOUR",
-        "DAY",
-        "MINUTE",
-        "SECOND",
-        "WEEK",
-        "MONTH",
-        "QUARTER",
-        "YEAR",
-        "+",
-    ];
-    let mut parts = Vec::new();
-    for tok in raw.split_whitespace() {
-        let upper = tok.to_ascii_uppercase();
-        if units.contains(&upper.as_str()) {
-            parts.push(upper);
-        } else if !tok.is_empty()
-            && tok.chars().all(|c| c.is_ascii_digit() || c == '.')
-            && tok.chars().any(|c| c.is_ascii_digit())
-        {
-            parts.push(tok.to_string());
-        } else if tok.len() >= 2
-            && let Some(quote) = tok.chars().next()
-            && (quote == '\'' || quote == '"')
-            && tok.ends_with(quote)
-        {
-            let inner = &tok[1..tok.len() - quote.len_utf8()];
-            parts.push(format!("_utf8mb4'{inner}'"));
-        } else {
-            let bare = tok.trim_matches('`');
-            parts.push(format!("`{bare}`"));
-        }
-    }
-    parts.join(" ")
 }
 
 fn extract_create_table_partitions(sql: &str) -> Result<(String, Vec<Option<PartitionOption>>)> {
@@ -19102,6 +18910,84 @@ mod token_normalization_tests {
         // malformed; missing users still report unsupported.
         assert!(parse_sql("GRANT r1 TO").is_err());
         assert!(parse_sql("SET DEFAULT ROLE r1 TO").is_err());
+    }
+
+    #[test]
+    fn create_table_ttl_rewrites_at_token_level() {
+        let stmts = parse_sql(
+            "CREATE TABLE t1 (id int); \
+             CREATE TABLE t2 (created_at datetime) TTL = `created_at` + INTERVAL 5 DAY; \
+             CREATE TABLE t3 (created_at datetime) TTL_ENABLE = 'ON' TTL = `created_at` + INTERVAL 1 DAY TTL_ENABLE = 'OFF' TTL_JOB_INTERVAL = '1d'; \
+             CREATE TABLE t4 (created_at datetime) TTL = created_at + INTERVAL 1 HOUR ENGINE=InnoDB; \
+             CREATE TABLE t5 (id int) TTL = id + INTERVAL 2 DAY TTL = `id` + INTERVAL 3 HOUR; \
+             SELECT 'CREATE TABLE x (a int) TTL_ENABLE = ON'",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 6);
+
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert!(create.ttl.is_none());
+
+        let Statement::CreateTable(create) = &stmts[1] else {
+            panic!("expected CREATE TABLE");
+        };
+        let ttl = create.ttl.as_ref().expect("ttl");
+        assert_eq!(ttl.expr, "`created_at` + INTERVAL 5 DAY");
+        assert!(ttl.enable);
+        assert_eq!(ttl.job_interval, "1h");
+
+        let Statement::CreateTable(create) = &stmts[2] else {
+            panic!("expected CREATE TABLE");
+        };
+        let ttl = create.ttl.as_ref().expect("ttl");
+        assert_eq!(ttl.expr, "`created_at` + INTERVAL 1 DAY");
+        assert!(!ttl.enable);
+        assert_eq!(ttl.job_interval, "1d");
+
+        let Statement::CreateTable(create) = &stmts[3] else {
+            panic!("expected CREATE TABLE");
+        };
+        let ttl = create.ttl.as_ref().expect("ttl");
+        assert_eq!(ttl.expr, "`created_at` + INTERVAL 1 HOUR");
+        assert!(ttl.enable);
+
+        let Statement::CreateTable(create) = &stmts[4] else {
+            panic!("expected CREATE TABLE");
+        };
+        let ttl = create.ttl.as_ref().expect("ttl");
+        assert_eq!(ttl.expr, "`id` + INTERVAL 3 HOUR");
+
+        let Statement::Select(select) = &stmts[5] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"CREATE TABLE x (a int) TTL_ENABLE = ON".to_vec())
+        );
+
+        let err = parse_sql("CREATE TABLE t (id int) TTL_ENABLE = 'ON'").unwrap_err();
+        assert_eq!(err.code, sealdb_errno::ERR_TTL_NO_CONFIG);
+        assert_eq!(
+            err.message,
+            "Cannot set TTL_ENABLE on a table without TTL config"
+        );
+        let err = parse_sql("CREATE TABLE t (id int) TTL_JOB_INTERVAL = '1h'").unwrap_err();
+        assert_eq!(err.code, sealdb_errno::ERR_TTL_NO_CONFIG);
+        assert_eq!(
+            err.message,
+            "Cannot set TTL_JOB_INTERVAL on a table without TTL config"
+        );
+        let err = parse_sql(
+            "CREATE TEMPORARY TABLE t (created_at datetime) TTL = created_at + INTERVAL 1 DAY",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, sealdb_errno::ERR_TTL_TEMPORARY_TABLE);
+        assert_eq!(err.message, "Set TTL for temporary table is not allowed");
     }
 
     #[test]

@@ -18,14 +18,14 @@ use crate::ast::CheckDef;
 use crate::ast::ExplainFormat;
 use crate::ast::RequireClause;
 use crate::ast::Statement as SealdbStatement;
-use crate::ast::ddl::SequenceOptionSet;
+use crate::ast::ddl::{SequenceOptionSet, TtlInfo};
 use crate::ast::dml::CteMaterialize;
 use crate::ast::internal;
 use crate::ast::misc::{
     GrantLevel, GrantLevelType, GrantRoleStmt, GrantStmt, PrivElem, PrivilegeType, RevokeRoleStmt,
     RevokeStmt, SetDefaultRoleStmt, SetRoleKind, UserIdentity,
 };
-use sealdb_errno::{ERR_PARSE_ERROR, Error};
+use sealdb_errno::{ERR_PARSE_ERROR, ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE, Error};
 
 /// TiDB-facing dialect. sqlparser's MySQL dialect is the starting point;
 /// extra TiDB syntax is handled by dialect hooks + lowering.
@@ -7742,6 +7742,299 @@ pub(crate) fn rewrite_role_grants(sql: &str) -> Result<(String, Vec<RoleGrantExt
     }
     out.push_str(&sql[last..]);
     Ok((out, extras))
+}
+
+fn create_table_is_temporary_tokens(tokens: &[TokenWithSpan], create: usize) -> bool {
+    let mut i = next_non_trivia_token(tokens, create + 1);
+    if tokens
+        .get(i)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "GLOBAL"))
+    {
+        i = next_non_trivia_token(tokens, i + 1);
+    }
+    tokens
+        .get(i)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "TEMPORARY"))
+}
+
+fn token_range_source_text_trimmed(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    first: usize,
+    last: usize,
+) -> Option<String> {
+    let start = location_byte_offset(sql, tokens.get(first)?.span.start)?;
+    let end = location_byte_offset(sql, tokens.get(last)?.span.end)?;
+    if start >= end {
+        return None;
+    }
+    let text = sql.get(start..end)?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+fn ttl_option_value_tokens(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    start: usize,
+    stmt_end: usize,
+) -> (String, Option<usize>, usize) {
+    let idx = next_non_trivia_token(tokens, start);
+    if idx >= stmt_end || matches!(tokens[idx].token, Token::SemiColon | Token::Comma) {
+        return (String::new(), None, idx);
+    }
+    match &tokens[idx].token {
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => {
+            (value.clone(), Some(idx), idx + 1)
+        }
+        _ => {
+            let mut end = idx;
+            while end < stmt_end
+                && !matches!(
+                    tokens[end].token,
+                    Token::Whitespace(_) | Token::Comma | Token::SemiColon
+                )
+            {
+                end += 1;
+            }
+            let raw =
+                token_range_source_text_trimmed(sql, tokens, idx, end - 1).unwrap_or_default();
+            (raw, Some(end - 1), end)
+        }
+    }
+}
+
+fn ttl_expr_boundary_tokens(tokens: &[TokenWithSpan], index: usize) -> bool {
+    for keyword in [
+        "PARTITION",
+        "ENGINE",
+        "DEFAULT",
+        "CHARSET",
+        "COLLATE",
+        "COMMENT",
+        "TTL_ENABLE",
+        "TTL_JOB_INTERVAL",
+    ] {
+        if tokens
+            .get(index)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, keyword))
+        {
+            return true;
+        }
+    }
+    if tokens
+        .get(index)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "TTL"))
+    {
+        let next = next_non_trivia_token(tokens, index + 1);
+        if matches!(tokens.get(next).map(|t| &t.token), Some(Token::Eq)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Strip TiDB `TTL = expr` / `TTL_ENABLE = …` / `TTL_JOB_INTERVAL = …` table
+/// options from CREATE TABLE and record the TTL per CREATE TABLE. Repeated
+/// options keep the last value (TiDB semantics).
+pub(crate) fn rewrite_create_table_ttl(sql: &str) -> Result<(String, Vec<Option<TtlInfo>>), Error> {
+    if !sql_contains_ignore_case(sql, "create") {
+        return Ok((sql.to_string(), Vec::new()));
+    }
+    let dialect = TiDBDialect::new();
+    let Ok(tokens) = Tokenizer::new(&dialect, sql)
+        .with_unescape(true)
+        .tokenize_with_location()
+    else {
+        return Ok((sql.to_string(), Vec::new()));
+    };
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut ttls: Vec<Option<TtlInfo>> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "CREATE")
+                && let Some(open) = create_table_affinity_open(&tokens, i)
+                && let Some(close) = matching_token_paren(&tokens, open)
+            {
+                let temporary = create_table_is_temporary_tokens(&tokens, i);
+                let stmt_end = tokens[close + 1..]
+                    .iter()
+                    .position(|t| matches!(t.token, Token::SemiColon))
+                    .map_or(tokens.len(), |rel| close + 1 + rel);
+                let mut ttl: Option<TtlInfo> = None;
+                let mut enable: Option<bool> = None;
+                let mut interval: Option<String> = None;
+                let mut j = next_non_trivia_token(&tokens, close + 1);
+                while j < stmt_end {
+                    let is_enable = token_is_unquoted_word(&tokens[j].token, "TTL_ENABLE");
+                    let is_interval = token_is_unquoted_word(&tokens[j].token, "TTL_JOB_INTERVAL");
+                    if is_enable || is_interval {
+                        let eq = next_non_trivia_token(&tokens, j + 1);
+                        if matches!(tokens.get(eq).map(|t| &t.token), Some(Token::Eq)) {
+                            let value_start = next_non_trivia_token(&tokens, eq + 1);
+                            let (value, last, next) =
+                                ttl_option_value_tokens(sql, &tokens, value_start, stmt_end);
+                            let last = last.unwrap_or(eq);
+                            if let (Some(start_offset), Some(end_offset)) = (
+                                location_byte_offset(sql, tokens[j].span.start),
+                                location_byte_offset(sql, tokens[last].span.end),
+                            ) {
+                                replacements.push((start_offset, end_offset, String::new()));
+                            }
+                            if is_enable {
+                                enable = Some(value.eq_ignore_ascii_case("on") || value == "1");
+                            } else {
+                                interval = Some(value);
+                            }
+                            j = next_non_trivia_token(&tokens, next);
+                            continue;
+                        }
+                    } else if token_is_unquoted_word(&tokens[j].token, "TTL") {
+                        let eq = next_non_trivia_token(&tokens, j + 1);
+                        if matches!(tokens.get(eq).map(|t| &t.token), Some(Token::Eq)) {
+                            let expr_start = next_non_trivia_token(&tokens, eq + 1);
+                            let mut end = expr_start;
+                            let mut last_expr: Option<usize> = None;
+                            while end < stmt_end {
+                                match &tokens[end].token {
+                                    Token::Whitespace(_) => {
+                                        end += 1;
+                                        continue;
+                                    }
+                                    Token::Comma | Token::SemiColon => break,
+                                    _ if ttl_expr_boundary_tokens(&tokens, end) => break,
+                                    _ => {
+                                        last_expr = Some(end);
+                                        end += 1;
+                                    }
+                                }
+                            }
+                            let raw = match last_expr {
+                                Some(last) => {
+                                    let first = next_non_trivia_token(&tokens, expr_start);
+                                    token_range_source_text_trimmed(sql, &tokens, first, last)
+                                        .unwrap_or_default()
+                                }
+                                None => String::new(),
+                            };
+                            ttl = Some(TtlInfo::new(normalize_ttl_expr(&raw)));
+                            let last = last_expr.unwrap_or(eq);
+                            if let (Some(start_offset), Some(end_offset)) = (
+                                location_byte_offset(sql, tokens[j].span.start),
+                                location_byte_offset(sql, tokens[last].span.end),
+                            ) {
+                                replacements.push((start_offset, end_offset, String::new()));
+                            }
+                            j = next_non_trivia_token(&tokens, end);
+                            continue;
+                        }
+                    }
+                    j = next_non_trivia_token(&tokens, j + 1);
+                }
+                if ttl.is_none() && (enable.is_some() || interval.is_some()) {
+                    let name = if enable.is_some() {
+                        "TTL_ENABLE"
+                    } else {
+                        "TTL_JOB_INTERVAL"
+                    };
+                    return Err(Error::new(
+                        ERR_TTL_NO_CONFIG,
+                        format!("Cannot set {name} on a table without TTL config"),
+                    ));
+                }
+                if let Some(mut ttl) = ttl {
+                    if temporary {
+                        return Err(Error::new(
+                            ERR_TTL_TEMPORARY_TABLE,
+                            "Set TTL for temporary table is not allowed",
+                        ));
+                    }
+                    ttl.enable = enable.unwrap_or(true);
+                    ttl.job_interval = interval.unwrap_or_else(|| "1h".to_string());
+                    ttls.push(Some(ttl));
+                } else {
+                    ttls.push(None);
+                }
+                i = stmt_end.max(i + 1);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if replacements.is_empty() {
+        return Ok((sql.to_string(), ttls));
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    for (start, end, replacement) in replacements {
+        if start < last || end > sql.len() || start > end {
+            continue;
+        }
+        out.push_str(&sql[last..start]);
+        out.push_str(&replacement);
+        last = end;
+    }
+    out.push_str(&sql[last..]);
+    Ok((out, ttls))
+}
+
+pub(crate) fn normalize_ttl_expr(raw: &str) -> String {
+    // `created_time + interval 1 hour` → `` `created_time` + INTERVAL 1 HOUR ``
+    let units = [
+        "INTERVAL",
+        "YEAR_MONTH",
+        "DAY_HOUR",
+        "DAY_MINUTE",
+        "DAY_SECOND",
+        "HOUR_MINUTE",
+        "HOUR_SECOND",
+        "MINUTE_SECOND",
+        "MICROSECOND",
+        "HOUR",
+        "DAY",
+        "MINUTE",
+        "SECOND",
+        "WEEK",
+        "MONTH",
+        "QUARTER",
+        "YEAR",
+        "+",
+    ];
+    let mut parts = Vec::new();
+    for tok in raw.split_whitespace() {
+        let upper = tok.to_ascii_uppercase();
+        if units.contains(&upper.as_str()) {
+            parts.push(upper);
+        } else if !tok.is_empty()
+            && tok.chars().all(|c| c.is_ascii_digit() || c == '.')
+            && tok.chars().any(|c| c.is_ascii_digit())
+        {
+            parts.push(tok.to_string());
+        } else if tok.len() >= 2
+            && let Some(quote) = tok.chars().next()
+            && (quote == '\'' || quote == '"')
+            && tok.ends_with(quote)
+        {
+            let inner = &tok[1..tok.len() - quote.len_utf8()];
+            parts.push(format!("_utf8mb4'{inner}'"));
+        } else {
+            let bare = tok.trim_matches('`');
+            parts.push(format!("`{bare}`"));
+        }
+    }
+    parts.join(" ")
 }
 
 /// Per-`ANALYZE TABLE` side-channel data: `(indexes, tables, columns,
