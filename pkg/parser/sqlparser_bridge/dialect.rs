@@ -18,7 +18,10 @@ use crate::ast::CheckDef;
 use crate::ast::ExplainFormat;
 use crate::ast::RequireClause;
 use crate::ast::Statement as SealdbStatement;
-use crate::ast::ddl::{AlterDatabaseStmt, SequenceOptionSet, TableName, TtlInfo};
+use crate::ast::ddl::{
+    AlterDatabaseStmt, AlterTableSpec, IndexUpdate, PartitionDef, PartitionOption,
+    SequenceOptionSet, TableName, TtlInfo,
+};
 use crate::ast::dml::CteMaterialize;
 use crate::ast::internal;
 use crate::ast::misc::{
@@ -9154,6 +9157,901 @@ fn admin_show_ddl_jobs_limit(tokens: &[TokenWithSpan], start: usize) -> Option<S
         }
         _ => None,
     }
+}
+
+/// Operation captured from one `ALTER TABLE` partition/table-option spec.
+#[derive(Clone, Debug)]
+pub(crate) enum AlterPartOp {
+    Add {
+        defs: Vec<PartitionDef>,
+        count: Option<u64>,
+    },
+    Repartition {
+        option: PartitionOption,
+        update_indexes: Vec<IndexUpdate>,
+    },
+    Drop {
+        if_exists: bool,
+        names: Vec<String>,
+    },
+    Exchange {
+        partition: String,
+        table: TableName,
+    },
+    Options(Vec<(String, String)>),
+    /// `TTL = …` / `TTL_ENABLE = …` / `TTL_JOB_INTERVAL = …` / `REMOVE TTL`.
+    Ttl(AlterTableSpec),
+    /// `[PARTITION p] ATTRIBUTES [=] '<key=value>'` / `DEFAULT`.
+    Attributes {
+        partition: Option<String>,
+        attributes: Option<String>,
+    },
+    /// `[PARTITION p] PLACEMENT POLICY [=] name|DEFAULT`.
+    PlacementPolicy {
+        partition: Option<String>,
+        policy: Option<String>,
+    },
+    /// CHECK/OPTIMIZE/REPAIR/REBUILD/IMPORT/DISCARD PARTITION → DDL 8200.
+    Unsupported(String),
+    /// `FIRST PARTITION LESS THAN (bound)`.
+    FirstPartition(String),
+    /// `LAST PARTITION LESS THAN (bound)`.
+    LastPartition(String),
+    /// `MERGE FIRST PARTITION LESS THAN (bound)`.
+    MergeFirstPartition(String),
+    /// `SPLIT MAXVALUE PARTITION LESS THAN (bound)`.
+    SplitMaxvaluePartition(String),
+    /// `REMOVE PARTITIONING`.
+    RemovePartitioning,
+    /// `REORGANIZE PARTITION … INTO (…)`.
+    ReorganizePartition {
+        names: Vec<String>,
+        defs: Vec<PartitionDef>,
+    },
+    /// `COALESCE PARTITION n`.
+    CoalescePartition(u64),
+    /// `TRUNCATE PARTITION p0, p1`.
+    TruncatePartition(Vec<String>),
+    /// `CACHE` / `NOCACHE` (sqlparser has no cached-table grammar).
+    Cache(bool),
+    /// `CONVERT TO CHARACTER SET <charset> [COLLATE <collation>]`.
+    ConvertCharset {
+        charset: String,
+        collate: Option<String>,
+    },
+    /// `[WITH|WITHOUT] VALIDATION` (accepted, then warned as 8200).
+    Validation {
+        with: bool,
+    },
+    /// `ORDER BY <cols>` — a no-op in TiDB (with a warning when the table has
+    /// a clustered index); sqlparser has no grammar for it.
+    OrderBy,
+    /// `ANALYZE PARTITION p0, p1` — accepted by TiDB as a no-op.
+    AnalyzePartition(Vec<String>),
+}
+
+/// Replace MySQL `/*!NNNNN … */` comment delimiters and version prefix with
+/// same-length spaces so the tokenizer yields inner tokens at their real
+/// source offsets while the returned text still slices the original SQL.
+fn mask_mysql_version_comments(sql: &str) -> String {
+    if !sql.contains("/*!") {
+        return sql.to_string();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = bytes.to_vec();
+    let mask = |out: &mut Vec<u8>, idx: usize| {
+        if out[idx] != b'\n' && out[idx] != b'\r' {
+            out[idx] = b' ';
+        }
+    };
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        match bytes[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                i += 1;
+                while i < len {
+                    if bytes[i] == b'\\' && q != b'`' {
+                        i = (i + 2).min(len);
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        if i + 1 < len && bytes[i + 1] == q {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'#' => {
+                i += 1;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                if i + 2 < len && bytes[i + 2] == b'!' {
+                    mask(&mut out, i);
+                    mask(&mut out, i + 1);
+                    let mut j = i + 2;
+                    mask(&mut out, j);
+                    j += 1;
+                    while j < len && bytes[j].is_ascii_digit() {
+                        mask(&mut out, j);
+                        j += 1;
+                    }
+                    let mut k = j;
+                    while k + 1 < len && !(bytes[k] == b'*' && bytes[k + 1] == b'/') {
+                        k += 1;
+                    }
+                    if k + 1 < len {
+                        mask(&mut out, k);
+                        mask(&mut out, k + 1);
+                        i = k + 2;
+                    } else {
+                        i = len;
+                    }
+                } else {
+                    let mut k = i + 2;
+                    while k + 1 < len && !(bytes[k] == b'*' && bytes[k + 1] == b'/') {
+                        k += 1;
+                    }
+                    i = if k + 1 < len { k + 2 } else { len };
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| sql.to_string())
+}
+
+fn tokenize_partition_sql(sql: &str) -> Option<Vec<TokenWithSpan>> {
+    let masked = mask_mysql_version_comments(sql);
+    let dialect = TiDBDialect::new();
+    Tokenizer::new(&dialect, &masked)
+        .with_unescape(true)
+        .tokenize_with_location()
+        .ok()
+}
+
+fn partition_token_start(sql: &str, tokens: &[TokenWithSpan], index: usize) -> Option<usize> {
+    location_byte_offset(sql, tokens.get(index)?.span.start)
+}
+
+fn partition_token_end(sql: &str, tokens: &[TokenWithSpan], index: usize) -> Option<usize> {
+    location_byte_offset(sql, tokens.get(index)?.span.end)
+}
+
+fn partition_skip_ws_bytes(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn partition_word_at(tokens: &[TokenWithSpan], index: usize, stop: usize, expected: &str) -> bool {
+    index < stop
+        && tokens
+            .get(index)
+            .is_some_and(|token| token_is_unquoted_word(&token.token, expected))
+}
+
+/// Identifier value at `index` in the same shape as the byte-level
+/// `read_ident` helper (word, quoted identifier/string, or bare digits).
+fn partition_ident_token(
+    tokens: &[TokenWithSpan],
+    index: usize,
+    stop: usize,
+) -> Option<(String, usize)> {
+    if index >= stop {
+        return None;
+    }
+    let value = match &tokens.get(index)?.token {
+        Token::Word(word) => word.value.clone(),
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => value.clone(),
+        Token::Number(value, false) if value.bytes().all(|b| b.is_ascii_digit()) => value.clone(),
+        _ => return None,
+    };
+    Some((value, index + 1))
+}
+
+fn partition_name_list_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+    stop: usize,
+) -> (Vec<String>, usize) {
+    let mut names = Vec::new();
+    let mut j = next_non_trivia_token(tokens, start);
+    while let Some((name, next)) = partition_ident_token(tokens, j, stop) {
+        if name.is_empty() {
+            break;
+        }
+        names.push(name);
+        j = next_non_trivia_token(tokens, next);
+        if j < stop && matches!(tokens.get(j).map(|t| &t.token), Some(Token::Comma)) {
+            j = next_non_trivia_token(tokens, j + 1);
+            continue;
+        }
+        break;
+    }
+    (names, j)
+}
+
+fn partition_next_nontrivia_offset(sql: &str, tokens: &[TokenWithSpan], from_byte: usize) -> usize {
+    for token in tokens {
+        if matches!(token.token, Token::Whitespace(_)) {
+            continue;
+        }
+        if let Some(start) = location_byte_offset(sql, token.span.start)
+            && start >= from_byte
+        {
+            return start;
+        }
+    }
+    from_byte.min(sql.len())
+}
+
+fn apply_partition_replacements(sql: &str, replacements: &[(usize, usize, String)]) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    for (start, end, replacement) in replacements {
+        if *start < last || *start > *end || *end > sql.len() {
+            continue;
+        }
+        out.push_str(&sql[last..*start]);
+        out.push_str(replacement);
+        last = *end;
+    }
+    out.push_str(&sql[last..]);
+    out
+}
+
+/// Strip TiDB/MySQL `PARTITION BY …` clauses from `CREATE TABLE` statements on
+/// the token stream and return the parsed partition option per CREATE TABLE.
+/// Versioned comments (`/*!50100 PARTITION … */`) are handled as their expanded
+/// token stream while preserving source offsets.
+pub(crate) fn rewrite_create_table_partitions(
+    sql: &str,
+) -> Result<(String, Vec<Option<PartitionOption>>), Error> {
+    if !sql_contains_ignore_case(sql, "create") {
+        return Ok((sql.to_string(), Vec::new()));
+    }
+    let Some(tokens) = tokenize_partition_sql(sql) else {
+        return Ok((sql.to_string(), Vec::new()));
+    };
+    let bytes = sql.as_bytes();
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut partitions: Vec<Option<PartitionOption>> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if !at_statement_start {
+            i += 1;
+            continue;
+        }
+        at_statement_start = false;
+        if !token_is_unquoted_word(&token.token, "CREATE") {
+            i += 1;
+            continue;
+        }
+        let Some(open) = create_table_affinity_open(&tokens, i) else {
+            i += 1;
+            continue;
+        };
+        let Some(close) = matching_token_paren(&tokens, open) else {
+            i += 1;
+            continue;
+        };
+        let stmt_end = tokens[close + 1..]
+            .iter()
+            .position(|t| matches!(t.token, Token::SemiColon))
+            .map_or(tokens.len(), |rel| close + 1 + rel);
+        let mut part_token = None;
+        let mut j = next_non_trivia_token(&tokens, close + 1);
+        let mut depth = 0i32;
+        while j < stmt_end {
+            match &tokens[j].token {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    if depth > 0 {
+                        depth -= 1;
+                    }
+                }
+                _ if depth == 0 && token_is_unquoted_word(&tokens[j].token, "PARTITION") => {
+                    let by = next_non_trivia_token(&tokens, j + 1);
+                    if by < stmt_end && token_is_unquoted_word(&tokens[by].token, "BY") {
+                        part_token = Some((j, by));
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            j = next_non_trivia_token(&tokens, j + 1);
+        }
+        if let Some((part, by)) = part_token {
+            let part_start = partition_token_start(sql, &tokens, part)
+                .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "invalid PARTITION BY position"))?;
+            let by_end = partition_token_end(sql, &tokens, by)
+                .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "invalid PARTITION BY position"))?;
+            let start = partition_skip_ws_bytes(bytes, by_end);
+            let (option, end) = super::lower::parse_partition_by(bytes, start)?;
+            if end < part_start || end > sql.len() {
+                return Err(Error::new(ERR_PARSE_ERROR, "invalid PARTITION BY"));
+            }
+            replacements.push((part_start, end, String::new()));
+            partitions.push(Some(option));
+        } else {
+            partitions.push(None);
+        }
+        i = stmt_end.max(i + 1);
+    }
+    if replacements.is_empty() {
+        return Ok((sql.to_string(), partitions));
+    }
+    Ok((apply_partition_replacements(sql, &replacements), partitions))
+}
+
+fn parse_alter_partition_op(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    body: usize,
+    stmt_end_idx: usize,
+    byte_body: usize,
+    stmt_end_byte: usize,
+) -> Result<Option<(AlterPartOp, usize)>, Error> {
+    let bytes = sql.as_bytes();
+    let tnon = |idx: usize| next_non_trivia_token(tokens, idx);
+
+    // `ALTER TABLE t engine=innodb, ROW_FORMAT=DYNAMIC` — a bare option list
+    // sqlparser has no grammar for; keep the options as ignored specs.
+    if byte_body <= stmt_end_byte
+        && let Some(body_text) = sql.get(byte_body..stmt_end_byte)
+        && let Some(options) = super::lower::parse_alter_table_options(body_text)
+        && !(options.len() == 1 && options[0].0 == "COMMENT" && options[0].1.starts_with('\''))
+    {
+        return Ok(Some((AlterPartOp::Options(options), stmt_end_byte)));
+    }
+
+    // `ALTER TABLE t [WITH|WITHOUT] VALIDATION`.
+    if partition_word_at(tokens, body, stmt_end_idx, "WITH")
+        || partition_word_at(tokens, body, stmt_end_idx, "WITHOUT")
+    {
+        let with = partition_word_at(tokens, body, stmt_end_idx, "WITH");
+        let next = tnon(body + 1);
+        if partition_word_at(tokens, next, stmt_end_idx, "VALIDATION") {
+            return Ok(Some((AlterPartOp::Validation { with }, stmt_end_byte)));
+        }
+    }
+
+    // `ALTER TABLE t ORDER BY <cols>`.
+    if partition_word_at(tokens, body, stmt_end_idx, "ORDER") {
+        let next = tnon(body + 1);
+        if partition_word_at(tokens, next, stmt_end_idx, "BY") {
+            return Ok(Some((AlterPartOp::OrderBy, stmt_end_byte)));
+        }
+    }
+
+    // `ALTER TABLE t [PARTITION p] ATTRIBUTES [=] '<key=value>'|DEFAULT`.
+    let attributes_match = if partition_word_at(tokens, body, stmt_end_idx, "PARTITION") {
+        let after_part = tnon(body + 1);
+        partition_ident_token(tokens, after_part, stmt_end_idx)
+            .and_then(|(name, next)| {
+                let after = tnon(next);
+                (!name.is_empty() && partition_word_at(tokens, after, stmt_end_idx, "ATTRIBUTES"))
+                    .then_some(())
+            })
+            .is_some()
+    } else {
+        partition_word_at(tokens, body, stmt_end_idx, "ATTRIBUTES")
+    };
+    if attributes_match
+        && let Some((partition, attributes, _end)) =
+            super::lower::parse_alter_attributes_spec(bytes, byte_body)?
+    {
+        return Ok(Some((
+            AlterPartOp::Attributes {
+                partition,
+                attributes,
+            },
+            stmt_end_byte,
+        )));
+    }
+
+    // `ALTER TABLE t PARTITION BY ... [UPDATE INDEXES (...)]`.
+    if partition_word_at(tokens, body, stmt_end_idx, "PARTITION") {
+        let after_part = tnon(body + 1);
+        if partition_word_at(tokens, after_part, stmt_end_idx, "BY") {
+            let after_by = partition_token_end(sql, tokens, after_part)
+                .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "invalid PARTITION BY position"))?;
+            let start = partition_skip_ws_bytes(bytes, after_by);
+            let (option, spec_end) = super::lower::parse_partition_by(bytes, start)?;
+            let update_from = partition_next_nontrivia_offset(sql, tokens, spec_end);
+            let (update_indexes, _end) = super::lower::parse_update_indexes(bytes, update_from)?;
+            return Ok(Some((
+                AlterPartOp::Repartition {
+                    option,
+                    update_indexes,
+                },
+                stmt_end_byte,
+            )));
+        }
+    }
+
+    // `ALTER TABLE t ADD PARTITION (...)` / `ADD PARTITION PARTITIONS n`.
+    if partition_word_at(tokens, body, stmt_end_idx, "ADD") {
+        let add_next = tnon(body + 1);
+        if partition_word_at(tokens, add_next, stmt_end_idx, "PARTITION") {
+            let after_part = tnon(add_next + 1);
+            if after_part < stmt_end_idx
+                && matches!(
+                    tokens.get(after_part).map(|t| &t.token),
+                    Some(Token::LParen)
+                )
+            {
+                let open_end = partition_token_end(sql, tokens, after_part)
+                    .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "invalid ADD PARTITION"))?;
+                match matching_token_paren(tokens, after_part) {
+                    Some(close) => {
+                        let close_start = partition_token_start(sql, tokens, close)
+                            .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "invalid ADD PARTITION"))?;
+                        let body_text = sql
+                            .get(open_end..close_start)
+                            .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "invalid ADD PARTITION"))?;
+                        let defs =
+                            super::lower::parse_add_partition_defs(body_text, bytes, open_end)?;
+                        let close_end = partition_token_end(sql, tokens, close)
+                            .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "invalid ADD PARTITION"))?;
+                        let consumed = partition_skip_ws_bytes(bytes, close_end);
+                        return Ok(Some((AlterPartOp::Add { defs, count: None }, consumed)));
+                    }
+                    None => {
+                        // Unbalanced `ADD PARTITION (`: TiDB still fails inside
+                        // the definition list first (e.g. an illegal `DEFAULT`).
+                        let end = stmt_end_byte.min(sql.len());
+                        let body_text = sql
+                            .get(open_end..end)
+                            .ok_or_else(|| Error::new(ERR_PARSE_ERROR, "invalid ADD PARTITION"))?;
+                        super::lower::parse_add_partition_defs(body_text, bytes, open_end)?;
+                        return Err(Error::new(
+                            ERR_PARSE_ERROR,
+                            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near \"ADD PARTITION\"",
+                        ));
+                    }
+                }
+            }
+            if partition_word_at(tokens, after_part, stmt_end_idx, "PARTITIONS") {
+                let after_partitions = partition_token_end(sql, tokens, after_part)
+                    .ok_or_else(|| Error::unsupported("ADD PARTITION PARTITIONS"))?;
+                let num_start = partition_skip_ws_bytes(bytes, after_partitions);
+                let (num, _end) = super::lower::parse_u64_at(bytes, num_start)
+                    .map_err(|_| Error::unsupported("ADD PARTITION PARTITIONS"))?;
+                return Ok(Some((
+                    AlterPartOp::Add {
+                        defs: Vec::new(),
+                        count: Some(num),
+                    },
+                    stmt_end_byte,
+                )));
+            }
+            return Ok(Some((
+                AlterPartOp::Add {
+                    defs: Vec::new(),
+                    count: None,
+                },
+                stmt_end_byte,
+            )));
+        }
+    }
+
+    // `ALTER TABLE t [PARTITION p] PLACEMENT POLICY [=] name|DEFAULT`.
+    {
+        let mut p = body;
+        let mut partition = None;
+        if partition_word_at(tokens, p, stmt_end_idx, "PARTITION") {
+            let after_part = tnon(p + 1);
+            if !partition_word_at(tokens, after_part, stmt_end_idx, "BY")
+                && let Some((name, next)) = partition_ident_token(tokens, after_part, stmt_end_idx)
+                && !name.is_empty()
+            {
+                let next = tnon(next);
+                if partition_word_at(tokens, next, stmt_end_idx, "PLACEMENT") {
+                    partition = Some(name);
+                    p = next;
+                }
+            }
+        }
+        if partition_word_at(tokens, p, stmt_end_idx, "PLACEMENT") {
+            let after_pl = tnon(p + 1);
+            if partition_word_at(tokens, after_pl, stmt_end_idx, "POLICY") {
+                let mut value_idx = tnon(after_pl + 1);
+                if value_idx < stmt_end_idx
+                    && matches!(tokens.get(value_idx).map(|t| &t.token), Some(Token::Eq))
+                {
+                    value_idx = tnon(value_idx + 1);
+                }
+                if value_idx < stmt_end_idx
+                    && let Some(start) = partition_token_start(sql, tokens, value_idx)
+                    && start < bytes.len()
+                {
+                    let (name, _after) = if matches!(bytes[start], b'\'' | b'"') {
+                        super::lower::read_sql_string(bytes, start)?
+                    } else {
+                        super::lower::read_ident(bytes, start)
+                    };
+                    if !name.is_empty() {
+                        let policy = if name.eq_ignore_ascii_case("default") {
+                            None
+                        } else {
+                            Some(name)
+                        };
+                        return Ok(Some((
+                            AlterPartOp::PlacementPolicy { partition, policy },
+                            stmt_end_byte,
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // `ALTER TABLE t DROP PARTITION [IF EXISTS] p0[, p1]`.
+    if partition_word_at(tokens, body, stmt_end_idx, "DROP") {
+        let after_drop = tnon(body + 1);
+        if partition_word_at(tokens, after_drop, stmt_end_idx, "PARTITION") {
+            let mut j = tnon(after_drop + 1);
+            let mut if_exists = false;
+            if partition_word_at(tokens, j, stmt_end_idx, "IF") {
+                let after_if = tnon(j + 1);
+                if partition_word_at(tokens, after_if, stmt_end_idx, "EXISTS") {
+                    j = tnon(after_if + 1);
+                    if_exists = true;
+                }
+            }
+            let (names, next) = partition_name_list_tokens(tokens, j, stmt_end_idx);
+            if names.is_empty() {
+                return Err(Error::unsupported("DROP PARTITION without names"));
+            }
+            let consumed = if next < tokens.len() {
+                partition_token_start(sql, tokens, next).unwrap_or(stmt_end_byte)
+            } else {
+                sql.len()
+            };
+            return Ok(Some((AlterPartOp::Drop { if_exists, names }, consumed)));
+        }
+    }
+
+    // `ALTER TABLE t EXCHANGE PARTITION p WITH TABLE t2`.
+    if partition_word_at(tokens, body, stmt_end_idx, "EXCHANGE") {
+        let after_exchange = tnon(body + 1);
+        if partition_word_at(tokens, after_exchange, stmt_end_idx, "PARTITION") {
+            let mut j = tnon(after_exchange + 1);
+            let Some((partition, next)) = partition_ident_token(tokens, j, stmt_end_idx) else {
+                return Err(Error::unsupported("EXCHANGE PARTITION without name"));
+            };
+            if partition.is_empty() {
+                return Err(Error::unsupported("EXCHANGE PARTITION without name"));
+            }
+            j = tnon(next);
+            if !partition_word_at(tokens, j, stmt_end_idx, "WITH") {
+                return Err(Error::unsupported("EXCHANGE PARTITION WITHOUT WITH"));
+            }
+            j = tnon(j + 1);
+            if !partition_word_at(tokens, j, stmt_end_idx, "TABLE") {
+                return Err(Error::unsupported("EXCHANGE PARTITION without TABLE"));
+            }
+            j = tnon(j + 1);
+            let Some((first, next)) = partition_ident_token(tokens, j, stmt_end_idx) else {
+                return Err(Error::unsupported("EXCHANGE PARTITION without table"));
+            };
+            if first.is_empty() {
+                return Err(Error::unsupported("EXCHANGE PARTITION without table"));
+            }
+            let mut table = TableName::new(None, first);
+            j = tnon(next);
+            if j < stmt_end_idx && matches!(tokens.get(j).map(|t| &t.token), Some(Token::Period)) {
+                let second_idx = tnon(j + 1);
+                let second = partition_ident_token(tokens, second_idx, stmt_end_idx)
+                    .map(|(name, _)| name)
+                    .unwrap_or_default();
+                table = TableName::new(Some(table.name), second);
+            }
+            return Ok(Some((
+                AlterPartOp::Exchange { partition, table },
+                stmt_end_byte,
+            )));
+        }
+    }
+
+    if let Some((spec, _end)) = super::lower::parse_alter_ttl_spec(bytes, sql, byte_body)? {
+        return Ok(Some((AlterPartOp::Ttl(spec), stmt_end_byte)));
+    }
+
+    // `ALTER TABLE t REORGANIZE PARTITION p0, p1 INTO (...)`.
+    if partition_word_at(tokens, body, stmt_end_idx, "REORGANIZE") {
+        let reorg_next = tnon(body + 1);
+        if partition_word_at(tokens, reorg_next, stmt_end_idx, "PARTITION") {
+            let (names, mut j) =
+                partition_name_list_tokens(tokens, tnon(reorg_next + 1), stmt_end_idx);
+            if !partition_word_at(tokens, j, stmt_end_idx, "INTO") {
+                return Err(Error::new(
+                    sealdb_errno::ERR_UNSUPPORTED_DDL_OPERATION,
+                    "Unsupported reorganize partition",
+                ));
+            }
+            j = tnon(j + 1);
+            if j >= stmt_end_idx || !matches!(tokens.get(j).map(|t| &t.token), Some(Token::LParen))
+            {
+                return Err(Error::unsupported("REORGANIZE PARTITION INTO list"));
+            }
+            let close = matching_token_paren(tokens, j)
+                .ok_or_else(|| Error::unsupported("REORGANIZE PARTITION INTO list"))?;
+            let open_end = partition_token_end(sql, tokens, j)
+                .ok_or_else(|| Error::unsupported("REORGANIZE PARTITION INTO list"))?;
+            let close_start = partition_token_start(sql, tokens, close)
+                .ok_or_else(|| Error::unsupported("REORGANIZE PARTITION INTO list"))?;
+            let body_text = sql
+                .get(open_end..close_start)
+                .ok_or_else(|| Error::unsupported("REORGANIZE PARTITION INTO list"))?;
+            let defs = match super::lower::parse_add_partition_defs(body_text, bytes, open_end) {
+                Ok(defs) => defs,
+                Err(_) => super::lower::parse_range_defs(body_text, bytes, open_end)?,
+            };
+            return Ok(Some((
+                AlterPartOp::ReorganizePartition { names, defs },
+                stmt_end_byte,
+            )));
+        }
+    }
+
+    // `ALTER TABLE t TRUNCATE PARTITION p0[, p1]`.
+    if partition_word_at(tokens, body, stmt_end_idx, "TRUNCATE") {
+        let after_truncate = tnon(body + 1);
+        if partition_word_at(tokens, after_truncate, stmt_end_idx, "PARTITION") {
+            let (names, _j) =
+                partition_name_list_tokens(tokens, tnon(after_truncate + 1), stmt_end_idx);
+            if names.is_empty() {
+                return Err(Error::unsupported("TRUNCATE PARTITION without names"));
+            }
+            return Ok(Some((AlterPartOp::TruncatePartition(names), stmt_end_byte)));
+        }
+    }
+
+    // `ALTER TABLE t REMOVE PARTITIONING`.
+    if partition_word_at(tokens, body, stmt_end_idx, "REMOVE") {
+        let after_remove = tnon(body + 1);
+        if partition_word_at(tokens, after_remove, stmt_end_idx, "PARTITIONING") {
+            return Ok(Some((AlterPartOp::RemovePartitioning, stmt_end_byte)));
+        }
+    }
+
+    // `ALTER TABLE t COALESCE PARTITION n`.
+    if partition_word_at(tokens, body, stmt_end_idx, "COALESCE") {
+        let after_coalesce = tnon(body + 1);
+        if partition_word_at(tokens, after_coalesce, stmt_end_idx, "PARTITION") {
+            let after_part = partition_token_end(sql, tokens, after_coalesce)
+                .ok_or_else(|| Error::unsupported("COALESCE PARTITION count"))?;
+            let num_start = partition_skip_ws_bytes(bytes, after_part);
+            let (num, _end) = super::lower::parse_u64_at(bytes, num_start)
+                .map_err(|_| Error::unsupported("COALESCE PARTITION count"))?;
+            return Ok(Some((AlterPartOp::CoalescePartition(num), stmt_end_byte)));
+        }
+    }
+
+    // `ALTER TABLE t ANALYZE PARTITION p0[, p1]`.
+    if partition_word_at(tokens, body, stmt_end_idx, "ANALYZE") {
+        let after_analyze = tnon(body + 1);
+        if partition_word_at(tokens, after_analyze, stmt_end_idx, "PARTITION") {
+            let (names, _j) =
+                partition_name_list_tokens(tokens, tnon(after_analyze + 1), stmt_end_idx);
+            return Ok(Some((AlterPartOp::AnalyzePartition(names), stmt_end_byte)));
+        }
+    }
+
+    // Unsupported partition maintenance → DDL 8200.
+    for (kw, msg) in [
+        ("CHECK", "check partition"),
+        ("OPTIMIZE", "optimize partition"),
+        ("REPAIR", "repair partition"),
+        ("REBUILD", "rebuild partition"),
+        ("IMPORT", "Unsupported/unknown ALTER TABLE specification"),
+        ("DISCARD", "Unsupported/unknown ALTER TABLE specification"),
+    ] {
+        if partition_word_at(tokens, body, stmt_end_idx, kw) {
+            let after_kw = tnon(body + 1);
+            if partition_word_at(tokens, after_kw, stmt_end_idx, "PARTITION") {
+                return Ok(Some((
+                    AlterPartOp::Unsupported(msg.to_string()),
+                    stmt_end_byte,
+                )));
+            }
+        }
+    }
+
+    // INTERVAL ALTER: FIRST/LAST/MERGE FIRST/SPLIT MAXVALUE PARTITION.
+    if let Some((op, end)) = super::lower::parse_interval_alter(bytes, byte_body)? {
+        let consumed = partition_skip_ws_bytes(bytes, end);
+        return Ok(Some((op, consumed)));
+    }
+
+    // `ALTER TABLE t CACHE` / `NOCACHE`.
+    if partition_word_at(tokens, body, stmt_end_idx, "CACHE")
+        || partition_word_at(tokens, body, stmt_end_idx, "NOCACHE")
+    {
+        let cached = partition_word_at(tokens, body, stmt_end_idx, "CACHE");
+        if tnon(body + 1) >= stmt_end_idx {
+            return Ok(Some((AlterPartOp::Cache(cached), stmt_end_byte)));
+        }
+    }
+
+    // `ALTER TABLE t CONVERT TO CHARACTER SET <cs> [COLLATE <coll>]`.
+    if partition_word_at(tokens, body, stmt_end_idx, "CONVERT") {
+        let after_convert = tnon(body + 1);
+        if partition_word_at(tokens, after_convert, stmt_end_idx, "TO") {
+            let mut j = tnon(after_convert + 1);
+            if partition_word_at(tokens, j, stmt_end_idx, "CHARACTER") {
+                j = tnon(j + 1);
+                if partition_word_at(tokens, j, stmt_end_idx, "SET") {
+                    j = tnon(j + 1);
+                }
+            } else if partition_word_at(tokens, j, stmt_end_idx, "CHARSET") {
+                j = tnon(j + 1);
+            }
+            if j < stmt_end_idx
+                && let Some(start) = partition_token_start(sql, tokens, j)
+            {
+                let (charset, _after) = super::lower::read_ident(bytes, start);
+                if !charset.is_empty() {
+                    if !crate::charset::is_supported_charset(&charset) {
+                        return Err(Error::new(
+                            sealdb_errno::ERR_UNKNOWN_CHARACTER_SET,
+                            format!("Unknown character set: '{charset}'"),
+                        ));
+                    }
+                    let mut collate = None;
+                    let after_charset = tnon(j + 1);
+                    if partition_word_at(tokens, after_charset, stmt_end_idx, "COLLATE") {
+                        let coll_idx = tnon(after_charset + 1);
+                        if coll_idx < stmt_end_idx
+                            && let Some(coll_start) = partition_token_start(sql, tokens, coll_idx)
+                        {
+                            let (name, _after) = super::lower::read_ident(bytes, coll_start);
+                            if !name.is_empty() {
+                                if let Some(err) = crate::charset::collation_validation_error(&name)
+                                {
+                                    return Err(err);
+                                }
+                                collate = Some(name);
+                            }
+                        }
+                    }
+                    return Ok(Some((
+                        AlterPartOp::ConvertCharset {
+                            charset: charset.to_ascii_lowercase(),
+                            collate,
+                        },
+                        stmt_end_byte,
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Strip TiDB/MySQL partition and partition-maintenance specs from
+/// `ALTER TABLE` statements on the token stream, returning one op slot per
+/// ALTER TABLE statement (unknown specs stay `None` for sqlparser).
+pub(crate) fn rewrite_alter_partitions(
+    sql: &str,
+) -> Result<(String, Vec<Option<AlterPartOp>>), Error> {
+    if !sql_contains_ignore_case(sql, "alter") {
+        return Ok((sql.to_string(), Vec::new()));
+    }
+    let Some(tokens) = tokenize_partition_sql(sql) else {
+        return Ok((sql.to_string(), Vec::new()));
+    };
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut ops: Vec<Option<AlterPartOp>> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if !at_statement_start {
+            i += 1;
+            continue;
+        }
+        at_statement_start = false;
+        if !token_is_unquoted_word(&token.token, "ALTER") {
+            i += 1;
+            continue;
+        }
+        let table_idx = next_non_trivia_token(&tokens, i + 1);
+        if !tokens
+            .get(table_idx)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+        {
+            i += 1;
+            continue;
+        }
+        let stmt_end_idx = tokens[i..]
+            .iter()
+            .position(|t| matches!(t.token, Token::SemiColon))
+            .map_or(tokens.len(), |rel| i + rel);
+        let stmt_end_byte = if stmt_end_idx < tokens.len() {
+            partition_token_start(sql, &tokens, stmt_end_idx).unwrap_or(sql.len())
+        } else {
+            sql.len()
+        };
+        let name_start = next_non_trivia_token(&tokens, table_idx + 1);
+        let Some(after_name_tok) = qualified_ident_tokens_end(&tokens, name_start) else {
+            ops.push(None);
+            i = stmt_end_idx.max(i + 1);
+            continue;
+        };
+        let body = next_non_trivia_token(&tokens, after_name_tok);
+        if body >= stmt_end_idx {
+            ops.push(None);
+            i = stmt_end_idx.max(i + 1);
+            continue;
+        }
+        let Some(byte_body) = partition_token_start(sql, &tokens, body) else {
+            ops.push(None);
+            i = stmt_end_idx.max(i + 1);
+            continue;
+        };
+        if byte_body > stmt_end_byte {
+            ops.push(None);
+            i = stmt_end_idx.max(i + 1);
+            continue;
+        }
+        match parse_alter_partition_op(sql, &tokens, body, stmt_end_idx, byte_body, stmt_end_byte)?
+        {
+            Some((op, consumed)) => {
+                let consumed = consumed.min(sql.len());
+                if consumed >= byte_body {
+                    replacements.push((byte_body, consumed, "ALGORITHM=DEFAULT".to_string()));
+                    ops.push(Some(op));
+                } else {
+                    ops.push(None);
+                }
+            }
+            None => ops.push(None),
+        }
+        i = stmt_end_idx.max(i + 1);
+    }
+    if replacements.is_empty() {
+        return Ok((sql.to_string(), ops));
+    }
+    Ok((apply_partition_replacements(sql, &replacements), ops))
 }
 
 /// Rewrite statement-initial TiDB `ADMIN …` commands to `DO 0` (or the

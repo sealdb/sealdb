@@ -1,6 +1,6 @@
 use super::dialect::{
     ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_AFFINITY_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER,
-    ALTER_TABLE_OPTION_KEYWORDS, BindingDdlExtra, CLUSTERED_MARKER, DESC_COL_MARKER,
+    ALTER_TABLE_OPTION_KEYWORDS, AlterPartOp, BindingDdlExtra, CLUSTERED_MARKER, DESC_COL_MARKER,
     DML_IGNORE_HINT, GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER,
     LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP,
     SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA, SHOW_DDL_JOBS_SCHEMA,
@@ -10,10 +10,10 @@ use super::dialect::{
     SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA,
     SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, SYNTAX_ERROR_PREFIX,
     SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements,
-    rewrite_admin_show_ddl, rewrite_binding_ddl, rewrite_create_table_ttl,
-    rewrite_grant_auth_suffix, rewrite_misc_allowlist, rewrite_prepare_from_statements,
-    rewrite_role_grants, rewrite_update_comma_join, rewrite_user_ddl, starts_statement,
-    tidb_syntax_error_at,
+    rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
+    rewrite_create_table_partitions, rewrite_create_table_ttl, rewrite_grant_auth_suffix,
+    rewrite_misc_allowlist, rewrite_prepare_from_statements, rewrite_role_grants,
+    rewrite_update_comma_join, rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
 };
 pub use super::dialect::{AdminOp, AdminReloadKind, BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -601,8 +601,8 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     *ctx.pending_admin_op.borrow_mut() = admin_extra.op;
     ctx.pending_admin_reload.set(admin_extra.reload);
     let (rewritten, prepares) = rewrite_prepare_from_statements(&rewritten);
-    let (rewritten, partitions) = extract_create_table_partitions(&rewritten)?;
-    let (rewritten, alter_parts) = extract_alter_partitions(&rewritten)?;
+    let (rewritten, partitions) = rewrite_create_table_partitions(&rewritten)?;
+    let (rewritten, alter_parts) = rewrite_alter_partitions(&rewritten)?;
     // sqlparser rejects `GRANT … IDENTIFIED BY|REQUIRE …`; strip it before the
     // role/grant text splitter would consume the statement up to the grantees.
     let (rewritten, grant_suffix_ops) = rewrite_grant_auth_suffix(&rewritten)?;
@@ -3189,7 +3189,7 @@ fn skip_quoted(bytes: &[u8], i: usize) -> usize {
     bytes.len()
 }
 
-fn read_ident(bytes: &[u8], mut i: usize) -> (String, usize) {
+pub(crate) fn read_ident(bytes: &[u8], mut i: usize) -> (String, usize) {
     if i < bytes.len() && (bytes[i] == b'`' || bytes[i] == b'\'' || bytes[i] == b'"') {
         let q = bytes[i];
         i += 1;
@@ -4468,32 +4468,6 @@ fn is_ident_byte(b: u8) -> bool {
 
 /// Copy one UTF-8 character from `sql` at byte offset `i` into `out`.
 /// Rewrites must not use `bytes[i] as char` — that Latin-1-recodes multi-byte UTF-8.
-fn push_sql_char(out: &mut String, sql: &str, i: usize) -> usize {
-    let ch = sql[i..].chars().next().expect("sql index in bounds");
-    out.push(ch);
-    i + ch.len_utf8()
-}
-
-fn stmt_end(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' | b'`' => {
-                let q = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-                if i < bytes.len() {
-                    i += 1;
-                }
-            }
-            b';' => return i,
-            _ => i += 1,
-        }
-    }
-    i
-}
-
 /// Parse the expression list of a TiDB `DO expr[, ...]` statement. The token
 /// pass in `dialect.rs` hands over the source text after `DO`; it is lowered
 /// through a `SELECT` statement so the normal expression parser applies.
@@ -4689,80 +4663,10 @@ fn lower_explain_format(
     }
 }
 
-#[derive(Clone, Debug)]
-enum AlterPartOp {
-    Add {
-        defs: Vec<PartitionDef>,
-        count: Option<u64>,
-    },
-    Repartition {
-        option: PartitionOption,
-        update_indexes: Vec<IndexUpdate>,
-    },
-    Drop {
-        if_exists: bool,
-        names: Vec<String>,
-    },
-    Exchange {
-        partition: String,
-        table: TableName,
-    },
-    Options(Vec<(String, String)>),
-    /// `TTL = …` / `TTL_ENABLE = …` / `TTL_JOB_INTERVAL = …` / `REMOVE TTL`.
-    Ttl(AlterTableSpec),
-    /// `[PARTITION p] ATTRIBUTES [=] '<key=value>'` / `DEFAULT`.
-    Attributes {
-        partition: Option<String>,
-        attributes: Option<String>,
-    },
-    /// `[PARTITION p] PLACEMENT POLICY [=] name|DEFAULT`.
-    PlacementPolicy {
-        partition: Option<String>,
-        policy: Option<String>,
-    },
-    /// CHECK/OPTIMIZE/REPAIR/REBUILD/IMPORT/DISCARD PARTITION → DDL 8200.
-    Unsupported(String),
-    /// `FIRST PARTITION LESS THAN (bound)`.
-    FirstPartition(String),
-    /// `LAST PARTITION LESS THAN (bound)`.
-    LastPartition(String),
-    /// `MERGE FIRST PARTITION LESS THAN (bound)`.
-    MergeFirstPartition(String),
-    /// `SPLIT MAXVALUE PARTITION LESS THAN (bound)`.
-    SplitMaxvaluePartition(String),
-    /// `REMOVE PARTITIONING`.
-    RemovePartitioning,
-    /// `REORGANIZE PARTITION … INTO (…)`.
-    ReorganizePartition {
-        names: Vec<String>,
-        defs: Vec<PartitionDef>,
-    },
-    /// `COALESCE PARTITION n`.
-    CoalescePartition(u64),
-    /// `TRUNCATE PARTITION p0, p1`.
-    TruncatePartition(Vec<String>),
-    /// `CACHE` / `NOCACHE` (sqlparser has no cached-table grammar).
-    Cache(bool),
-    /// `CONVERT TO CHARACTER SET <charset> [COLLATE <collation>]`.
-    ConvertCharset {
-        charset: String,
-        collate: Option<String>,
-    },
-    /// `[WITH|WITHOUT] VALIDATION` (accepted, then warned as 8200).
-    Validation {
-        with: bool,
-    },
-    /// `ORDER BY <cols>` — a no-op in TiDB (with a warning when the table has
-    /// a clustered index); sqlparser has no grammar for it.
-    OrderBy,
-    /// `ANALYZE PARTITION p0, p1` — accepted by TiDB as a no-op.
-    AnalyzePartition(Vec<String>),
-}
-
 /// Parse a raw `ALTER TABLE` spec list consisting only of table options:
 /// `engine=innodb, ROW_FORMAT=DYNAMIC`. Returns `None` when any part is not a
 /// known option assignment, so real DDL specs are left to sqlparser.
-fn parse_alter_table_options(body: &str) -> Option<Vec<(String, String)>> {
+pub(crate) fn parse_alter_table_options(body: &str) -> Option<Vec<(String, String)>> {
     let mut options = Vec::new();
     for raw in split_defs(body) {
         let mut rest = raw.trim();
@@ -4879,583 +4783,16 @@ fn alter_table_option_value(rest: &str) -> Option<(String, usize)> {
     (!value.is_empty()).then_some((value, i))
 }
 
-/// sqlparser MySQL dialect rejects `ADD/DROP PARTITION`; strip and re-attach.
-fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp>>)> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut ops = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "ALTER") {
-            let after_alter = skip_ws(bytes, i + "ALTER".len());
-            if keyword_at(bytes, after_alter, "TABLE") {
-                let after_table = skip_ws(bytes, after_alter + "TABLE".len());
-                let after_name = skip_ident_or_quoted(bytes, after_table);
-                let after_name = if after_name < bytes.len() && bytes[after_name] == b'.' {
-                    skip_ident_or_quoted(bytes, skip_ws(bytes, after_name + 1))
-                } else {
-                    after_name
-                };
-                let after_name = skip_ws(bytes, after_name);
-                // `ALTER TABLE t engine=innodb, ROW_FORMAT=DYNAMIC` — a bare
-                // option list sqlparser has no grammar for; keep the options
-                // as ignored specs.
-                let end = stmt_end(bytes, after_name);
-                let body = std::str::from_utf8(&bytes[after_name..end]).unwrap_or_default();
-                if let Some(options) = parse_alter_table_options(body)
-                    && !(options.len() == 1
-                        && options[0].0 == "COMMENT"
-                        && options[0].1.starts_with('\''))
-                {
-                    out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=DEFAULT");
-                    ops.push(Some(AlterPartOp::Options(options)));
-                    i = skip_ws(bytes, end);
-                    continue;
-                }
-                // `ALTER TABLE t [WITH|WITHOUT] VALIDATION`: sqlparser has no
-                // grammar for the clause, so capture it for the DDL layer.
-                if keyword_at(bytes, after_name, "WITH") || keyword_at(bytes, after_name, "WITHOUT")
-                {
-                    let (kw_len, with) = if keyword_at(bytes, after_name, "WITHOUT") {
-                        ("WITHOUT".len(), false)
-                    } else {
-                        ("WITH".len(), true)
-                    };
-                    let after_kw = skip_ws(bytes, after_name + kw_len);
-                    if keyword_at(bytes, after_kw, "VALIDATION") {
-                        let end = stmt_end(bytes, after_kw + "VALIDATION".len());
-                        out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=DEFAULT");
-                        ops.push(Some(AlterPartOp::Validation { with }));
-                        i = skip_ws(bytes, end);
-                        continue;
-                    }
-                }
-                // `ALTER TABLE t ORDER BY <cols>`: sqlparser rejects the
-                // clause; TiDB ignores it (warning when clustered).
-                if keyword_at(bytes, after_name, "ORDER") {
-                    let after_order = skip_ws(bytes, after_name + "ORDER".len());
-                    if keyword_at(bytes, after_order, "BY") {
-                        let end = stmt_end(bytes, after_order + "BY".len());
-                        out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=DEFAULT");
-                        ops.push(Some(AlterPartOp::OrderBy));
-                        i = skip_ws(bytes, end);
-                        continue;
-                    }
-                }
-                if let Some((partition, attributes, end)) =
-                    parse_alter_attributes_spec(bytes, after_name)?
-                {
-                    out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=DEFAULT");
-                    ops.push(Some(AlterPartOp::Attributes {
-                        partition,
-                        attributes,
-                    }));
-                    i = skip_ws(bytes, end);
-                    continue;
-                }
-                // `ALTER TABLE t PARTITION BY ...` — repartitioning has no
-                // sqlparser grammar; capture the spec for the DDL layer.
-                if keyword_at(bytes, after_name, "PARTITION") {
-                    let after_part = skip_ws(bytes, after_name + "PARTITION".len());
-                    if keyword_at(bytes, after_part, "BY") {
-                        let after_by = skip_ws(bytes, after_part + "BY".len());
-                        let (option, spec_end) = parse_partition_by(bytes, after_by)?;
-                        // TiDB `... PARTITION BY … UPDATE INDEXES (idx GLOBAL, …)`.
-                        let (update_indexes, end) =
-                            parse_update_indexes(bytes, skip_ws(bytes, spec_end))?;
-                        out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=DEFAULT");
-                        ops.push(Some(AlterPartOp::Repartition {
-                            option,
-                            update_indexes,
-                        }));
-                        let _ = end;
-                        i = skip_ws(bytes, stmt_end(bytes, after_by));
-                        continue;
-                    }
-                }
-                if keyword_at(bytes, after_name, "ADD") {
-                    let after_add = skip_ws(bytes, after_name + "ADD".len());
-                    if keyword_at(bytes, after_add, "PARTITION") {
-                        let after_part = skip_ws(bytes, after_add + "PARTITION".len());
-                        if after_part < bytes.len() && bytes[after_part] == b'(' {
-                            let close = match matching_paren(bytes, after_part) {
-                                Some(close) => close,
-                                None => {
-                                    // Unbalanced `ADD PARTITION (`: TiDB still
-                                    // fails inside the definition list first
-                                    // (e.g. an illegal `DEFAULT`), so parse to
-                                    // the statement end before rejecting.
-                                    let end = stmt_end(bytes, after_part);
-                                    let body = std::str::from_utf8(&bytes[after_part + 1..end])
-                                        .map_err(|_| {
-                                            Error::new(ERR_PARSE_ERROR, "invalid ADD PARTITION")
-                                        })?;
-                                    parse_add_partition_defs(body, bytes, after_part + 1)?;
-                                    return Err(Error::new(
-                                        ERR_PARSE_ERROR,
-                                        "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use near \"ADD PARTITION\"",
-                                    ));
-                                }
-                            };
-                            let body = std::str::from_utf8(&bytes[after_part + 1..close]).map_err(
-                                |_| Error::new(ERR_PARSE_ERROR, "invalid ADD PARTITION"),
-                            )?;
-                            let defs = parse_add_partition_defs(body, bytes, after_part + 1)?;
-                            out.push_str(&sql[i..after_name]);
-                            out.push_str("ALGORITHM=DEFAULT");
-                            ops.push(Some(AlterPartOp::Add { defs, count: None }));
-                            i = skip_ws(bytes, close + 1);
-                            continue;
-                        }
-                        // `ADD PARTITION PARTITIONS n` (HASH/KEY).
-                        if keyword_at(bytes, after_part, "PARTITIONS") {
-                            let mut j = skip_ws(bytes, after_part + "PARTITIONS".len());
-                            let num_start = j;
-                            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                                j += 1;
-                            }
-                            let num = std::str::from_utf8(&bytes[num_start..j])
-                                .unwrap_or_default()
-                                .parse::<u64>()
-                                .map_err(|_| Error::unsupported("ADD PARTITION PARTITIONS"))?;
-                            let end = stmt_end(bytes, j);
-                            out.push_str(&sql[i..after_name]);
-                            out.push_str("ALGORITHM=DEFAULT");
-                            ops.push(Some(AlterPartOp::Add {
-                                defs: Vec::new(),
-                                count: Some(num),
-                            }));
-                            i = skip_ws(bytes, end);
-                            continue;
-                        }
-                        // `ADD PARTITION;` with no definition list (TiDB 1492).
-                        let end = stmt_end(bytes, after_part);
-                        out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=DEFAULT");
-                        ops.push(Some(AlterPartOp::Add {
-                            defs: Vec::new(),
-                            count: None,
-                        }));
-                        i = skip_ws(bytes, end);
-                        continue;
-                    }
-                }
-                // `ALTER TABLE t [PARTITION p] PLACEMENT POLICY [=] name|DEFAULT`.
-                {
-                    let mut p = after_name;
-                    let mut partition = None;
-                    if keyword_at(bytes, p, "PARTITION") {
-                        let after_part = skip_ws(bytes, p + "PARTITION".len());
-                        if keyword_at(bytes, after_part, "BY") {
-                            // PARTITION BY is repartitioning, handled below.
-                        } else {
-                            let (name, next) = read_ident(bytes, after_part);
-                            if !name.is_empty() {
-                                let next = skip_ws(bytes, next);
-                                if keyword_at(bytes, next, "PLACEMENT") {
-                                    partition = Some(name);
-                                    p = next;
-                                }
-                            }
-                        }
-                    }
-                    if keyword_at(bytes, p, "PLACEMENT") {
-                        let after_pl = skip_ws(bytes, p + "PLACEMENT".len());
-                        if keyword_at(bytes, after_pl, "POLICY") {
-                            let mut j = skip_ws(bytes, after_pl + "POLICY".len());
-                            if j < bytes.len() && bytes[j] == b'=' {
-                                j = skip_ws(bytes, j + 1);
-                            }
-                            let (name, next) =
-                                if j < bytes.len() && matches!(bytes[j], b'\'' | b'"') {
-                                    let (v, n) = read_sql_string(bytes, j)?;
-                                    (v, n)
-                                } else {
-                                    read_ident(bytes, j)
-                                };
-                            if !name.is_empty() {
-                                let end = stmt_end(bytes, next);
-                                let policy = if name.eq_ignore_ascii_case("default") {
-                                    None
-                                } else {
-                                    Some(name)
-                                };
-                                out.push_str(&sql[i..after_name]);
-                                out.push_str("ALGORITHM=DEFAULT");
-                                ops.push(Some(AlterPartOp::PlacementPolicy { partition, policy }));
-                                i = skip_ws(bytes, end);
-                                continue;
-                            }
-                        }
-                    }
-                }
-                if keyword_at(bytes, after_name, "DROP") {
-                    let after_drop = skip_ws(bytes, after_name + "DROP".len());
-                    if keyword_at(bytes, after_drop, "PARTITION") {
-                        let mut j = skip_ws(bytes, after_drop + "PARTITION".len());
-                        let if_exists = if keyword_at(bytes, j, "IF") {
-                            let after_if = skip_ws(bytes, j + "IF".len());
-                            if keyword_at(bytes, after_if, "EXISTS") {
-                                j = skip_ws(bytes, after_if + "EXISTS".len());
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        let mut names = Vec::new();
-                        loop {
-                            let (name, next) = read_ident(bytes, j);
-                            if name.is_empty() {
-                                break;
-                            }
-                            names.push(name);
-                            j = skip_ws(bytes, next);
-                            if j < bytes.len() && bytes[j] == b',' {
-                                j = skip_ws(bytes, j + 1);
-                                continue;
-                            }
-                            break;
-                        }
-                        if names.is_empty() {
-                            return Err(Error::unsupported("DROP PARTITION without names"));
-                        }
-                        out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=DEFAULT");
-                        ops.push(Some(AlterPartOp::Drop { if_exists, names }));
-                        i = j;
-                        continue;
-                    }
-                }
-                if keyword_at(bytes, after_name, "EXCHANGE") {
-                    let after_exchange = skip_ws(bytes, after_name + "EXCHANGE".len());
-                    if keyword_at(bytes, after_exchange, "PARTITION") {
-                        let mut j = skip_ws(bytes, after_exchange + "PARTITION".len());
-                        let (partition, next) = read_ident(bytes, j);
-                        if partition.is_empty() {
-                            return Err(Error::unsupported("EXCHANGE PARTITION without name"));
-                        }
-                        j = skip_ws(bytes, next);
-                        if !keyword_at(bytes, j, "WITH") {
-                            return Err(Error::unsupported("EXCHANGE PARTITION WITHOUT WITH"));
-                        }
-                        j = skip_ws(bytes, j + "WITH".len());
-                        if !keyword_at(bytes, j, "TABLE") {
-                            return Err(Error::unsupported("EXCHANGE PARTITION without TABLE"));
-                        }
-                        j = skip_ws(bytes, j + "TABLE".len());
-                        let (first, next) = read_ident(bytes, j);
-                        if first.is_empty() {
-                            return Err(Error::unsupported("EXCHANGE PARTITION without table"));
-                        }
-                        let mut table = TableName::new(None, first);
-                        j = skip_ws(bytes, next);
-                        if j < bytes.len() && bytes[j] == b'.' {
-                            let (second, next) = read_ident(bytes, skip_ws(bytes, j + 1));
-                            table = TableName::new(Some(table.name), second);
-                            j = next;
-                        }
-                        j = skip_ws(bytes, j);
-                        // Optional `WITH VALIDATION` / `WITHOUT VALIDATION`.
-                        if keyword_at(bytes, j, "WITH") || keyword_at(bytes, j, "WITHOUT") {
-                            let kw_len = if keyword_at(bytes, j, "WITHOUT") {
-                                "WITHOUT".len()
-                            } else {
-                                "WITH".len()
-                            };
-                            let after_kw = skip_ws(bytes, j + kw_len);
-                            if keyword_at(bytes, after_kw, "VALIDATION") {
-                                j = skip_ws(bytes, after_kw + "VALIDATION".len());
-                            }
-                        }
-                        let end = stmt_end(bytes, j);
-                        out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=DEFAULT");
-                        ops.push(Some(AlterPartOp::Exchange { partition, table }));
-                        i = skip_ws(bytes, end);
-                        continue;
-                    }
-                }
-                if let Some((spec, end)) = parse_alter_ttl_spec(bytes, sql, after_name)? {
-                    out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=DEFAULT");
-                    ops.push(Some(AlterPartOp::Ttl(spec)));
-                    i = skip_ws(bytes, end);
-                    continue;
-                }
-                // `ALTER TABLE t REORGANIZE PARTITION p0, p1 INTO (...)`.
-                if keyword_at(bytes, after_name, "REORGANIZE")
-                    && keyword_at(
-                        bytes,
-                        skip_ws(bytes, after_name + "REORGANIZE".len()),
-                        "PARTITION",
-                    )
-                {
-                    let mut j = skip_ws(bytes, after_name + "REORGANIZE".len());
-                    j = skip_ws(bytes, j + "PARTITION".len());
-                    let mut names = Vec::new();
-                    loop {
-                        let (name, next) = read_ident(bytes, j);
-                        if name.is_empty() {
-                            break;
-                        }
-                        names.push(name);
-                        j = skip_ws(bytes, next);
-                        if j < bytes.len() && bytes[j] == b',' {
-                            j = skip_ws(bytes, j + 1);
-                            continue;
-                        }
-                        break;
-                    }
-                    if !keyword_at(bytes, j, "INTO") {
-                        // TiDB parses the spec and the DDL reports 8200 for
-                        // tables whose partition type cannot be reorganized.
-                        return Err(Error::new(
-                            sealdb_errno::ERR_UNSUPPORTED_DDL_OPERATION,
-                            "Unsupported reorganize partition",
-                        ));
-                    }
-                    j = skip_ws(bytes, j + "INTO".len());
-                    if j >= bytes.len() || bytes[j] != b'(' {
-                        return Err(Error::unsupported("REORGANIZE PARTITION INTO list"));
-                    }
-                    let close = matching_paren(bytes, j)
-                        .ok_or_else(|| Error::unsupported("REORGANIZE PARTITION INTO list"))?;
-                    let body = &sql[j + 1..close];
-                    // INTO may hold LIST or RANGE defs; try LIST first (VALUES IN /
-                    // DEFAULT), then RANGE (VALUES LESS THAN).
-                    let defs = match parse_add_partition_defs(body, bytes, j + 1) {
-                        Ok(defs) => defs,
-                        Err(_) => parse_range_defs(body, bytes, j + 1)?,
-                    };
-                    let end = stmt_end(bytes, close + 1);
-                    out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=DEFAULT");
-                    ops.push(Some(AlterPartOp::ReorganizePartition { names, defs }));
-                    i = skip_ws(bytes, end);
-                    continue;
-                }
-                // `ALTER TABLE t TRUNCATE PARTITION p0[, p1]`.
-                if keyword_at(bytes, after_name, "TRUNCATE") {
-                    let after_truncate = skip_ws(bytes, after_name + "TRUNCATE".len());
-                    if keyword_at(bytes, after_truncate, "PARTITION") {
-                        let mut j = skip_ws(bytes, after_truncate + "PARTITION".len());
-                        let mut names = Vec::new();
-                        loop {
-                            let (name, next) = read_ident(bytes, j);
-                            if name.is_empty() {
-                                break;
-                            }
-                            names.push(name);
-                            j = skip_ws(bytes, next);
-                            if j < bytes.len() && bytes[j] == b',' {
-                                j = skip_ws(bytes, j + 1);
-                                continue;
-                            }
-                            break;
-                        }
-                        if names.is_empty() {
-                            return Err(Error::unsupported("TRUNCATE PARTITION without names"));
-                        }
-                        let end = stmt_end(bytes, j);
-                        out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=DEFAULT");
-                        ops.push(Some(AlterPartOp::TruncatePartition(names)));
-                        i = skip_ws(bytes, end);
-                        continue;
-                    }
-                }
-                // `ALTER TABLE t REMOVE PARTITIONING`.
-                if keyword_at(bytes, after_name, "REMOVE")
-                    && keyword_at(
-                        bytes,
-                        skip_ws(bytes, after_name + "REMOVE".len()),
-                        "PARTITIONING",
-                    )
-                {
-                    let end = stmt_end(bytes, after_name);
-                    out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=DEFAULT");
-                    ops.push(Some(AlterPartOp::RemovePartitioning));
-                    i = skip_ws(bytes, end);
-                    continue;
-                }
-                // `ALTER TABLE t COALESCE PARTITION n`.
-                if keyword_at(bytes, after_name, "COALESCE")
-                    && keyword_at(
-                        bytes,
-                        skip_ws(bytes, after_name + "COALESCE".len()),
-                        "PARTITION",
-                    )
-                {
-                    let mut j = skip_ws(bytes, after_name + "COALESCE".len());
-                    j = skip_ws(bytes, j + "PARTITION".len());
-                    let num_start = j;
-                    while j < bytes.len() && bytes[j].is_ascii_digit() {
-                        j += 1;
-                    }
-                    let num = std::str::from_utf8(&bytes[num_start..j])
-                        .unwrap_or_default()
-                        .parse::<u64>()
-                        .map_err(|_| Error::unsupported("COALESCE PARTITION count"))?;
-                    let end = stmt_end(bytes, j);
-                    out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=DEFAULT");
-                    ops.push(Some(AlterPartOp::CoalescePartition(num)));
-                    i = skip_ws(bytes, end);
-                    continue;
-                }
-                // `ALTER TABLE t ANALYZE PARTITION p0[, p1]`: TiDB accepts the
-                // statement and treats it as a no-op.
-                if keyword_at(bytes, after_name, "ANALYZE") {
-                    let after_analyze = skip_ws(bytes, after_name + "ANALYZE".len());
-                    if keyword_at(bytes, after_analyze, "PARTITION") {
-                        let mut j = skip_ws(bytes, after_analyze + "PARTITION".len());
-                        let mut names = Vec::new();
-                        loop {
-                            let (name, next) = read_ident(bytes, j);
-                            if name.is_empty() {
-                                break;
-                            }
-                            names.push(name);
-                            j = skip_ws(bytes, next);
-                            if j < bytes.len() && bytes[j] == b',' {
-                                j = skip_ws(bytes, j + 1);
-                                continue;
-                            }
-                            break;
-                        }
-                        let end = stmt_end(bytes, j);
-                        out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=DEFAULT");
-                        ops.push(Some(AlterPartOp::AnalyzePartition(names)));
-                        i = skip_ws(bytes, end);
-                        continue;
-                    }
-                }
-                // Unsupported partition maintenance → DDL 8200.
-                for (kw, msg) in [
-                    ("CHECK", "check partition"),
-                    ("OPTIMIZE", "optimize partition"),
-                    ("REPAIR", "repair partition"),
-                    ("REBUILD", "rebuild partition"),
-                    ("IMPORT", "Unsupported/unknown ALTER TABLE specification"),
-                    ("DISCARD", "Unsupported/unknown ALTER TABLE specification"),
-                ] {
-                    if keyword_at(bytes, after_name, kw) {
-                        let after_kw = skip_ws(bytes, after_name + kw.len());
-                        if keyword_at(bytes, after_kw, "PARTITION") {
-                            let end = stmt_end(bytes, after_name);
-                            out.push_str(&sql[i..after_name]);
-                            out.push_str("ALGORITHM=DEFAULT");
-                            ops.push(Some(AlterPartOp::Unsupported(msg.to_string())));
-                            i = skip_ws(bytes, end);
-                            break;
-                        }
-                    }
-                }
-                if matches!(ops.last(), Some(Some(AlterPartOp::Unsupported(_)))) {
-                    continue;
-                }
-                // INTERVAL ALTER: FIRST/LAST/MERGE FIRST/SPLIT MAXVALUE PARTITION.
-                if let Some((op, end)) = parse_interval_alter(bytes, after_name)? {
-                    out.push_str(&sql[i..after_name]);
-                    out.push_str("ALGORITHM=DEFAULT");
-                    ops.push(Some(op));
-                    i = skip_ws(bytes, end);
-                    continue;
-                }
-                // `ALTER TABLE t CACHE` / `NOCACHE` — cached-table toggle,
-                // which sqlparser has no grammar for.
-                if keyword_at(bytes, after_name, "CACHE")
-                    || keyword_at(bytes, after_name, "NOCACHE")
-                {
-                    let cached = keyword_at(bytes, after_name, "CACHE");
-                    let kw_len = if cached {
-                        "CACHE".len()
-                    } else {
-                        "NOCACHE".len()
-                    };
-                    let end = stmt_end(bytes, after_name + kw_len);
-                    if skip_ws(bytes, after_name + kw_len) == end {
-                        out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=DEFAULT");
-                        ops.push(Some(AlterPartOp::Cache(cached)));
-                        i = skip_ws(bytes, end);
-                        continue;
-                    }
-                }
-                // `ALTER TABLE t CONVERT TO CHARACTER SET <cs> [COLLATE <coll>]`
-                // — sqlparser has no `CONVERT TO` grammar.
-                if keyword_at(bytes, after_name, "CONVERT") {
-                    let after_convert = skip_ws(bytes, after_name + "CONVERT".len());
-                    if keyword_at(bytes, after_convert, "TO") {
-                        let mut j = skip_ws(bytes, after_convert + "TO".len());
-                        if keyword_at(bytes, j, "CHARACTER") {
-                            j = skip_ws(bytes, j + "CHARACTER".len());
-                            if keyword_at(bytes, j, "SET") {
-                                j = skip_ws(bytes, j + "SET".len());
-                            }
-                        } else if keyword_at(bytes, j, "CHARSET") {
-                            j = skip_ws(bytes, j + "CHARSET".len());
-                        }
-                        let (charset, next) = read_ident(bytes, j);
-                        if !charset.is_empty() {
-                            if !crate::charset::is_supported_charset(&charset) {
-                                return Err(Error::new(
-                                    ERR_UNKNOWN_CHARACTER_SET,
-                                    format!("Unknown character set: '{charset}'"),
-                                ));
-                            }
-                            let mut collate = None;
-                            let mut k = skip_ws(bytes, next);
-                            if keyword_at(bytes, k, "COLLATE") {
-                                let (name, after) =
-                                    read_ident(bytes, skip_ws(bytes, k + "COLLATE".len()));
-                                if !name.is_empty() {
-                                    if let Some(err) =
-                                        crate::charset::collation_validation_error(&name)
-                                    {
-                                        return Err(err);
-                                    }
-                                    collate = Some(name);
-                                    k = after;
-                                }
-                            }
-                            let end = stmt_end(bytes, k);
-                            out.push_str(&sql[i..after_name]);
-                            out.push_str("ALGORITHM=DEFAULT");
-                            ops.push(Some(AlterPartOp::ConvertCharset {
-                                charset: charset.to_ascii_lowercase(),
-                                collate,
-                            }));
-                            i = skip_ws(bytes, end);
-                            continue;
-                        }
-                    }
-                }
-                // Non-partition ALTER TABLE — still consume one alter slot as None.
-                ops.push(None);
-            }
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    Ok((out, ops))
-}
-
 /// `(partition, attributes, end offset)` of an `ATTRIBUTES` alter spec.
-type AlterAttributesSpec = (Option<String>, Option<String>, usize);
+pub(crate) type AlterAttributesSpec = (Option<String>, Option<String>, usize);
 
 /// `ALTER TABLE t [PARTITION p] ATTRIBUTES [=] '<key=value, ...>'|DEFAULT`.
 /// Returns the parsed spec or `None` when the spec list does not start with an
 /// attributes change.
-fn parse_alter_attributes_spec(bytes: &[u8], start: usize) -> Result<Option<AlterAttributesSpec>> {
+pub(crate) fn parse_alter_attributes_spec(
+    bytes: &[u8],
+    start: usize,
+) -> Result<Option<AlterAttributesSpec>> {
     let mut p = skip_ws(bytes, start);
     let mut partition = None;
     if keyword_at(bytes, p, "PARTITION") {
@@ -5483,7 +4820,7 @@ fn parse_alter_attributes_spec(bytes: &[u8], start: usize) -> Result<Option<Alte
 /// `ALTER TABLE … TTL = <expr>` / `TTL_ENABLE = …` / `TTL_JOB_INTERVAL = …` /
 /// `REMOVE TTL`. Returns the spec plus the position right after it, or `None`
 /// when the spec list does not start with a TTL change.
-fn parse_alter_ttl_spec(
+pub(crate) fn parse_alter_ttl_spec(
     bytes: &[u8],
     sql: &str,
     start: usize,
@@ -5613,7 +4950,11 @@ fn parse_partition_def_options(
     Ok(i)
 }
 
-fn parse_add_partition_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<PartitionDef>> {
+pub(crate) fn parse_add_partition_defs(
+    body: &str,
+    sql: &[u8],
+    body_abs: usize,
+) -> Result<Vec<PartitionDef>> {
     let mut defs = Vec::new();
     for (raw_start, raw_end) in split_top_level_ranges(body) {
         let raw = &body[raw_start..raw_end];
@@ -5762,114 +5103,6 @@ fn scan_ttl_expr_end(bytes: &[u8], start: usize) -> usize {
         i = rest + 1;
     }
     bytes.len()
-}
-
-fn extract_create_table_partitions(sql: &str) -> Result<(String, Vec<Option<PartitionOption>>)> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut opts = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "CREATE") {
-            let mut after_create = skip_ws(bytes, i + "CREATE".len());
-            // `CREATE [GLOBAL] TEMPORARY TABLE` — strip PARTITION BY the same way.
-            if keyword_at(bytes, after_create, "GLOBAL") {
-                after_create = skip_ws(bytes, after_create + "GLOBAL".len());
-            }
-            if keyword_at(bytes, after_create, "TEMPORARY") {
-                after_create = skip_ws(bytes, after_create + "TEMPORARY".len());
-            }
-            if keyword_at(bytes, after_create, "TABLE") {
-                let after_table = skip_ws(bytes, after_create + "TABLE".len());
-                let after_name = skip_create_table_name(bytes, after_table);
-                let after_name = skip_ws(bytes, after_name);
-                if after_name < bytes.len()
-                    && bytes[after_name] == b'('
-                    && let Some(close) = matching_paren(bytes, after_name)
-                {
-                    let after_cols = skip_ws(bytes, close + 1);
-                    // Table options (ENGINE/CHARSET/…) may precede PARTITION BY,
-                    // including after expanding `/*!50100 PARTITION … */`.
-                    let part_at = find_partition_by_after_create_cols(bytes, after_cols);
-                    if let Some(part_kw) = part_at {
-                        let after_part = skip_ws(bytes, part_kw + "PARTITION".len());
-                        if keyword_at(bytes, after_part, "BY") {
-                            let start = after_part + "BY".len();
-                            let (opt, end) = parse_partition_by(bytes, skip_ws(bytes, start))?;
-                            out.push_str(&sql[i..part_kw]);
-                            opts.push(Some(opt));
-                            i = end;
-                            continue;
-                        }
-                    }
-                    out.push_str(&sql[i..close + 1]);
-                    opts.push(None);
-                    i = close + 1;
-                    continue;
-                }
-            }
-        }
-        out.push(sql[i..].chars().next().unwrap());
-        i += sql[i..].chars().next().unwrap().len_utf8();
-    }
-    Ok((out, opts))
-}
-
-/// Byte index of `PARTITION` for `PARTITION BY` after CREATE TABLE column list,
-/// skipping intervening table options. `None` if not found before `;` / EOF.
-fn find_partition_by_after_create_cols(bytes: &[u8], mut i: usize) -> Option<usize> {
-    while i < bytes.len() {
-        i = skip_ws(bytes, i);
-        if i >= bytes.len() || bytes[i] == b';' {
-            return None;
-        }
-        if keyword_at(bytes, i, "PARTITION") {
-            let after = skip_ws(bytes, i + "PARTITION".len());
-            if keyword_at(bytes, after, "BY") {
-                return Some(i);
-            }
-        }
-        // Skip one table-option token / parenthesized value.
-        if bytes[i] == b'(' {
-            i = matching_paren(bytes, i)?.saturating_add(1);
-            continue;
-        }
-        if bytes[i] == b'=' {
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'`' || bytes[i] == b'\'' || bytes[i] == b'"' {
-            i = skip_ident_or_quoted(bytes, i);
-            continue;
-        }
-        if is_ident_byte(bytes[i]) {
-            while i < bytes.len() && is_ident_byte(bytes[i]) {
-                i += 1;
-            }
-            continue;
-        }
-        i += 1;
-    }
-    None
-}
-
-fn skip_create_table_name(bytes: &[u8], mut i: usize) -> usize {
-    i = skip_ws(bytes, i);
-    if keyword_at(bytes, i, "IF") {
-        let after_if = skip_ws(bytes, i + 2);
-        if keyword_at(bytes, after_if, "NOT") {
-            let after_not = skip_ws(bytes, after_if + 3);
-            if keyword_at(bytes, after_not, "EXISTS") {
-                i = skip_ws(bytes, after_not + "EXISTS".len());
-            }
-        }
-    }
-    i = skip_ident_or_quoted(bytes, i);
-    i = skip_ws(bytes, i);
-    if i < bytes.len() && bytes[i] == b'.' {
-        i = skip_ident_or_quoted(bytes, skip_ws(bytes, i + 1));
-    }
-    i
 }
 
 fn skip_ident_or_quoted(bytes: &[u8], mut i: usize) -> usize {
@@ -6148,7 +5381,7 @@ fn insert_partition_names(exprs: Option<&Vec<Expr>>) -> Result<Vec<String>> {
 /// TiDB `UPDATE INDEXES (idx GLOBAL, idx2 LOCAL, …)` after `PARTITION BY …`.
 /// Returns the entries and the position right after the clause (or `from`
 /// when the clause is absent).
-fn parse_update_indexes(bytes: &[u8], from: usize) -> Result<(Vec<IndexUpdate>, usize)> {
+pub(crate) fn parse_update_indexes(bytes: &[u8], from: usize) -> Result<(Vec<IndexUpdate>, usize)> {
     if !keyword_at(bytes, from, "UPDATE") {
         return Ok((Vec::new(), from));
     }
@@ -6213,7 +5446,7 @@ fn split_ident_words(item: &str) -> Vec<String> {
         .collect()
 }
 
-fn parse_partition_by(bytes: &[u8], mut i: usize) -> Result<(PartitionOption, usize)> {
+pub(crate) fn parse_partition_by(bytes: &[u8], mut i: usize) -> Result<(PartitionOption, usize)> {
     // SUBPARTITION BY is accepted under RANGE/LIST (TiDB strips it) and
     // rejected under HASH/KEY with ErrSubpartition.
     // `LINEAR KEY/HASH` parses but builds the ordinary (non-linear) form; DDL
@@ -6402,7 +5635,10 @@ fn parse_partition_by(bytes: &[u8], mut i: usize) -> Result<(PartitionOption, us
 
 /// `INTERVAL (expr) FIRST PARTITION LESS THAN (x) LAST PARTITION LESS THAN (y)
 /// [NULL PARTITION] [MAXVALUE PARTITION]`.
-fn parse_interval_alter(bytes: &[u8], start: usize) -> Result<Option<(AlterPartOp, usize)>> {
+pub(crate) fn parse_interval_alter(
+    bytes: &[u8],
+    start: usize,
+) -> Result<Option<(AlterPartOp, usize)>> {
     let mut i = skip_ws(bytes, start);
     if keyword_at(bytes, i, "MERGE") {
         i = skip_ws(bytes, i + "MERGE".len());
@@ -7247,7 +6483,11 @@ fn check_array_cast_allowed(target: &str, ctx: &ParseContext) -> Result<()> {
     Ok(())
 }
 
-fn parse_range_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<Vec<PartitionDef>> {
+pub(crate) fn parse_range_defs(
+    body: &str,
+    sql: &[u8],
+    body_abs: usize,
+) -> Result<Vec<PartitionDef>> {
     let mut defs = Vec::new();
     for (raw_start, raw_end) in split_top_level_ranges(body) {
         let raw = &body[raw_start..raw_end];
@@ -7679,7 +6919,7 @@ fn split_top_level_ranges(body: &str) -> Vec<(usize, usize)> {
     split_top_level_ranges_quoted(body)
 }
 
-fn parse_u64_at(bytes: &[u8], i: usize) -> Result<(u64, usize)> {
+pub(crate) fn parse_u64_at(bytes: &[u8], i: usize) -> Result<(u64, usize)> {
     let mut end = i;
     while end < bytes.len() && bytes[end].is_ascii_digit() {
         end += 1;
@@ -9908,7 +9148,7 @@ fn lower_truncate(truncate: &sqlparser::ast::Truncate) -> Result<Statement> {
     }))
 }
 
-fn read_sql_string(bytes: &[u8], start: usize) -> Result<(String, usize)> {
+pub(crate) fn read_sql_string(bytes: &[u8], start: usize) -> Result<(String, usize)> {
     let i = skip_ws(bytes, start);
     if i >= bytes.len() || (bytes[i] != b'\'' && bytes[i] != b'"') {
         return Err(Error::new(ERR_PARSE_ERROR, "expected string literal"));
@@ -17805,5 +17045,185 @@ mod token_normalization_tests {
                     && alter.charset.as_deref() == Some("utf8mb4")
                     && alter.collate.as_deref() == Some("utf8mb4_bin")
         ));
+    }
+
+    #[test]
+    fn create_and_alter_partitions_normalize_at_token_level() {
+        // CREATE TABLE: slot order matches only real CREATE TABLE statements;
+        // `PARTITION BY` text inside strings/comments is not mistaken for DDL.
+        let stmts = parse_sql(
+            "CREATE TABLE t1 (a INT COMMENT 'PARTITION BY HASH(a)') \
+             /* PARTITION BY RANGE(a) (PARTITION p0 VALUES LESS THAN (1)) */; \
+             CREATE TABLE t2 (a INT) ENGINE=InnoDB PARTITION BY HASH(a) PARTITIONS 2; \
+             CREATE TABLE t3 (a INT) PARTITION BY RANGE(a) \
+             (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (MAXVALUE)); \
+             CREATE TABLE t4 (a INT)",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 4);
+        for (idx, expect) in [(0, false), (1, true), (2, true), (3, false)] {
+            let Statement::CreateTable(create) = &stmts[idx] else {
+                panic!("expected CREATE TABLE at {idx}");
+            };
+            assert_eq!(
+                create.partition.is_some(),
+                expect,
+                "unexpected partition for statement {idx}"
+            );
+        }
+        let Statement::CreateTable(hash) = &stmts[1] else {
+            panic!("expected CREATE TABLE");
+        };
+        let Some(option) = &hash.partition else {
+            panic!("missing partition option");
+        };
+        assert_eq!(option.tp, PartitionType::Hash);
+        assert_eq!(option.num, 2);
+        let Statement::CreateTable(range) = &stmts[2] else {
+            panic!("expected CREATE TABLE");
+        };
+        let Some(option) = &range.partition else {
+            panic!("missing range partition option");
+        };
+        assert_eq!(option.tp, PartitionType::Range);
+        assert_eq!(option.defs.len(), 2);
+        assert_eq!(option.defs[0].name, "p0");
+
+        // `/*!50100 … */` executable comments still carry partition clauses.
+        let stmts =
+            parse_sql("CREATE TABLE t (a INT) /*!50100 PARTITION BY HASH (a) PARTITIONS 2 */")
+                .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert!(matches!(
+            &create.partition,
+            Some(option) if option.tp == PartitionType::Hash && option.num == 2
+        ));
+
+        // ALTER TABLE partition maintenance forms.
+        let stmts = parse_sql(
+            "ALTER TABLE t ADD PARTITION (PARTITION p1 VALUES LESS THAN (10)); \
+             ALTER TABLE t ADD PARTITION PARTITIONS 2; \
+             ALTER TABLE t DROP PARTITION IF EXISTS p0, p1; \
+             ALTER TABLE t EXCHANGE PARTITION p0 WITH TABLE db.t2; \
+             ALTER TABLE t PARTITION BY HASH(a) PARTITIONS 4 UPDATE INDEXES (idx GLOBAL); \
+             ALTER TABLE t REORGANIZE PARTITION p0 INTO (PARTITION p0, PARTITION p1); \
+             ALTER TABLE t COALESCE PARTITION 2; \
+             ALTER TABLE t TRUNCATE PARTITION p0; \
+             ALTER TABLE t ANALYZE PARTITION p0; \
+             ALTER TABLE t REMOVE PARTITIONING; \
+             ALTER TABLE t CONVERT TO CHARACTER SET UTF8MB4 COLLATE utf8mb4_bin; \
+             ALTER TABLE t WITH VALIDATION",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 12);
+        let op = |idx: usize| partition_op_spec(&stmts, idx);
+        assert!(matches!(
+            op(0),
+            AlterTableSpec::AddPartition { defs, count: None }
+                if defs.len() == 1 && defs[0].name == "p1"
+        ));
+        assert!(matches!(
+            op(1),
+            AlterTableSpec::AddPartition { defs, count: Some(2) } if defs.is_empty()
+        ));
+        assert!(matches!(
+            op(2),
+            AlterTableSpec::DropPartition { if_exists: true, names }
+                if names == &["p0".to_string(), "p1".to_string()]
+        ));
+        assert!(matches!(
+            op(3),
+            AlterTableSpec::ExchangePartition { partition, table }
+                if partition == "p0"
+                    && table.schema.as_deref() == Some("db")
+                    && table.name == "t2"
+        ));
+        assert!(matches!(
+            op(4),
+            AlterTableSpec::Repartition { option, update_indexes }
+                if option.tp == PartitionType::Hash
+                    && option.num == 4
+                    && update_indexes.len() == 1
+                    && update_indexes[0].name == "idx"
+                    && update_indexes[0].global
+        ));
+        assert!(matches!(
+            op(5),
+            AlterTableSpec::ReorganizePartition { names, defs }
+                if names == &["p0".to_string()] && defs.len() == 2
+        ));
+        assert!(matches!(op(6), AlterTableSpec::CoalescePartition(2)));
+        assert!(matches!(
+            op(7),
+            AlterTableSpec::TruncatePartition { names } if names == &["p0".to_string()]
+        ));
+        assert!(matches!(
+            op(8),
+            AlterTableSpec::AnalyzePartition { names } if names == &["p0".to_string()]
+        ));
+        assert!(matches!(op(9), AlterTableSpec::RemovePartitioning));
+        assert!(matches!(
+            op(10),
+            AlterTableSpec::ConvertCharset { charset, collate }
+                if charset == "utf8mb4" && collate.as_deref() == Some("utf8mb4_bin")
+        ));
+        assert!(matches!(op(11), AlterTableSpec::Validation { with: true }));
+
+        // ALTER keywords inside literals/comments are not rewritten; unknown
+        // ALTER slots stay aligned with later partition operations.
+        let stmts = parse_sql(
+            "ALTER TABLE t COMMENT 'ALTER TABLE u ADD PARTITION (PARTITION p VALUES LESS THAN (1))'; \
+             ALTER TABLE t ADD COLUMN c INT; \
+             ALTER TABLE t DROP PARTITION p0",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 3);
+        assert!(matches!(
+            specs_for(&stmts, 0),
+            [AlterTableSpec::TableComment(comment)]
+                if comment == "ALTER TABLE u ADD PARTITION (PARTITION p VALUES LESS THAN (1))"
+        ));
+        assert!(matches!(
+            partition_op_spec(&stmts, 1),
+            AlterTableSpec::AddColumn { column, .. } if column.name == "c"
+        ));
+        assert!(matches!(
+            partition_op_spec(&stmts, 2),
+            AlterTableSpec::DropPartition { if_exists: false, names }
+                if names == &["p0".to_string()]
+        ));
+
+        let stmts =
+            parse_sql("SELECT 'ALTER TABLE t ADD PARTITION (PARTITION p1 VALUES LESS THAN (10))'")
+                .unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(
+                b"ALTER TABLE t ADD PARTITION (PARTITION p1 VALUES LESS THAN (10))".to_vec()
+            )
+        );
+    }
+
+    fn specs_for(stmts: &[Statement], idx: usize) -> &[AlterTableSpec] {
+        match &stmts[idx] {
+            Statement::AlterTable(alter) => alter.specs.as_slice(),
+            other => panic!("expected ALTER TABLE at {idx}, got {other:?}"),
+        }
+    }
+
+    fn partition_op_spec(stmts: &[Statement], idx: usize) -> &AlterTableSpec {
+        specs_for(stmts, idx)
+            .iter()
+            .rev()
+            .find(|spec| !matches!(spec, AlterTableSpec::Algorithm(_)))
+            .expect("ALTER TABLE has no operation spec")
     }
 }
