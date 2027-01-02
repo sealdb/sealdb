@@ -3,9 +3,9 @@ use std::any::TypeId;
 use sqlparser::ast::{
     BeginTransactionKind, BinaryOperator, CastKind, ColumnOption, ContextModifier, DataType,
     DateTimeField, Expr, ExtractSyntax, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, Ident, Interval, ObjectName, ObjectType,
-    OptimizerHint, OptimizerHintStyle, Set, SetAssignment, Statement, TransactionModifier,
-    UnaryOperator, Value,
+    FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, Interval, ObjectName, ObjectType,
+    OptimizerHint, OptimizerHintStyle, SelectItem, Set, SetAssignment, SetExpr, Statement,
+    TableFactor, TransactionModifier, UnaryOperator, Value,
 };
 use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
@@ -8291,6 +8291,348 @@ pub(crate) fn rewrite_user_ddl(sql: &str) -> Result<(String, Vec<UserDdlExtra>),
     }
     out.push_str(&sql[last..]);
     Ok((out, extras))
+}
+
+/// Plain table reference for the right arm of a comma join: `t2` or `t2 alias`
+/// (identifiers may be schema-qualified / backtick-quoted).
+fn simple_update_table_side(item: &str) -> Option<String> {
+    let text = item.trim();
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let names: Vec<&str> = match tokens.as_slice() {
+        [name] => vec![name],
+        [name, alias] => vec![name, alias],
+        [name, as_kw, alias] if as_kw.eq_ignore_ascii_case("as") => vec![name, alias],
+        _ => return None,
+    };
+    let identifier = |token: &str| {
+        let token = token.trim_matches('`');
+        !token.is_empty()
+            && token
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')
+    };
+    if !names.iter().all(|token| identifier(token)) {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+/// Alias of a simple derived UPDATE arm: `(SELECT …) [AS] t2` → `t2`.
+fn derived_update_alias(item: &str) -> Option<String> {
+    let text = item.trim();
+    let close = text.rfind(')')?;
+    let mut rest = text[close + 1..].trim();
+    if rest.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("as")) {
+        rest = rest[2..].trim_start();
+    }
+    let alias = rest.trim_matches('`');
+    (!alias.is_empty()).then(|| alias.to_string())
+}
+
+/// Whether a comma-UPDATE arm is a parenthesized derived table with an alias
+/// the flattener refused to rewrite (`(SELECT DISTINCT …) t2`). Such an arm
+/// stays a subquery in the JOIN: unlike a plain projection, folding it into
+/// the base table would change the rows it contributes.
+fn is_derived_update_side(item: &str) -> bool {
+    let text = item.trim();
+    let Some(close) = text.rfind(')') else {
+        return false;
+    };
+    if !text.starts_with('(') || close == 0 {
+        return false;
+    }
+    let mut alias = text[close + 1..].trim();
+    if alias.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("as")) {
+        alias = alias[2..].trim_start();
+    }
+    let alias = alias.trim_matches('`');
+    !alias.is_empty() && alias.split_whitespace().count() == 1
+}
+
+/// `(SELECT a, b FROM t) t2` → `t t2` when the subquery only projects base
+/// columns with no grouping, ordering, or limit. A `WHERE` clause is kept as
+/// the returned second element so the caller can splice it into the JOIN's
+/// `ON` condition; the alias stays on the base table so outer references still
+/// resolve.
+fn rewrite_simple_derived_update_side(item: &str) -> Option<(String, Option<String>)> {
+    let text = item.trim();
+    let open = text.find('(')?;
+    let close = text.rfind(')')?;
+    if !text[..open].trim().is_empty() {
+        return None;
+    }
+    let mut alias = text[close + 1..].trim();
+    if alias.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("as")) {
+        alias = alias[2..].trim_start();
+    }
+    if alias.is_empty() || alias.split_whitespace().count() != 1 {
+        return None;
+    }
+    let inner = &text[open + 1..close];
+    let stmts = Parser::parse_sql(&dialect(), inner).ok()?;
+    let [Statement::Query(query)] = stmts.as_slice() else {
+        return None;
+    };
+    if query.with.is_some() {
+        return None;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    if select.having.is_some()
+        || query.order_by.is_some()
+        || query.limit_clause.is_some()
+        || select.from.len() != 1
+        || !select.from[0].joins.is_empty()
+        || select.distinct.is_some()
+        || !matches!(select.group_by, GroupByExpr::Expressions(ref e, ref m) if e.is_empty() && m.is_empty())
+    {
+        return None;
+    }
+    if !select.projection.iter().all(|field| {
+        matches!(
+            field,
+            SelectItem::UnnamedExpr(Expr::Identifier(_))
+                | SelectItem::UnnamedExpr(Expr::CompoundIdentifier(_))
+                | SelectItem::Wildcard(_)
+        )
+    }) {
+        return None;
+    }
+    let TableFactor::Table {
+        name, alias: None, ..
+    } = &select.from[0].relation
+    else {
+        return None;
+    };
+    // The derived predicate moves out of the subquery's scope, so bind its
+    // unqualified columns to the derived alias (the alias stays on the base
+    // table). A subquery inside the predicate has its own scope and a shape
+    // this text rewrite cannot follow, so those arms stay unsupported.
+    let base = name
+        .0
+        .last()
+        .map(|part| match part {
+            sqlparser::ast::ObjectNamePart::Identifier(ident) => ident.value.clone(),
+            sqlparser::ast::ObjectNamePart::Function(func) => func.name.value.clone(),
+        })
+        .unwrap_or_default();
+    let cond = match &select.selection {
+        None => None,
+        Some(selection) => {
+            let mut selection = selection.clone();
+            if !qualify_derived_columns(&mut selection, alias, &base) {
+                return None;
+            }
+            Some(selection.to_string())
+        }
+    };
+    Some((format!("{name} {alias}"), cond))
+}
+
+/// Bind every column reference in a derived-table predicate to `alias`:
+/// unqualified columns gain the alias, and columns written against the base
+/// table (`t1.c`) are renamed, because the flattened join arm carries the
+/// derived alias while the executor evaluates the `ON` against it.
+/// Returns `false` for expression shapes whose scope this rewrite cannot
+/// follow (subqueries, and constructs with unhandled sub-expressions).
+fn qualify_derived_columns(expr: &mut Expr, alias: &str, base: &str) -> bool {
+    match expr {
+        Expr::Identifier(ident) => {
+            let column = ident.clone();
+            *expr = Expr::CompoundIdentifier(vec![sqlparser::ast::Ident::new(alias), column]);
+            true
+        }
+        Expr::CompoundIdentifier(parts) => {
+            if parts.len() == 2 && parts[0].value.eq_ignore_ascii_case(base) {
+                parts[0] = sqlparser::ast::Ident::new(alias);
+            }
+            true
+        }
+        Expr::Value(_) => true,
+        Expr::BinaryOp { left, right, .. } => {
+            qualify_derived_columns(left, alias, base)
+                && qualify_derived_columns(right, alias, base)
+        }
+        Expr::UnaryOp { expr, .. }
+        | Expr::Nested(expr)
+        | Expr::Cast { expr, .. }
+        | Expr::IsNull(expr)
+        | Expr::IsNotNull(expr)
+        | Expr::IsTrue(expr)
+        | Expr::IsNotTrue(expr)
+        | Expr::IsFalse(expr)
+        | Expr::IsNotFalse(expr)
+        | Expr::IsUnknown(expr)
+        | Expr::IsNotUnknown(expr) => qualify_derived_columns(expr, alias, base),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            qualify_derived_columns(expr, alias, base)
+                && qualify_derived_columns(low, alias, base)
+                && qualify_derived_columns(high, alias, base)
+        }
+        Expr::InList { expr, list, .. } => {
+            qualify_derived_columns(expr, alias, base)
+                && list
+                    .iter_mut()
+                    .all(|item| qualify_derived_columns(item, alias, base))
+        }
+        Expr::Function(function) => match &mut function.args {
+            FunctionArguments::List(list) => list.args.iter_mut().all(|arg| match arg {
+                FunctionArg::Unnamed(FunctionArgExpr::Expr(expr)) => {
+                    qualify_derived_columns(expr, alias, base)
+                }
+                _ => false,
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// MySQL `UPDATE t1, (SELECT ...) t2 SET ...` — sqlparser only accepts a single
+/// table-with-joins before SET. Rewrite the simple derived-table arm into a
+/// JOIN against its base table when the subquery is a plain projection and
+/// return the derived aliases that need to be tracked by lowering.
+pub(crate) fn rewrite_update_comma_join(sql: &str) -> Result<(String, Vec<String>), Error> {
+    if !sql_contains_ignore_case(sql, "update") {
+        return Ok((sql.to_string(), Vec::new()));
+    }
+    let dialect = TiDBDialect::new();
+    let Ok(tokens) = Tokenizer::new(&dialect, sql)
+        .with_unescape(true)
+        .tokenize_with_location()
+    else {
+        return Ok((sql.to_string(), Vec::new()));
+    };
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut aliases: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if !token_is_unquoted_word(&tokens[i].token, "UPDATE") {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut set_idx = None;
+        let mut j = i + 1;
+        while j < tokens.len() {
+            match &tokens[j].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                Token::SemiColon => break,
+                token if depth == 0 && token_is_unquoted_word(token, "SET") => {
+                    set_idx = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let Some(set_idx) = set_idx else {
+            i += 1;
+            continue;
+        };
+        let mut commas = Vec::new();
+        let mut comma_depth = 0i32;
+        for (idx, token) in tokens.iter().enumerate().take(set_idx).skip(i + 1) {
+            match &token.token {
+                Token::LParen => comma_depth += 1,
+                Token::RParen => comma_depth -= 1,
+                Token::Comma if comma_depth == 0 => commas.push(idx),
+                _ => {}
+            }
+        }
+        if commas.is_empty() {
+            i += 1;
+            continue;
+        }
+        let Some(start_offset) = location_byte_offset(sql, tokens[i].span.start) else {
+            i += 1;
+            continue;
+        };
+        let Some(set_offset) = location_byte_offset(sql, tokens[set_idx].span.start) else {
+            i += 1;
+            continue;
+        };
+        let mut comma_offsets = Vec::with_capacity(commas.len());
+        let mut offsets_ok = true;
+        for &comma in &commas {
+            if let Some(start) = location_byte_offset(sql, tokens[comma].span.start)
+                && let Some(end) = location_byte_offset(sql, tokens[comma].span.end)
+            {
+                comma_offsets.push((start, end));
+            } else {
+                offsets_ok = false;
+                break;
+            }
+        }
+        if !offsets_ok {
+            i += 1;
+            continue;
+        }
+        let mut fragment = String::new();
+        fragment.push_str(&sql[start_offset..comma_offsets[0].0]);
+        let mut statement_aliases = Vec::new();
+        let mut rewrite_ok = true;
+        for (pos, &(_, comma_end)) in comma_offsets.iter().enumerate() {
+            let arm_end = comma_offsets
+                .get(pos + 1)
+                .map_or(set_offset, |(start, _)| *start);
+            let arm = &sql[comma_end..arm_end];
+            let (text, cond) = match rewrite_simple_derived_update_side(arm) {
+                Some(right) => {
+                    if let Some(alias) = derived_update_alias(arm) {
+                        statement_aliases.push(alias);
+                    }
+                    right
+                }
+                None => match simple_update_table_side(arm) {
+                    Some(right) => (right, None),
+                    // A derived arm the flattener cannot follow (DISTINCT,
+                    // aggregation, …) stays a subquery: the JOIN keeps its own
+                    // scope, and lowering turns it into an inline CTE.
+                    None if is_derived_update_side(arm) => (arm.trim().to_string(), None),
+                    None => {
+                        rewrite_ok = false;
+                        break;
+                    }
+                },
+            };
+            fragment.push_str(" JOIN ");
+            fragment.push_str(&text);
+            match cond {
+                // A derived table with a `WHERE` is flattened into its base
+                // table; its predicate joins as the ON condition (inner join,
+                // so this is equivalent to merging it into the outer WHERE).
+                Some(cond) => fragment.push_str(&format!(" ON ({cond}) ")),
+                None => fragment.push_str(" ON TRUE "),
+            }
+        }
+        if !rewrite_ok {
+            i += 1;
+            continue;
+        }
+        replacements.push((start_offset, set_offset, fragment));
+        aliases.extend(statement_aliases);
+        i = set_idx;
+    }
+    if replacements.is_empty() {
+        return Ok((sql.to_string(), aliases));
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    for (start, end, fragment) in replacements {
+        if start < last || end > sql.len() || start > end {
+            continue;
+        }
+        out.push_str(&sql[last..start]);
+        out.push_str(&fragment);
+        last = end;
+    }
+    out.push_str(&sql[last..]);
+    Ok((out, aliases))
 }
 
 fn create_table_is_temporary_tokens(tokens: &[TokenWithSpan], create: usize) -> bool {
