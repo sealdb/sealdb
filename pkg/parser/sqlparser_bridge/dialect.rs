@@ -39,7 +39,10 @@ use crate::ast::misc::{
     ShowVarScope, ShutdownStmt, SplitRegionStmt, TableLockItem, TableLockType, TraceStmt,
     UnlockStatsStmt, UserIdentity, UserSpec, UserToUser,
 };
-use sealdb_errno::{ERR_PARSE_ERROR, ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE, Error};
+use sealdb_errno::{
+    ERR_PARSE_ERROR, ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE, ERR_UNSUPPORTED_DDL_OPERATION,
+    Error,
+};
 
 /// TiDB-facing dialect. sqlparser's MySQL dialect is the starting point;
 /// extra TiDB syntax is handled by dialect hooks + lowering.
@@ -5947,6 +5950,600 @@ fn normalize_create_table_checks_tokens(
     (out, create_checks)
 }
 
+#[derive(Default)]
+pub(crate) struct TidbTableOptionExtras {
+    pub shard_row_id_bits: Option<u32>,
+    pub pre_split_regions: Option<u32>,
+    pub auto_id_cache: Option<String>,
+    pub auto_random_base: Option<i64>,
+    pub partial_index_predicates: Vec<(String, String)>,
+    pub error: Option<Error>,
+}
+
+#[derive(Clone, Copy)]
+enum TidbTableOptionKind {
+    PreSplitRegions,
+    ShardRowIdBits,
+    AutoIdCache,
+    AutoRandomBase,
+}
+
+fn tidb_table_option_kind(token: &Token) -> Option<TidbTableOptionKind> {
+    if token_is_unquoted_word(token, "PRE_SPLIT_REGIONS") {
+        Some(TidbTableOptionKind::PreSplitRegions)
+    } else if token_is_unquoted_word(token, "SHARD_ROW_ID_BITS") {
+        Some(TidbTableOptionKind::ShardRowIdBits)
+    } else if token_is_unquoted_word(token, "AUTO_ID_CACHE") {
+        Some(TidbTableOptionKind::AutoIdCache)
+    } else if token_is_unquoted_word(token, "AUTO_RANDOM_BASE") {
+        Some(TidbTableOptionKind::AutoRandomBase)
+    } else {
+        None
+    }
+}
+
+fn tidb_table_option_value(
+    tokens: &[TokenWithSpan],
+    index: usize,
+    stop: usize,
+) -> Option<(usize, String)> {
+    let mut j = next_non_trivia_token(tokens, index + 1);
+    if j >= stop {
+        return None;
+    }
+    if matches!(tokens.get(j).map(|t| &t.token), Some(Token::Eq)) {
+        j = next_non_trivia_token(tokens, j + 1);
+        if j >= stop {
+            return None;
+        }
+    }
+    match tokens.get(j).map(|t| &t.token) {
+        Some(Token::Number(value, _))
+            if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some((j, value.clone()))
+        }
+        _ => None,
+    }
+}
+
+fn partial_index_name_piece(token: &Token) -> Option<String> {
+    match token {
+        Token::Word(word) => Some(word.value.clone()),
+        Token::LParen => Some("(".to_string()),
+        Token::RParen => Some(")".to_string()),
+        Token::Comma => Some(",".to_string()),
+        Token::Number(value, _) => Some(value.clone()),
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn partial_index_name_tokens(tokens: &[TokenWithSpan], start: usize, end: usize) -> Option<String> {
+    let mut pieces = Vec::new();
+    for token in &tokens[start..end] {
+        if matches!(token.token, Token::Whitespace(_)) {
+            continue;
+        }
+        if let Some(piece) = partial_index_name_piece(&token.token) {
+            pieces.push(piece);
+        }
+    }
+    let keyword = pieces.iter().position(|piece| {
+        piece.eq_ignore_ascii_case("key") || piece.eq_ignore_ascii_case("index")
+    })?;
+    if keyword > 0 && pieces[keyword - 1].eq_ignore_ascii_case("primary") {
+        return Some("PRIMARY".to_string());
+    }
+    let open = keyword
+        + 1
+        + pieces[keyword + 1..]
+            .iter()
+            .position(|piece| piece == "(")?;
+    if open > keyword + 1 {
+        return Some(pieces[keyword + 1].clone());
+    }
+    let first = pieces.get(open + 1)?;
+    if first == "(" {
+        Some("expression_index".to_string())
+    } else {
+        Some(first.clone())
+    }
+}
+
+fn item_mentions_primary_key_tokens(tokens: &[TokenWithSpan], start: usize, end: usize) -> bool {
+    let mut prev_primary = false;
+    for token in &tokens[start..end] {
+        if matches!(token.token, Token::Whitespace(_)) {
+            continue;
+        }
+        if token_is_unquoted_word(&token.token, "PRIMARY") {
+            prev_primary = true;
+            continue;
+        }
+        if prev_primary && token_is_unquoted_word(&token.token, "KEY") {
+            return true;
+        }
+        prev_primary = false;
+    }
+    false
+}
+
+fn last_significant_token(tokens: &[TokenWithSpan]) -> Option<&TokenWithSpan> {
+    tokens
+        .iter()
+        .rev()
+        .find(|token| !matches!(token.token, Token::Whitespace(_)))
+}
+
+fn last_significant_is_rparen(tokens: &[TokenWithSpan]) -> bool {
+    last_significant_token(tokens).is_some_and(|token| matches!(token.token, Token::RParen))
+}
+
+fn last_significant_is_global_anchor(tokens: &[TokenWithSpan]) -> bool {
+    last_significant_token(tokens).is_some_and(|token| {
+        matches!(token.token, Token::RParen)
+            || token_is_unquoted_word(&token.token, "KEY")
+            || token_is_unquoted_word(&token.token, "CLUSTERED")
+            || token_is_unquoted_word(&token.token, "NONCLUSTERED")
+    })
+}
+
+fn global_index_marker_tokens(source: &TokenWithSpan) -> [TokenWithSpan; 3] {
+    [
+        replacement_word("COMMENT", source),
+        space_token(source.span),
+        TokenWithSpan {
+            token: Token::SingleQuotedString(GLOBAL_INDEX_MARKER.to_string()),
+            span: source.span,
+        },
+    ]
+}
+
+fn push_partial_index_predicate(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    item_start: usize,
+    where_idx: usize,
+    pred_end: usize,
+    extras: &mut TidbTableOptionExtras,
+) {
+    let first = next_non_trivia_token(tokens, where_idx + 1);
+    if first >= pred_end {
+        return;
+    }
+    let last = pred_end - 1;
+    let Some(predicate) = token_range_source_text_trimmed(sql, tokens, first, last) else {
+        return;
+    };
+    if let Some(name) = partial_index_name_tokens(tokens, item_start, where_idx) {
+        extras.partial_index_predicates.push((name, predicate));
+    }
+}
+
+fn statement_end_token(tokens: &[TokenWithSpan], start: usize) -> usize {
+    tokens[start..]
+        .iter()
+        .position(|token| matches!(token.token, Token::SemiColon))
+        .map_or(tokens.len(), |rel| start + rel)
+}
+
+fn is_alter_table_statement_tokens(tokens: &[TokenWithSpan], alter: usize) -> bool {
+    let table = next_non_trivia_token(tokens, alter + 1);
+    tokens
+        .get(table)
+        .is_some_and(|token| token_is_unquoted_word(&token.token, "TABLE"))
+}
+
+fn is_create_index_statement_tokens(tokens: &[TokenWithSpan], create: usize) -> bool {
+    let mut i = next_non_trivia_token(tokens, create + 1);
+    if tokens
+        .get(i)
+        .is_some_and(|token| token_is_unquoted_word(&token.token, "UNIQUE"))
+    {
+        i = next_non_trivia_token(tokens, i + 1);
+    }
+    tokens
+        .get(i)
+        .is_some_and(|token| token_is_unquoted_word(&token.token, "INDEX"))
+}
+
+fn alter_table_body_start_token(tokens: &[TokenWithSpan], alter: usize) -> Option<usize> {
+    let table = next_non_trivia_token(tokens, alter + 1);
+    if !tokens
+        .get(table)
+        .is_some_and(|token| token_is_unquoted_word(&token.token, "TABLE"))
+    {
+        return None;
+    }
+    let name_start = next_non_trivia_token(tokens, table + 1);
+    let after_name = qualified_ident_tokens_end(tokens, name_start)?;
+    Some(next_non_trivia_token(tokens, after_name))
+}
+
+fn alter_predicate_end_token(tokens: &[TokenWithSpan], where_idx: usize, end: usize) -> usize {
+    let mut depth = 0i32;
+    let mut j = where_idx + 1;
+    while j < end {
+        match &tokens[j].token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            Token::Comma if depth == 0 => break,
+            _ => {}
+        }
+        j += 1;
+    }
+    j
+}
+
+fn normalize_create_table_item_tokens(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+    out: &mut Vec<TokenWithSpan>,
+    extras: &mut TidbTableOptionExtras,
+) {
+    let mut depth = 0i32;
+    let mut j = start;
+    while j < end {
+        let token = &tokens[j];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            j += 1;
+            continue;
+        }
+        match &token.token {
+            Token::LParen => {
+                depth += 1;
+                out.push(token.clone());
+                j += 1;
+                continue;
+            }
+            Token::RParen => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                out.push(token.clone());
+                j += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if token_is_unquoted_word(&token.token, "WHERE")
+            && depth == 0
+            && last_significant_is_rparen(out)
+        {
+            push_partial_index_predicate(sql, tokens, start, j, end, extras);
+            return;
+        }
+        if token_is_unquoted_word(&token.token, "LOCAL") && last_significant_is_rparen(out) {
+            out.push(space_token(token.span));
+            j += 1;
+            continue;
+        }
+        if token_is_unquoted_word(&token.token, "CLUSTERED")
+            || token_is_unquoted_word(&token.token, "NONCLUSTERED")
+        {
+            if item_mentions_primary_key_tokens(tokens, start, j) {
+                out.push(token.clone());
+            } else {
+                out.push(space_token(token.span));
+            }
+            j += 1;
+            continue;
+        }
+        if token_is_unquoted_word(&token.token, "GLOBAL") {
+            if last_significant_is_global_anchor(out) {
+                out.extend(global_index_marker_tokens(token));
+            } else {
+                out.push(token.clone());
+            }
+            j += 1;
+            continue;
+        }
+        out.push(token.clone());
+        j += 1;
+    }
+}
+
+fn normalize_create_table_tail_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+    out: &mut Vec<TokenWithSpan>,
+    extras: &mut TidbTableOptionExtras,
+) {
+    let mut j = start;
+    while j < end {
+        let token = &tokens[j];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            j += 1;
+            continue;
+        }
+        if let Some(kind) = tidb_table_option_kind(&token.token)
+            && let Some((num_idx, raw)) = tidb_table_option_value(tokens, j, end)
+        {
+            match kind {
+                TidbTableOptionKind::PreSplitRegions => {
+                    extras.pre_split_regions = Some(raw.parse::<u32>().unwrap_or(0));
+                }
+                TidbTableOptionKind::ShardRowIdBits => {
+                    extras.shard_row_id_bits = Some(raw.parse::<u32>().unwrap_or(0));
+                }
+                TidbTableOptionKind::AutoIdCache => {
+                    extras.auto_id_cache = Some(raw);
+                }
+                TidbTableOptionKind::AutoRandomBase => {
+                    extras.auto_random_base = Some(raw.parse::<i64>().unwrap_or(0));
+                }
+            }
+            out.push(space_token(token.span));
+            j = num_idx + 1;
+            continue;
+        }
+        out.push(token.clone());
+        j += 1;
+    }
+}
+
+fn normalize_create_table_statement_tokens(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+    out: &mut Vec<TokenWithSpan>,
+    extras: &mut TidbTableOptionExtras,
+) {
+    let Some(open) = create_table_affinity_open(tokens, start) else {
+        out.extend_from_slice(&tokens[start..end]);
+        return;
+    };
+    let Some(close) = matching_token_paren(tokens, open) else {
+        out.extend_from_slice(&tokens[start..end]);
+        return;
+    };
+    out.extend_from_slice(&tokens[start..=open]);
+    let mut item_start = open + 1;
+    let mut depth = 0i32;
+    let mut j = open + 1;
+    while j < close {
+        match &tokens[j].token {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+            }
+            Token::Comma if depth == 0 => {
+                normalize_create_table_item_tokens(sql, tokens, item_start, j, out, extras);
+                out.push(tokens[j].clone());
+                item_start = j + 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    if item_start <= close {
+        normalize_create_table_item_tokens(sql, tokens, item_start, close, out, extras);
+    }
+    out.push(tokens[close].clone());
+    normalize_create_table_tail_tokens(tokens, close + 1, end, out, extras);
+}
+
+fn normalize_create_index_statement_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+    out: &mut Vec<TokenWithSpan>,
+) {
+    let mut j = start;
+    while j < end {
+        let token = &tokens[j];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            j += 1;
+            continue;
+        }
+        if token_is_unquoted_word(&token.token, "LOCAL") && last_significant_is_rparen(out) {
+            out.push(space_token(token.span));
+            j += 1;
+            continue;
+        }
+        if token_is_unquoted_word(&token.token, "CLUSTERED")
+            || token_is_unquoted_word(&token.token, "NONCLUSTERED")
+        {
+            out.push(space_token(token.span));
+            j += 1;
+            continue;
+        }
+        if token_is_unquoted_word(&token.token, "GLOBAL") {
+            if last_significant_is_global_anchor(out) {
+                out.extend(global_index_marker_tokens(token));
+            } else {
+                out.push(token.clone());
+            }
+            j += 1;
+            continue;
+        }
+        out.push(token.clone());
+        j += 1;
+    }
+}
+
+fn normalize_alter_table_statement_tokens(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+    out: &mut Vec<TokenWithSpan>,
+    extras: &mut TidbTableOptionExtras,
+) {
+    for j in start..end {
+        if token_is_unquoted_word(&tokens[j].token, "PRE_SPLIT_REGIONS")
+            && tidb_table_option_value(tokens, j, end).is_some()
+        {
+            extras.error = Some(Error::new(
+                ERR_UNSUPPORTED_DDL_OPERATION,
+                "This type of ALTER TABLE is currently unsupported",
+            ));
+            return;
+        }
+    }
+    let body_start = alter_table_body_start_token(tokens, start)
+        .unwrap_or_else(|| next_non_trivia_token(tokens, start + 1));
+    let mut item_start = body_start;
+    let mut depth = 0i32;
+    let mut j = start;
+    while j < end {
+        let token = &tokens[j];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            j += 1;
+            continue;
+        }
+        match &token.token {
+            Token::LParen => {
+                depth += 1;
+                out.push(token.clone());
+                j += 1;
+                continue;
+            }
+            Token::RParen => {
+                if depth > 0 {
+                    depth -= 1;
+                }
+                out.push(token.clone());
+                j += 1;
+                continue;
+            }
+            Token::Comma if depth == 0 => {
+                out.push(token.clone());
+                if j >= body_start {
+                    item_start = j + 1;
+                }
+                j += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if token_is_unquoted_word(&token.token, "WHERE")
+            && depth == 0
+            && j >= body_start
+            && last_significant_is_rparen(out)
+        {
+            let pred_end = alter_predicate_end_token(tokens, j, end);
+            push_partial_index_predicate(sql, tokens, item_start, j, pred_end, extras);
+            j = pred_end;
+            continue;
+        }
+        if token_is_unquoted_word(&token.token, "LOCAL") && last_significant_is_rparen(out) {
+            out.push(space_token(token.span));
+            j += 1;
+            continue;
+        }
+        if token_is_unquoted_word(&token.token, "CLUSTERED")
+            || token_is_unquoted_word(&token.token, "NONCLUSTERED")
+        {
+            if j >= body_start && item_mentions_primary_key_tokens(tokens, item_start, j) {
+                out.push(token.clone());
+            } else {
+                out.push(space_token(token.span));
+            }
+            j += 1;
+            continue;
+        }
+        if token_is_unquoted_word(&token.token, "GLOBAL") {
+            if last_significant_is_global_anchor(out) {
+                out.extend(global_index_marker_tokens(token));
+            } else {
+                out.push(token.clone());
+            }
+            j += 1;
+            continue;
+        }
+        out.push(token.clone());
+        j += 1;
+    }
+}
+
+/// Normalize TiDB/MySQL `CREATE TABLE` / `CREATE INDEX` / `ALTER TABLE`
+/// extensions sqlparser rejects, on the token stream:
+/// - TiDB table options `PRE_SPLIT_REGIONS`, `SHARD_ROW_ID_BITS`,
+///   `AUTO_ID_CACHE`, `AUTO_RANDOM_BASE` (extracted for lowering);
+/// - partial-index `WHERE <predicate>` clauses (recorded per index name);
+/// - non-primary `CLUSTERED` / `NONCLUSTERED`, `LOCAL`, and `GLOBAL` index
+///   options (the latter smuggled through an index `COMMENT` marker).
+fn normalize_tidb_table_options_tokens(
+    sql: &str,
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, TidbTableOptionExtras) {
+    let mut extras = TidbTableOptionExtras::default();
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "CREATE")
+                && is_create_table_statement_tokens(&tokens, i)
+            {
+                let end = statement_end_token(&tokens, i);
+                normalize_create_table_statement_tokens(
+                    sql,
+                    &tokens,
+                    i,
+                    end,
+                    &mut out,
+                    &mut extras,
+                );
+                i = end;
+                continue;
+            }
+            if token_is_unquoted_word(&token.token, "CREATE")
+                && is_create_index_statement_tokens(&tokens, i)
+            {
+                let end = statement_end_token(&tokens, i);
+                normalize_create_index_statement_tokens(&tokens, i, end, &mut out);
+                i = end;
+                continue;
+            }
+            if token_is_unquoted_word(&token.token, "ALTER")
+                && is_alter_table_statement_tokens(&tokens, i)
+            {
+                let end = statement_end_token(&tokens, i);
+                normalize_alter_table_statement_tokens(sql, &tokens, i, end, &mut out, &mut extras);
+                if extras.error.is_some() {
+                    return (out, extras);
+                }
+                i = end;
+                continue;
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    (out, extras)
+}
+
 /// Name text for a `PREPARE <name> FROM …` statement: identifiers keep their
 /// original spelling (including backticks); quoted string names become
 /// backtick-quoted identifiers.
@@ -9528,6 +10125,15 @@ fn parse_alter_partition_op(
         && let Some(options) = super::lower::parse_alter_table_options(body_text)
         && !(options.len() == 1 && options[0].0 == "COMMENT" && options[0].1.starts_with('\''))
     {
+        if options
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("PRE_SPLIT_REGIONS"))
+        {
+            return Err(Error::new(
+                ERR_UNSUPPORTED_DDL_OPERATION,
+                "This type of ALTER TABLE is currently unsupported",
+            ));
+        }
         return Ok(Some((AlterPartOp::Options(options), stmt_end_byte)));
     }
 
@@ -12638,6 +13244,12 @@ pub(crate) struct ParsedStatements {
     pub create_affinities: Vec<Option<String>>,
     pub create_checks: Vec<Vec<CheckDef>>,
     pub create_placement: Vec<Option<String>>,
+    pub shard_row_id_bits: Option<u32>,
+    pub pre_split_regions: Option<u32>,
+    pub auto_id_cache: Option<String>,
+    pub auto_random_base: Option<i64>,
+    pub partial_index_predicates: Vec<(String, String)>,
+    pub tidb_table_error: Option<Error>,
     pub analyze_extras: AnalyzeTableExtras,
     pub analyze_incremental: bool,
     pub sequence_ddl_extras: SequenceDdlExtras,
@@ -12671,6 +13283,13 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let (tokens, create_placement) = normalize_create_table_placement_tokens(tokens);
     let (tokens, create_checks) = normalize_create_table_checks_tokens(sql, tokens);
     let (tokens, create_affinities) = normalize_affinity_options_tokens(tokens);
+    let (tokens, tidb_table_options) = normalize_tidb_table_options_tokens(sql, tokens);
+    if let Some(err) = tidb_table_options.error {
+        return Ok(ParsedStatements {
+            tidb_table_error: Some(err),
+            ..Default::default()
+        });
+    }
     let tokens = normalize_type_alias_tokens(tokens);
     let tokens = strip_delete_star_targets_tokens(tokens);
     let tokens = normalize_lock_in_share_mode_tokens(tokens);
@@ -12723,6 +13342,12 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         create_affinities,
         create_checks,
         create_placement,
+        shard_row_id_bits: tidb_table_options.shard_row_id_bits,
+        pre_split_regions: tidb_table_options.pre_split_regions,
+        auto_id_cache: tidb_table_options.auto_id_cache,
+        auto_random_base: tidb_table_options.auto_random_base,
+        partial_index_predicates: tidb_table_options.partial_index_predicates,
+        tidb_table_error: None,
         analyze_extras,
         analyze_incremental,
         sequence_ddl_extras,

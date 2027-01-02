@@ -789,3 +789,13 @@
   - 新增 parser 单测 `create_and_alter_partitions_normalize_at_token_level`：覆盖 CREATE 分区槽位对齐（含无分区/哈希/范围、字符串与注释内同形文本不误改、`/*!50100 … */` 可执行注释分区）与 ALTER 12 类操作（`ADD`/`DROP`/`EXCHANGE`/`REPARTITION`/`REORGANIZE`/`COALESCE`/`TRUNCATE`/`ANALYZE`/`REMOVE PARTITIONING`/`CONVERT CHARSET`/`VALIDATION`）、多语句槽位对齐与普通/字符串内 `ALTER TABLE … ADD PARTITION` 不误改。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（182 passed）；`cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → PASS（255/255）；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 79. 修复记录（2027-01-02，AU-025 部分：TiDB `CREATE/ALTER TABLE` 表选项与部分索引 token 级规范化）
+
+- **问题**：`strip_tidb_create_table_options` 在解析前逐字节扫描并原地切片改写全文，手写引号/括号/注释/行尾边界提取 TiDB 表选项（`PRE_SPLIT_REGIONS`/`SHARD_ROW_ID_BITS`/`AUTO_ID_CACHE`/`AUTO_RANDOM_BASE`）、部分索引 `WHERE` 谓词（`CREATE TABLE` 表体索引与 `ALTER TABLE … ADD INDEX (c) WHERE …`）、`LOCAL`/非主键 `CLUSTERED`/`NONCLUSTERED` 剥离及 `GLOBAL` 索引标记，并检测 `ALTER TABLE … pre_split_regions=…`（8200），依赖 `scan_partial_predicate_end`/`partial_index_name`/`item_mentions_primary_key`/`trim_trailing_ws_and_comments` 字节扫描辅助；字符串/注释内同形文本与多语句槽位对齐依赖手写扫描器。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_tidb_table_options_tokens` token pass，按 `;` 分段并在语句起始识别未加引号 `CREATE TABLE`/`CREATE INDEX`/`ALTER TABLE`；`normalize_create_table_statement_tokens` 在顶层括号后解析并剥离表选项、在表体索引项中剥离部分索引 `WHERE <predicate>`、`LOCAL` 与非主键 `CLUSTERED`/`NONCLUSTERED`，对 `GLOBAL` 索引注入既有 `COMMENT 'sealdb_global_index'` 标记；`normalize_create_index_statement_tokens` 处理 `GLOBAL`/部分索引谓词；`normalize_alter_table_statement_tokens` 处理 `ADD INDEX … WHERE …` 并在 `ALTER TABLE … PRE_SPLIT_REGIONS` 时以 `ERR_UNSUPPORTED_DDL_OPERATION` 报错 8200；结果收集到 `TidbTableOptionExtras` 并随 `ParsedStatements` 返回，字符串/注释/引号标识符由 tokenizer 区分。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `strip_tidb_create_table_options` 及其字节扫描辅助 `scan_partial_predicate_end`/`partial_index_name`/`item_mentions_primary_key`/`trim_trailing_ws_and_comments`；流水线改为消费 `ParsedStatements` 的表选项与部分索引谓词并写入 `ParseContext`。
+  - 新增 parser 单测 `tidb_table_options_and_partial_indexes_normalize_at_token_level`：覆盖表选项、`CREATE TABLE` 部分索引与 `LOCAL`/`GLOBAL`/`CLUSTERED` 索引选项、`CREATE INDEX`/`ALTER TABLE ADD INDEX` 谓词及 `ALTER TABLE … PRE_SPLIT_REGIONS` 的 8200 错误。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（183 passed）；`./tests/integrationtest/run-tests.sh -s memory` → PASS（255/255）；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。

@@ -588,8 +588,9 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // original text so the TiDB parse-error column matches.
     validate_temporal_precision_calls(sql)?;
     // TiDB `CREATE TABLE (... PRIMARY KEY (c) CLUSTERED) pre_split_regions=2`:
-    // drop index-option/table-option clauses sqlparser rejects.
-    let rewritten = strip_tidb_create_table_options(sql, ctx)?;
+    // table options, partial-index predicates and index placement options are
+    // normalized on the token stream in `dialect.rs`.
+    let rewritten = sql.to_string();
     // Extract TiDB `TTL = expr` before the composite-interval rewrite below so
     // the stored TTL expression keeps its original unit spelling.
     let (rewritten, ttls) = rewrite_create_table_ttl(&rewritten)?;
@@ -626,6 +627,9 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     if let Some(err) = parsed.load_data_error {
         return Err(err);
     }
+    if let Some(err) = parsed.tidb_table_error {
+        return Err(err);
+    }
     if parsed.analyze_incremental {
         return Err(Error::new(
             ERR_UNKNOWN_ERROR,
@@ -633,6 +637,13 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
              so this will have no effect",
         ));
     }
+    ctx.pending_shard_row_id_bits.set(parsed.shard_row_id_bits);
+    ctx.pending_pre_split_regions.set(parsed.pre_split_regions);
+    *ctx.pending_auto_id_cache.borrow_mut() = parsed.auto_id_cache;
+    ctx.pending_auto_random_base.set(parsed.auto_random_base);
+    ctx.pending_partial_index_predicates
+        .borrow_mut()
+        .extend(parsed.partial_index_predicates);
     let stmts = parsed.statements;
     let group_by_order_seen = parsed.group_by_order_seen;
     let materialize_hints = parsed.cte_materialize_hints;
@@ -3863,473 +3874,6 @@ fn validate_clustered_item(sql: &str, item: &str, start: usize) -> Result<()> {
                 Err(tidb_syntax_error_at(sql, start))
             }
         }
-    }
-}
-
-/// Drops TiDB `CREATE TABLE` extension clauses sqlparser rejects:
-/// `PRIMARY KEY (c) CLUSTERED|NONCLUSTERED`, `INDEX (c) GLOBAL` index
-/// options, and `pre_split_regions=N` / `shard_row_id_bits=N` table options.
-/// True when a CREATE/ALTER TABLE item defines or extends a PRIMARY KEY.
-fn item_mentions_primary_key(item: &str) -> bool {
-    let words: Vec<String> = item
-        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-        .filter(|word| !word.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect();
-    words
-        .windows(2)
-        .any(|pair| pair[0] == "primary" && pair[1] == "key")
-}
-
-/// True when the emitted SQL so far ends with `ALTER INDEX <name>`, i.e. the
-/// next word is the visibility option of an `ALTER INDEX` operation rather
-/// than an index definition option.
-/// `text` without trailing whitespace and `/* … */` block comments.
-fn trim_trailing_ws_and_comments(mut text: &str) -> &str {
-    text = text.trim_end();
-    while let Some(prefix) = text.strip_suffix("*/")
-        && let Some(start) = prefix.rfind("/*")
-    {
-        text = prefix[..start].trim_end();
-    }
-    text
-}
-
-fn strip_tidb_create_table_options(sql: &str, ctx: &ParseContext) -> Result<String> {
-    let lower = sql.to_ascii_lowercase();
-    let start = [
-        "create table",
-        "create temporary table",
-        "create global temporary table",
-    ]
-    .iter()
-    .filter_map(|needle| lower.find(needle))
-    .min()
-    .or_else(|| lower.find("alter table"))
-    .or_else(|| lower.find("create index"))
-    .or_else(|| lower.find("create unique index"));
-    let Some(start) = start else {
-        return Ok(sql.to_string());
-    };
-    const GLOBAL: [&str; 2] = ["nonclustered", "clustered"];
-    const OPTIONS: [&str; 4] = [
-        "pre_split_regions",
-        "shard_row_id_bits",
-        "auto_id_cache",
-        "auto_random_base",
-    ];
-
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    // Copy everything before the first CREATE TABLE verbatim.
-    while i < bytes.len() && i < start {
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut in_bt = false;
-    // Partial-index predicates only exist inside a `CREATE TABLE ( … )` body.
-    let head = lower[start..].trim_start();
-    let partial_ok = head.starts_with("create table")
-        || head.starts_with("create temporary table")
-        || head.starts_with("create global temporary table");
-    // TiDB only accepts `PRE_SPLIT_REGIONS` in CREATE TABLE; ALTER TABLE
-    // reports the whole statement as unsupported (8200).
-    let alter_ok = head.starts_with("alter table");
-    let mut depth = 0i32;
-    let mut item_start: Option<usize> = None;
-    // Out-buffer offset where the current top-level ALTER TABLE item starts.
-    let mut alter_item_start = alter_ok.then_some(out.len());
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_sq || in_dq || in_bt {
-            let ch = sql[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            match (in_sq, in_dq, in_bt, c) {
-                (true, _, _, b'\'') => in_sq = false,
-                (_, true, _, b'"') => in_dq = false,
-                (_, _, true, b'`') => in_bt = false,
-                _ => {}
-            }
-            continue;
-        }
-        match c {
-            b'(' => {
-                if partial_ok && depth == 0 {
-                    item_start = Some(i + 1);
-                }
-                depth += 1;
-                out.push('(');
-                i += 1;
-            }
-            b')' => {
-                if depth == 1 {
-                    item_start = None;
-                }
-                depth = (depth - 1).max(0);
-                out.push(')');
-                i += 1;
-            }
-            b',' if depth == 1 && item_start.is_some() => {
-                item_start = Some(i + 1);
-                out.push(',');
-                i += 1;
-            }
-            b',' if depth == 0 && alter_item_start.is_some() => {
-                out.push(',');
-                i += 1;
-                alter_item_start = Some(out.len());
-            }
-            b'\'' => {
-                in_sq = true;
-                out.push('\'');
-                i += 1;
-            }
-            b'"' => {
-                in_dq = true;
-                out.push('"');
-                i += 1;
-            }
-            b'`' => {
-                in_bt = true;
-                out.push('`');
-                i += 1;
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                // Keep block comments (`/*T![...] ...*/`) verbatim.
-                out.push('/');
-                out.push('*');
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    let ch = sql[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-                if i + 1 < bytes.len() {
-                    out.push('*');
-                    out.push('/');
-                    i += 2;
-                }
-            }
-            b'-' if i + 1 < bytes.len() && bytes[i + 1] == b'-' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    let ch = sql[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    let ch = sql[i..].chars().next().unwrap();
-                    out.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            _ if c.is_ascii_alphanumeric() || c == b'_' => {
-                let word_start = i;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
-                }
-                let word = lower[word_start..i].to_string();
-                // TiDB partial index on `ALTER TABLE … ADD INDEX (c) WHERE …`:
-                // sqlparser has no predicate on an added index either, so
-                // record it and drop the predicate up to the next item.
-                if word == "where"
-                    && alter_ok
-                    && depth == 0
-                    && out.trim_end().ends_with(')')
-                    && let Some(start) = alter_item_start
-                {
-                    let end = scan_partial_predicate_end(sql, i);
-                    let predicate = sql[i..end].trim();
-                    if !predicate.is_empty()
-                        && let Some(name) = partial_index_name(&out[start..])
-                    {
-                        ctx.pending_partial_index_predicates
-                            .borrow_mut()
-                            .push((name, predicate.to_string()));
-                    }
-                    while out.ends_with(|ch: char| ch.is_whitespace()) {
-                        out.pop();
-                    }
-                    i = end;
-                    continue;
-                }
-                // TiDB partial index: `UNIQUE KEY idx (c) WHERE <predicate>`.
-                // sqlparser has no predicate on an index, so record it and drop
-                // the predicate up to the item separator (`WHERE` inside a
-                // generated-column/default expression never follows a `)` at
-                // table-body depth).
-                if word == "where"
-                    && partial_ok
-                    && depth == 1
-                    && out.trim_end().ends_with(')')
-                    && let Some(start) = item_start
-                {
-                    let end = scan_partial_predicate_end(sql, i);
-                    let predicate = sql[i..end].trim();
-                    if !predicate.is_empty() {
-                        let item = &sql[start..word_start];
-                        if let Some(name) = partial_index_name(item) {
-                            ctx.pending_partial_index_predicates
-                                .borrow_mut()
-                                .push((name, predicate.to_string()));
-                        }
-                    }
-                    while out.ends_with(|ch: char| ch.is_whitespace()) {
-                        out.pop();
-                    }
-                    i = end;
-                    continue;
-                }
-                if GLOBAL.contains(&word.as_str()) {
-                    // Keep `CLUSTERED`/`NONCLUSTERED` on a PRIMARY KEY so the
-                    // token pass can record the flag; other placements are
-                    // dropped as before.
-                    let keep = if partial_ok && depth == 1 {
-                        item_start.is_some_and(|start| {
-                            item_mentions_primary_key(&lower[start..word_start])
-                        })
-                    } else if alter_ok && depth == 0 {
-                        alter_item_start
-                            .is_some_and(|start| item_mentions_primary_key(&out[start..]))
-                    } else {
-                        false
-                    };
-                    if keep {
-                        out.push_str(&sql[word_start..i]);
-                    } else {
-                        out.push(' ');
-                    }
-                    continue;
-                }
-                // MySQL index visibility (`[IN]VISIBLE`) and
-                // `ALTER TABLE … ALTER INDEX idx [IN]VISIBLE` are normalized on
-                // the token stream (comments are expanded by the tokenizer).
-                // `UNIQUE INDEX idx(id) GLOBAL` — partition-independent index.
-                // sqlparser has no GLOBAL index option, so pass it through as an
-                // index COMMENT marker recovered in `index_def_global`. A
-                // column-level `KEY GLOBAL` carries the same option on the
-                // column's implicit PRIMARY KEY constraint.
-                if word == "global" && {
-                    // `/*T![clustered_index] … */` stays a comment in the text
-                    // (it is expanded on the token stream), so look through a
-                    // trailing comment before matching the index shape.
-                    let tail = trim_trailing_ws_and_comments(&out).to_ascii_lowercase();
-                    tail.ends_with(')') || tail.ends_with("key") || tail.ends_with("clustered")
-                } {
-                    out.push_str(" COMMENT '");
-                    out.push_str(GLOBAL_INDEX_MARKER);
-                    out.push('\'');
-                    continue;
-                }
-                // TiDB `UNIQUE KEY idx (b) LOCAL`: the explicit local form is
-                // the default, so it only needs to be dropped from the text.
-                if word == "local" && out.trim_end().ends_with(')') {
-                    out.push(' ');
-                    continue;
-                }
-                // `AUTO_ID_CACHE` / `SHARD_ROW_ID_BITS` / `AUTO_RANDOM_BASE` on
-                // ALTER TABLE stay in the text: the generic option parser
-                // (`parse_alter_table_options`) reads them.
-                let keep_for_alter = !partial_ok
-                    && matches!(
-                        word.as_str(),
-                        "auto_id_cache" | "shard_row_id_bits" | "auto_random_base"
-                    );
-                if OPTIONS.contains(&word.as_str()) && !keep_for_alter {
-                    // `name [=] digits` table option (TiDB accepts both).
-                    let mut j = i;
-                    while j < bytes.len() && (bytes[j] as char).is_whitespace() {
-                        j += 1;
-                    }
-                    if j < bytes.len() && bytes[j] == b'=' {
-                        j += 1;
-                        while j < bytes.len() && (bytes[j] as char).is_whitespace() {
-                            j += 1;
-                        }
-                    }
-                    {
-                        let num_start = j;
-                        while j < bytes.len() && bytes[j].is_ascii_digit() {
-                            j += 1;
-                        }
-                        if j > num_start {
-                            // `AUTO_ID_CACHE` keeps its digits: values past
-                            // i64 are rejected by the DDL layer with 1105.
-                            // Only CREATE TABLE strips it here; ALTER TABLE
-                            // keeps the option for `parse_alter_table_options`.
-                            if word == "auto_id_cache" && partial_ok {
-                                let raw = String::from_utf8_lossy(&bytes[num_start..j]).to_string();
-                                *ctx.pending_auto_id_cache.borrow_mut() = Some(raw);
-                                out.push(' ');
-                                i = j;
-                                continue;
-                            }
-                            if word == "auto_random_base" && partial_ok {
-                                let raw = String::from_utf8_lossy(&bytes[num_start..j]);
-                                let value = raw.parse::<i64>().unwrap_or(0);
-                                ctx.pending_auto_random_base.set(Some(value));
-                                out.push(' ');
-                                i = j;
-                                continue;
-                            }
-                            let value: u32 = String::from_utf8_lossy(&bytes[num_start..j])
-                                .parse()
-                                .unwrap_or(0);
-                            match word.as_str() {
-                                "shard_row_id_bits" => {
-                                    ctx.pending_shard_row_id_bits.set(Some(value));
-                                }
-                                "pre_split_regions" => {
-                                    if alter_ok {
-                                        return Err(Error::new(
-                                            ERR_UNSUPPORTED_DDL_OPERATION,
-                                            "This type of ALTER TABLE is currently unsupported",
-                                        ));
-                                    }
-                                    ctx.pending_pre_split_regions.set(Some(value));
-                                }
-                                _ => {}
-                            }
-                            out.push(' ');
-                            i = j;
-                            continue;
-                        }
-                    }
-                }
-                out.push_str(&sql[word_start..i]);
-            }
-            _ => {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// End of a partial-index predicate: the next `,` or `)` at the table-body
-/// depth, skipping strings, backticks, and nested parentheses.
-fn scan_partial_predicate_end(sql: &str, from: usize) -> usize {
-    let bytes = sql.as_bytes();
-    let mut i = from;
-    let mut depth = 0i32;
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut in_bt = false;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if in_sq {
-            if c == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if c == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_sq = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_dq || in_bt {
-            if (in_dq && c == b'"') || (in_bt && c == b'`') {
-                in_dq = false;
-                in_bt = false;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            b'\'' => in_sq = true,
-            b'"' => in_dq = true,
-            b'`' => in_bt = true,
-            b'(' => depth += 1,
-            b')' => {
-                if depth == 0 {
-                    return i;
-                }
-                depth -= 1;
-            }
-            b',' if depth == 0 => return i,
-            _ => {}
-        }
-        i += 1;
-    }
-    bytes.len()
-}
-
-/// Name of the index a table-item text defines, for partial-index bookkeeping:
-/// `unique key testidx (c)` → `testidx`, `key (c)` → `c`, `primary key (c)` →
-/// `PRIMARY`. `None` when the item is not an index definition.
-fn partial_index_name(item: &str) -> Option<String> {
-    let bytes = item.as_bytes();
-    let mut tokens: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        if c == b'`' {
-            let start = i + 1;
-            i += 1;
-            while i < bytes.len() && bytes[i] != b'`' {
-                i += 1;
-            }
-            tokens.push((start, i));
-            i += 1;
-        } else if c.is_ascii_alphanumeric() || c == b'_' || c == b'$' {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
-            }
-            tokens.push((start, i));
-        } else if c == b'(' || c == b')' || c == b',' {
-            tokens.push((i, i + 1));
-            i += 1;
-        } else {
-            i += 1;
-        }
-    }
-    let text = |t: (usize, usize)| &item[t.0..t.1];
-    // Find the first `KEY` / `INDEX` keyword (a column may legitimately be
-    // named `key`, but an index definition is the only place followed by a
-    // column list or a name + column list).
-    let mut keyword = None;
-    for (n, token) in tokens.iter().enumerate() {
-        let word = text(*token);
-        if word.eq_ignore_ascii_case("key") || word.eq_ignore_ascii_case("index") {
-            keyword = Some(n);
-            break;
-        }
-    }
-    let keyword = keyword?;
-    if keyword > 0 && text(tokens[keyword - 1]).eq_ignore_ascii_case("primary") {
-        return Some("PRIMARY".to_string());
-    }
-    let open = tokens[keyword + 1..].iter().position(|t| text(*t) == "(")?;
-    // `KEY idx (c)` vs `KEY (c)`: anything between the keyword and `(` is the
-    // explicit name.
-    if open > 0 {
-        let name_token = tokens[keyword + 1];
-        return Some(text(name_token).to_string());
-    }
-    // Unnamed index takes its first column name; an expression part is
-    // `expression_index`.
-    let first = tokens.get(keyword + 1 + open + 1)?;
-    let name = text(*first);
-    if name == "(" {
-        Some("expression_index".to_string())
-    } else {
-        Some(name.to_string())
     }
 }
 
@@ -16300,6 +15844,81 @@ mod token_normalization_tests {
             value.datum,
             Datum::Bytes(b"/*T![auto_rand] AUTO_RANDOM(2) */".to_vec())
         );
+    }
+
+    #[test]
+    fn tidb_table_options_and_partial_indexes_normalize_at_token_level() {
+        let stmts = parse_sql(
+            "CREATE TABLE t (a INT, b INT, \
+             UNIQUE KEY idx_b (b) WHERE b > 0, \
+             UNIQUE KEY idx_local (a) LOCAL, \
+             UNIQUE KEY idx_global (a) GLOBAL, \
+             PRIMARY KEY (a) CLUSTERED) \
+             SHARD_ROW_ID_BITS = 4 PRE_SPLIT_REGIONS = 2 \
+             AUTO_ID_CACHE = 100 AUTO_RANDOM_BASE = 7",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.shard_row_id_bits, Some(4));
+        assert_eq!(create.pre_split_regions, Some(2));
+        assert_eq!(create.auto_id_cache.as_deref(), Some("100"));
+        assert_eq!(create.auto_random_base, Some(7));
+
+        let idx_b = create
+            .indices
+            .iter()
+            .find(|i| i.name == "idx_b")
+            .expect("partial index idx_b");
+        assert_eq!(idx_b.where_clause.as_deref(), Some("`b` > 0"));
+
+        let idx_local = create
+            .indices
+            .iter()
+            .find(|i| i.name == "idx_local")
+            .expect("local index idx_local");
+        assert_eq!(idx_local.where_clause, None);
+
+        let idx_global = create
+            .indices
+            .iter()
+            .find(|i| i.name == "idx_global")
+            .expect("global index idx_global");
+        assert!(idx_global.global);
+
+        let pk = create
+            .indices
+            .iter()
+            .find(|i| i.primary)
+            .expect("primary index");
+        assert!(pk.clustered);
+        assert!(!pk.nonclustered);
+
+        // CREATE INDEX and ALTER TABLE ADD INDEX carry the same predicate.
+        let stmts = parse_sql("CREATE INDEX idx_c ON t (c) WHERE c IS NOT NULL").unwrap();
+        let Statement::CreateIndex(create_index) = &stmts[0] else {
+            panic!("expected CREATE INDEX");
+        };
+        assert_eq!(create_index.name, "idx_c");
+        assert_eq!(
+            create_index.where_clause.as_deref(),
+            Some("`c` IS NOT NULL")
+        );
+
+        let stmts = parse_sql("ALTER TABLE t ADD INDEX idx_d (d) WHERE d > 10").unwrap();
+        let Statement::AlterTable(alter) = &stmts[0] else {
+            panic!("expected ALTER TABLE");
+        };
+        let AlterTableSpec::AddIndex(index) = &alter.specs[0] else {
+            panic!("expected ADD INDEX");
+        };
+        assert_eq!(index.name, "idx_d");
+        assert_eq!(index.where_clause.as_deref(), Some("`d` > 10"));
+
+        // ALTER TABLE ... PRE_SPLIT_REGIONS is rejected as unsupported (8200).
+        let err = parse_sql("ALTER TABLE t PRE_SPLIT_REGIONS = 2").unwrap_err();
+        assert_eq!(err.code, ERR_UNSUPPORTED_DDL_OPERATION);
     }
 
     #[test]
