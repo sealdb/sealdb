@@ -8,7 +8,8 @@ use super::dialect::{
     SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA,
     SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA,
     SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA,
-    SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect, parse_sql_statements, starts_statement,
+    SHOW_WARNINGS_SCHEMA, cast_charset_type, dialect, parse_sql_statements,
+    rewrite_prepare_from_statements, starts_statement,
 };
 pub use super::dialect::{BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -669,7 +670,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let (rewritten, ttls) = extract_create_table_ttl(&rewritten)?;
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
-    let (rewritten, prepares) = extract_prepare_from(&rewritten);
+    let (rewritten, prepares) = rewrite_prepare_from_statements(&rewritten);
     let (rewritten, partitions) = extract_create_table_partitions(&rewritten)?;
     let (rewritten, alter_parts) = extract_alter_partitions(&rewritten)?;
     // sqlparser rejects `GRANT … IDENTIFIED BY|REQUIRE …`; strip it before the
@@ -8514,64 +8515,6 @@ fn role_from_object_name(name: &ObjectName) -> Result<UserIdentity> {
     }
 }
 
-/// `PREPARE s FROM @var`: keep the variable reference instead of taking an
-/// empty identifier (the session resolves the user variable at prepare time).
-fn take_prepare_from_value(bytes: &[u8], i: usize) -> (String, usize) {
-    if i < bytes.len() && bytes[i] == b'@' && !(i + 1 < bytes.len() && bytes[i + 1] == b'@') {
-        let mut j = i + 1;
-        while j < bytes.len() && (is_ident_byte(bytes[j]) || bytes[j] == b'.') {
-            j += 1;
-        }
-        if j > i + 1 {
-            return (String::from_utf8_lossy(&bytes[i..j]).into_owned(), j);
-        }
-    }
-    take_explain_format(bytes, i)
-}
-
-fn extract_prepare_from(sql: &str) -> (String, Vec<Option<String>>) {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut sqls = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "PREPARE") {
-            let after = skip_ws(bytes, i + "PREPARE".len());
-            let (name, name_end) = take_ident(bytes, after);
-            let after_name = skip_ws(bytes, name_end);
-            if !name.is_empty() && keyword_at(bytes, after_name, "FROM") {
-                let value_at = skip_ws(bytes, after_name + "FROM".len());
-                let (value, end) = take_prepare_from_value(bytes, value_at);
-                out.push_str("PREPARE ");
-                out.push_str(&name);
-                out.push_str(" AS SELECT 1");
-                sqls.push(Some(value));
-                i = end;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    (out, sqls)
-}
-
-fn take_ident(bytes: &[u8], i: usize) -> (String, usize) {
-    if i >= bytes.len() {
-        return (String::new(), i);
-    }
-    if bytes[i] == b'`' || bytes[i] == b'\'' || bytes[i] == b'"' {
-        let (value, end) = take_explain_format(bytes, i);
-        return (value, end);
-    }
-    let mut j = i;
-    while j < bytes.len() && is_ident_byte(bytes[j]) {
-        j += 1;
-    }
-    (String::from_utf8_lossy(&bytes[i..j]).into_owned(), j)
-}
-
 fn lower_set(set: &Set) -> Result<Statement> {
     match set {
         Set::SetTransaction {
@@ -8690,60 +8633,6 @@ fn txn_chars(modes: &[TransactionMode]) -> Result<TxnChars> {
         isolation,
         read_only,
     })
-}
-
-/// sqlparser-rs accepts `FORMAT JSON`, not TiDB `FORMAT = 'dot'`.
-/// Returns rewritten SQL plus per-EXPLAIN format overrides (`brief` → Brief).
-/// Also rewrites TiDB `DESC[RIBE] FORMAT=…` to `EXPLAIN FORMAT=…` (sqlparser
-/// otherwise treats DESC FORMAT as DESCRIBE TABLE with a fileformat).
-fn take_explain_format(bytes: &[u8], i: usize) -> (String, usize) {
-    if i >= bytes.len() {
-        return (String::new(), i);
-    }
-    let quote = bytes[i];
-    if quote == b'\'' || quote == b'"' {
-        // MySQL escapes a quote by doubling it (`'SELECT ''x'''`), so a naive
-        // first-quote scan truncates the value (`PREPARE s FROM 'SELECT ''a'''`
-        // must keep `SELECT 'a'`, not `SELECT `).
-        let mut raw = Vec::new();
-        let mut j = i + 1;
-        while j < bytes.len() {
-            if bytes[j] == b'\\' && j + 1 < bytes.len() {
-                // MySQL backslash escapes in string literals (`"\n"`, `\'`,
-                // `\\`, …); a prepared SQL body relies on them for newlines.
-                let escaped = match bytes[j + 1] {
-                    b'n' => b'\n',
-                    b't' => b'\t',
-                    b'r' => b'\r',
-                    b'0' => 0,
-                    b'b' => 0x08,
-                    b'Z' => 0x1a,
-                    other => other,
-                };
-                raw.push(escaped);
-                j += 2;
-                continue;
-            }
-            if bytes[j] == quote {
-                if j + 1 < bytes.len() && bytes[j + 1] == quote {
-                    raw.push(quote);
-                    j += 2;
-                    continue;
-                }
-                break;
-            }
-            raw.push(bytes[j]);
-            j += 1;
-        }
-        let value = String::from_utf8_lossy(&raw).into_owned();
-        let end = if j < bytes.len() { j + 1 } else { j };
-        return (value, end);
-    }
-    let mut j = i;
-    while j < bytes.len() && is_ident_byte(bytes[j]) {
-        j += 1;
-    }
-    (String::from_utf8_lossy(&bytes[i..j]).into_owned(), j)
 }
 
 fn lower_explain_format(
@@ -20629,6 +20518,53 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"CHECK (a > 0)".to_vec()));
+    }
+
+    #[test]
+    fn prepare_from_normalizes_at_token_level() {
+        let prepares = |sql: &str| {
+            let stmts = parse_sql(sql).unwrap();
+            stmts
+                .into_iter()
+                .map(|stmt| {
+                    let Statement::Prepare(prepare) = stmt else {
+                        panic!("expected PREPARE");
+                    };
+                    (prepare.name, prepare.sql)
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            prepares("PREPARE stmt FROM 'SELECT ''a'''"),
+            vec![("stmt".to_string(), "SELECT 'a'".to_string())]
+        );
+        assert_eq!(
+            prepares("PREPARE s FROM @var"),
+            vec![("s".to_string(), "@var".to_string())]
+        );
+        assert_eq!(
+            prepares("PREPARE s FROM @db.var"),
+            vec![("s".to_string(), "@db.var".to_string())]
+        );
+        // Mixed forms pair each PREPARE with its own slot.
+        assert_eq!(
+            prepares("PREPARE a AS SELECT 1; PREPARE b FROM 'SELECT 2'"),
+            vec![
+                ("a".to_string(), "SELECT 1".to_string()),
+                ("b".to_string(), "SELECT 2".to_string()),
+            ]
+        );
+
+        // A string literal holding PREPARE syntax is not rewritten.
+        let stmts = parse_sql("SELECT 'PREPARE x FROM ''z'''").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"PREPARE x FROM 'z'".to_vec()));
     }
 
     #[test]

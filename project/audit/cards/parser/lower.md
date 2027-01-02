@@ -659,3 +659,13 @@
   - 新增 parser 单测 `create_table_checks_normalize_at_token_level`：覆盖列级匿名/表级命名 `NOT ENFORCED` 约束、`CHECK`-only 表级定义删除、多语句槽位对齐与字符串字面量内同形文本不误改。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser`（169 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`extract_*` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 66. 修复记录（2027-01-02，AU-025 部分：`PREPARE … FROM` token 级规范化）
+
+- **问题**：`extract_prepare_from` 在解析前逐字节扫全文，匹配任意位置出现的 `PREPARE`（不区分语句起始/字符串/注释上下文），自行读取名称与 `FROM` 值（`@var[.part]` 或带 MySQL 转义/双写引号的字符串字面量），再把整条语句重写为 `PREPARE <name> AS SELECT 1` 并按命中顺序记录值；且只为 FROM 形式记录槽位，混合 `PREPARE a AS …; PREPARE b FROM …` 时 lowering 顺序消费会错配。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_prepare_from_tokens` token pass（位于 `CREATE TABLE CHECK` 规范化之后）：按 `;` 分段仅在语句起始识别未加引号 `PREPARE`，token 级读取名称（`Word` 或字符串转反引号标识符）、`FROM` 与值 token——字符串字面量直接取 tokenizer 去转义后的值，`@var`/`@db.var` 与裸词经 `token_range_source_text` 保留原始拼写；命中时把 `PREPARE` 到值末尾的 token 替换为 `PREPARE <name> AS SELECT 1`（保留 Span），并为每个语句起始 `PREPARE` 在 `ParsedStatements.prepares: Vec<Option<String>>` 占一槽位（普通 `AS` 形式记 `None`，修正混合形式槽位错配）；字符串/注释与引号标识符由 tokenizer 区分。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `extract_prepare_from`、`take_prepare_from_value`、`take_ident`、已无用的 `take_explain_format` 文本扫描器与流水线调用；`parse_sql_with_context` 改从 `parsed.prepares` 顺序消费并回填 `PrepareStmt.sql`。
+  - 新增 parser 单测 `prepare_from_normalizes_at_token_level`：覆盖双写引号字符串去转义、`@var`/`@db.var` 用户变量、混合 `AS`/`FROM` 槽位对齐与字符串字面量内 `PREPARE … FROM` 文本不误改。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser`（170 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`extract_*` 等）、会话态线程局部广播与 34k 行单体仍 open。

@@ -5765,12 +5765,7 @@ fn normalize_create_table_checks_inner(
     let mut commas: Vec<TokenWithSpan> = Vec::new();
     let mut depth = 0i32;
     let mut start = inner_start;
-    for (idx, token) in tokens
-        .iter()
-        .enumerate()
-        .take(inner_end)
-        .skip(inner_start)
-    {
+    for (idx, token) in tokens.iter().enumerate().take(inner_end).skip(inner_start) {
         match &token.token {
             Token::LParen => depth += 1,
             Token::RParen => depth -= 1,
@@ -5926,6 +5921,135 @@ fn normalize_create_table_checks_tokens(
         i += 1;
     }
     (out, create_checks)
+}
+
+/// Name text for a `PREPARE <name> FROM …` statement: identifiers keep their
+/// original spelling (including backticks); quoted string names become
+/// backtick-quoted identifiers.
+fn prepare_name_text(sql: &str, tokens: &[TokenWithSpan], index: usize) -> Option<String> {
+    let token = tokens.get(index)?;
+    match &token.token {
+        Token::Word(_) => token_range_source_text(sql, tokens, index, index + 1),
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value)
+            if !value.is_empty() =>
+        {
+            Some(format!("`{}`", value.replace('`', "``")))
+        }
+        _ => None,
+    }
+}
+
+/// Value of `PREPARE <name> FROM <value>`: a string literal (unescaped by the
+/// tokenizer), a user variable (`@name[.part…]`) or a bare word. Returns the
+/// value text and the token index right after it.
+fn prepare_from_value_tokens(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Option<(String, usize)> {
+    let token = tokens.get(start)?;
+    match &token.token {
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => {
+            Some((value.clone(), start + 1))
+        }
+        Token::Word(word)
+            if word.quote_style.is_none()
+                && word.value.starts_with('@')
+                && !word.value.starts_with("@@") =>
+        {
+            let mut end = start + 1;
+            while matches!(tokens.get(end).map(|t| &t.token), Some(Token::Period)) {
+                let continues = match tokens.get(end + 1).map(|t| &t.token) {
+                    Some(Token::Word(word)) => word.quote_style.is_none(),
+                    _ => false,
+                };
+                if !continues {
+                    break;
+                }
+                end += 2;
+            }
+            let value = token_range_source_text(sql, tokens, start, end)?;
+            Some((value, end))
+        }
+        Token::Word(word) if word.quote_style.is_none() => {
+            let value = token_range_source_text(sql, tokens, start, start + 1)?;
+            Some((value, start + 1))
+        }
+        _ => None,
+    }
+}
+
+/// Rewrite `PREPARE <name> FROM <value>` to `PREPARE <name> AS SELECT 1` on a
+/// tokenized view of `sql` before the remaining text-level bridge passes run
+/// (so SQL held inside the value string is not scanned by those passes).
+/// Records one slot per statement-initial PREPARE statement: the original
+/// value for `FROM`, or `None` for the normal `AS <statement>` form.
+pub(crate) fn rewrite_prepare_from_statements(sql: &str) -> (String, Vec<Option<String>>) {
+    let dialect = TiDBDialect::new();
+    let Ok(tokens) = Tokenizer::new(&dialect, sql)
+        .with_unescape(true)
+        .tokenize_with_location()
+    else {
+        return (sql.to_string(), Vec::new());
+    };
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut prepares: Vec<Option<String>> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "PREPARE") {
+                let name_idx = next_non_trivia_token(&tokens, i + 1);
+                let from_idx = next_non_trivia_token(&tokens, name_idx + 1);
+                let mut recorded = None;
+                if tokens
+                    .get(from_idx)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "FROM"))
+                    && let Some(name_text) = prepare_name_text(sql, &tokens, name_idx)
+                {
+                    let value_idx = next_non_trivia_token(&tokens, from_idx + 1);
+                    if let Some((value, end)) = prepare_from_value_tokens(sql, &tokens, value_idx) {
+                        let start_offset = location_byte_offset(sql, token.span.start);
+                        let end_offset = location_byte_offset(sql, tokens[end - 1].span.end);
+                        if let (Some(start_offset), Some(end_offset)) = (start_offset, end_offset) {
+                            replacements.push((start_offset, end_offset, name_text));
+                            recorded = Some(value);
+                        }
+                    }
+                }
+                prepares.push(recorded);
+            }
+        }
+        i += 1;
+    }
+    if replacements.is_empty() {
+        return (sql.to_string(), prepares);
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    for (start, end, name_text) in replacements {
+        if start < last || end > sql.len() {
+            continue;
+        }
+        out.push_str(&sql[last..start]);
+        out.push_str("PREPARE ");
+        out.push_str(&name_text);
+        out.push_str(" AS SELECT 1");
+        last = end;
+    }
+    out.push_str(&sql[last..]);
+    (out, prepares)
 }
 
 /// Parse SQL with the TiDB dialect after normalizing type aliases and
