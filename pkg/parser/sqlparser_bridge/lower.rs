@@ -8,10 +8,10 @@ use super::dialect::{
     SHOW_GRANT_USING_MARKER, SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA,
     SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
     SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA,
-    SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, SUPPORTED_CIPHERS, SequenceDdlExtra,
-    cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements, rewrite_binding_ddl,
-    rewrite_create_table_ttl, rewrite_grant_auth_suffix, rewrite_prepare_from_statements,
-    rewrite_role_grants, starts_statement, valid_x509_name,
+    SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, SequenceDdlExtra, cast_charset_type, dialect,
+    normalize_ttl_expr, parse_sql_statements, rewrite_binding_ddl, rewrite_create_table_ttl,
+    rewrite_grant_auth_suffix, rewrite_prepare_from_statements, rewrite_role_grants,
+    rewrite_user_ddl, starts_statement,
 };
 pub use super::dialect::{BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -35,21 +35,20 @@ use crate::ast::expressions::{
 use crate::ast::internal;
 use crate::ast::misc::{
     AddQueryWatchStmt, AddStatsExtendedStmt, AdminReloadStatsExtendedStmt, AlterInstanceStmt,
-    AlterPlacementPolicyStmt, AlterResourceGroupStmt, AlterUserStmt, AnalyzeTableStmt, BRIEStmt,
-    BeginStmt, BinlogStmt, CalibrateResourceStmt, ChangeStmt, CleanupTableLockStmt, CommitStmt,
+    AlterPlacementPolicyStmt, AlterResourceGroupStmt, AnalyzeTableStmt, BRIEStmt, BeginStmt,
+    BinlogStmt, CalibrateResourceStmt, ChangeStmt, CleanupTableLockStmt, CommitStmt,
     CompactTableStmt, CreateBindingStmt, CreatePlacementPolicyStmt, CreateResourceGroupStmt,
-    CreateRoleStmt, CreateUserStmt, DeallocateStmt, DistributeTableStmt, DoStmt, DropBindingStmt,
+    CreateRoleStmt, DeallocateStmt, DistributeTableStmt, DoStmt, DropBindingStmt,
     DropPlacementPolicyStmt, DropQueryWatchStmt, DropResourceGroupStmt, DropRoleStmt,
-    DropStatsExtendedStmt, DropStatsStmt, DropUserStmt, ExecuteStmt, FlashBackDatabaseStmt,
-    FlashBackTableStmt, FlashBackToTimestampStmt, FlushStmt, FlushStmtType, GrantLevel,
-    GrantLevelType, GrantStmt, ImportIntoStmt, IsolationLevel, KillStmt, LoadStatsStmt,
-    LockStatsStmt, LockTablesStmt, OptimizeTableStmt, PasswordExpireOption, PlanReplayerStmt,
-    PrepareStmt, PrivElem, PrivilegeType, RecommendIndexStmt, RecoverTableStmt,
-    ReleaseSavepointStmt, RenameUserStmt, RepairTableStmt, RequireClause, RevokeStmt, RollbackStmt,
+    DropStatsExtendedStmt, DropStatsStmt, ExecuteStmt, FlashBackDatabaseStmt, FlashBackTableStmt,
+    FlashBackToTimestampStmt, FlushStmt, FlushStmtType, GrantLevel, GrantLevelType, GrantStmt,
+    ImportIntoStmt, IsolationLevel, KillStmt, LoadStatsStmt, LockStatsStmt, LockTablesStmt,
+    OptimizeTableStmt, PlanReplayerStmt, PrepareStmt, PrivElem, PrivilegeType, RecommendIndexStmt,
+    RecoverTableStmt, ReleaseSavepointStmt, RepairTableStmt, RevokeStmt, RollbackStmt,
     SavepointStmt, SetAssignment, SetBindingStmt, SetCharacterSetStmt, SetPwdStmt,
     SetResourceGroupStmt, SetRoleKind, SetRoleStmt, SetStmt, SetTxnStmt, SetVarScope, ShowStmt,
     ShowStmtKind, ShowVarFilter, ShowVarScope, ShutdownStmt, SplitRegionStmt, TableLockItem,
-    TableLockType, TraceStmt, UnlockStatsStmt, UseStmt, UserIdentity, UserSpec, UserToUser,
+    TableLockType, TraceStmt, UnlockStatsStmt, UseStmt, UserIdentity,
 };
 use crate::ast::{ExplainFormat, ExplainStmt, Node, Statement, StmtNode};
 use crate::opcode::Op;
@@ -679,7 +678,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // sqlparser rejects MySQL `GRANT/REVOKE role TO/FROM user` (no ON).
     let (rewritten, role_ops) = rewrite_role_grants(&rewritten)?;
     // sqlparser rejects MySQL `CREATE/DROP USER 'u'@'%'`.
-    let (rewritten, user_ops) = extract_user_ddl(&rewritten)?;
+    let (rewritten, user_ops) = rewrite_user_ddl(&rewritten)?;
     // sqlparser rejects TiDB `CREATE/DROP/SET BINDING`.
     let (rewritten, binding_ops) = rewrite_binding_ddl(&rewritten)?;
     // sqlparser rejects MySQL `DO` / `SET PASSWORD` / `SHUTDOWN` / `ALTER DATABASE … CHARSET`.
@@ -5158,134 +5157,6 @@ fn push_sql_char(out: &mut String, sql: &str, i: usize) -> usize {
     i + ch.len_utf8()
 }
 
-/// sqlparser rejects MySQL `CREATE/DROP USER 'u'@'%'`, `SHOW CREATE USER` and
-/// `GRANT … IDENTIFIED BY|REQUIRE …`.
-fn extract_user_ddl(sql: &str) -> Result<(String, Vec<Option<Statement>>)> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut ops = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        // Skip quoted spans and comments: keywords inside a string literal or
-        // comment are data, not DDL (`… where query_sample_text like 'create
-        // user%'` must not be rewritten).
-        match bytes[i] {
-            b'\'' | b'"' | b'`' => {
-                let quote = bytes[i];
-                let mut j = i + 1;
-                while j < bytes.len() {
-                    match bytes[j] {
-                        b'\\' if quote != b'`' => j += 2,
-                        b if b == quote => {
-                            if quote != b'`' && bytes.get(j + 1) == Some(&quote) {
-                                j += 2;
-                                continue;
-                            }
-                            j += 1;
-                            break;
-                        }
-                        _ => j += 1,
-                    }
-                }
-                let end = j.min(bytes.len());
-                out.push_str(&sql[i..end]);
-                i = end;
-                continue;
-            }
-            b'#' => {
-                let mut j = i;
-                while j < bytes.len() && bytes[j] != b'\n' {
-                    j += 1;
-                }
-                out.push_str(&sql[i..j]);
-                i = j;
-                continue;
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-')
-                && bytes.get(i + 2).is_none_or(|b| b.is_ascii_whitespace()) =>
-            {
-                let mut j = i;
-                while j < bytes.len() && bytes[j] != b'\n' {
-                    j += 1;
-                }
-                out.push_str(&sql[i..j]);
-                i = j;
-                continue;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                let mut j = i + 2;
-                while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
-                    j += 1;
-                }
-                let end = (j + 2).min(bytes.len());
-                out.push_str(&sql[i..end]);
-                i = end;
-                continue;
-            }
-            _ => {}
-        }
-        if keyword_at(bytes, i, "SHOW") {
-            let after_show = skip_ws(bytes, i + "SHOW".len());
-            if keyword_at(bytes, after_show, "CREATE") {
-                let after_create = skip_ws(bytes, after_show + "CREATE".len());
-                if keyword_at(bytes, after_create, "USER") {
-                    let (user, end) =
-                        read_user_identity(bytes, skip_ws(bytes, after_create + "USER".len()))?;
-                    out.push_str("SET NAMES '__sealdb_user__'");
-                    ops.push(Some(Statement::Show(ShowStmt {
-                        kind: ShowStmtKind::CreateUser,
-                        db_name: None,
-                        table: None,
-                        user: Some(user),
-                        using_roles: Vec::new(),
-                        full: false,
-                        pattern: None,
-                        column: None,
-                        var_scope: ShowVarScope::Session,
-                        filter: None,
-                    })));
-                    i = end;
-                    continue;
-                }
-            }
-        }
-        if keyword_at(bytes, i, "CREATE") {
-            let after = skip_ws(bytes, i + "CREATE".len());
-            if keyword_at(bytes, after, "USER") {
-                let (stmt, end) = parse_create_user(bytes, after + "USER".len())?;
-                out.push_str("SET NAMES '__sealdb_user__'");
-                ops.push(Some(stmt));
-                i = end;
-                continue;
-            }
-        }
-        if keyword_at(bytes, i, "DROP") {
-            let after = skip_ws(bytes, i + "DROP".len());
-            if keyword_at(bytes, after, "USER") {
-                let (stmt, end) = parse_drop_user(bytes, after + "USER".len())?;
-                out.push_str("SET NAMES '__sealdb_user__'");
-                ops.push(Some(stmt));
-                i = end;
-                continue;
-            }
-        }
-        if keyword_at(bytes, i, "ALTER") {
-            let after = skip_ws(bytes, i + "ALTER".len());
-            if keyword_at(bytes, after, "USER") {
-                let (stmt, end) = parse_alter_user(bytes, after + "USER".len())?;
-                out.push_str("SET NAMES '__sealdb_user__'");
-                ops.push(Some(stmt));
-                i = end;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Ok((out, ops))
-}
-
 /// Extract MySQL/TiDB stmts sqlparser lacks or mishandles: `DO`, `SET PASSWORD`,
 /// `SHUTDOWN`, `ALTER DATABASE … CHARSET`, leftover allowlist ops (OPTIMIZE /
 /// REPAIR / RENAME USER / BINLOG / CHANGE / ALTER INSTANCE / LOCK TABLES with
@@ -5649,16 +5520,6 @@ fn extract_misc_allowlist(sql: &str) -> Result<(String, Vec<Option<Statement>>)>
                     i = end;
                     continue;
                 }
-            }
-        }
-        if keyword_at(bytes, i, "RENAME") {
-            let after = skip_ws(bytes, i + "RENAME".len());
-            if keyword_at(bytes, after, "USER") {
-                let (stmt, end) = parse_rename_user(bytes, after + "USER".len())?;
-                out.push_str("SET NAMES '__sealdb_misc__'");
-                ops.push(Some(stmt));
-                i = end;
-                continue;
             }
         }
         if keyword_at(bytes, i, "CREATE") {
@@ -6400,28 +6261,6 @@ fn skip_to_stmt_end(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn parse_rename_user(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)> {
-    let mut user_to_users = Vec::new();
-    loop {
-        i = skip_ws(bytes, i);
-        let (old_user, after_old) = read_user_identity(bytes, i)?;
-        i = skip_ws(bytes, after_old);
-        if !keyword_at(bytes, i, "TO") {
-            return Err(Error::unsupported("RENAME USER without TO"));
-        }
-        i = skip_ws(bytes, i + "TO".len());
-        let (new_user, after_new) = read_user_identity(bytes, i)?;
-        user_to_users.push(UserToUser { old_user, new_user });
-        i = skip_ws(bytes, after_new);
-        if i < bytes.len() && bytes[i] == b',' {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    Ok((Statement::RenameUser(RenameUserStmt { user_to_users }), i))
-}
-
 fn parse_alter_instance(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)> {
     i = skip_ws(bytes, i);
     let mut reload_tls = false;
@@ -6691,433 +6530,10 @@ fn parse_alter_database(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)
     ))
 }
 
-fn parse_create_user(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)> {
-    i = skip_ws(bytes, i);
-    let if_not_exists = if keyword_at(bytes, i, "IF") {
-        let after_if = skip_ws(bytes, i + 2);
-        if keyword_at(bytes, after_if, "NOT") {
-            let after_not = skip_ws(bytes, after_if + 3);
-            if keyword_at(bytes, after_not, "EXISTS") {
-                i = skip_ws(bytes, after_not + "EXISTS".len());
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    let mut users = Vec::new();
-    loop {
-        i = skip_ws(bytes, i);
-        let (user, after_user) = read_user_identity(bytes, i)?;
-        let (opts, after_opts) = parse_user_options(bytes, skip_ws(bytes, after_user))?;
-        i = after_opts;
-        users.push(opts.into_spec(user));
-        if i < bytes.len() && bytes[i] == b',' {
-            i += 1;
-            continue;
-        }
-        if i < bytes.len() && bytes[i] != b';' {
-            return Err(unexpected_user_option(bytes, i));
-        }
-        break;
-    }
-    if users.is_empty() {
-        return Err(Error::unsupported("CREATE USER without users"));
-    }
-    Ok((
-        Statement::CreateUser(CreateUserStmt {
-            if_not_exists,
-            users,
-        }),
-        i,
-    ))
-}
-
-/// Parsed user-attribute suffix shared by `CREATE USER` and `ALTER USER`.
-#[derive(Default)]
-struct ParsedUserOptions {
-    auth: Option<String>,
-    auth_plugin: Option<String>,
-    auth_is_hash: bool,
-    resource_group: Option<String>,
-    comment: Option<String>,
-    attribute: Option<String>,
-    require: Option<RequireClause>,
-    password_expire: Option<PasswordExpireOption>,
-    password_history: Option<Option<u64>>,
-    password_reuse: Option<Option<u64>>,
-}
-
-impl ParsedUserOptions {
-    fn into_spec(self, user: UserIdentity) -> UserSpec {
-        UserSpec {
-            user,
-            auth: self.auth,
-            auth_plugin: self.auth_plugin,
-            auth_is_hash: self.auth_is_hash,
-            resource_group: self.resource_group,
-            comment: self.comment,
-            attribute: self.attribute,
-            require: self.require,
-            password_expire: self.password_expire,
-            password_history: self.password_history,
-            password_reuse: self.password_reuse,
-        }
-    }
-}
-
-/// Read an unsigned decimal literal; `None` leaves `i` untouched so the caller
-/// can report TiDB's 1064 at the offending byte.
-fn read_uint(bytes: &[u8], i: usize) -> Option<(u64, usize)> {
-    let mut j = i;
-    while j < bytes.len() && bytes[j].is_ascii_digit() {
-        j += 1;
-    }
-    if j == i {
-        return None;
-    }
-    let text = std::str::from_utf8(&bytes[i..j]).ok()?;
-    text.parse::<u64>().ok().map(|value| (value, j))
-}
-
 /// Parse a user-attribute suffix shared by `CREATE USER` and `ALTER USER`:
 /// `IDENTIFIED [WITH 'plugin'] [BY 'pwd'|AS 'hash']` / `REQUIRE …` /
 /// `COMMENT '…'` / `RESOURCE GROUP name` / `PASSWORD EXPIRE …` /
 /// `PASSWORD HISTORY n` / `PASSWORD REUSE INTERVAL n DAY`, in any order.
-fn parse_user_options(bytes: &[u8], mut i: usize) -> Result<(ParsedUserOptions, usize)> {
-    let mut opts = ParsedUserOptions::default();
-    loop {
-        i = skip_ws(bytes, i);
-        if keyword_at(bytes, i, "IDENTIFIED") {
-            i = skip_ws(bytes, i + "IDENTIFIED".len());
-            if keyword_at(bytes, i, "WITH") {
-                i = skip_ws(bytes, i + "WITH".len());
-                let (plugin, after_plugin) = read_quoted_or_ident(bytes, i);
-                if plugin.is_empty() {
-                    return Err(Error::unsupported("IDENTIFIED WITH without plugin"));
-                }
-                opts.auth_plugin = Some(plugin);
-                i = skip_ws(bytes, after_plugin);
-                if keyword_at(bytes, i, "BY") {
-                    i = skip_ws(bytes, i + "BY".len());
-                    let (pwd, after_pwd) = read_quoted_or_ident(bytes, i);
-                    opts.auth = Some(pwd);
-                    opts.auth_is_hash = false;
-                    i = skip_ws(bytes, after_pwd);
-                } else if keyword_at(bytes, i, "AS") {
-                    i = skip_ws(bytes, i + "AS".len());
-                    let (hash, after_hash) = read_quoted_or_ident(bytes, i);
-                    opts.auth = Some(hash);
-                    opts.auth_is_hash = true;
-                    i = skip_ws(bytes, after_hash);
-                }
-                continue;
-            }
-            if !keyword_at(bytes, i, "BY") {
-                return Err(Error::unsupported("IDENTIFIED without BY"));
-            }
-            i = skip_ws(bytes, i + "BY".len());
-            if keyword_at(bytes, i, "PASSWORD") {
-                i = skip_ws(bytes, i + "PASSWORD".len());
-            }
-            let (pwd, after_pwd) = read_quoted_or_ident(bytes, i);
-            opts.auth = Some(pwd);
-            i = skip_ws(bytes, after_pwd);
-            continue;
-        }
-        if keyword_at(bytes, i, "REQUIRE") {
-            let (clause, after) = parse_require_clause(bytes, skip_ws(bytes, i + "REQUIRE".len()))?;
-            opts.require = Some(clause);
-            i = skip_ws(bytes, after);
-            continue;
-        }
-        if keyword_at(bytes, i, "COMMENT") {
-            let start = skip_ws(bytes, i + "COMMENT".len());
-            let (text, end) = read_quoted_or_ident(bytes, start);
-            opts.comment = Some(text);
-            i = skip_ws(bytes, end);
-            continue;
-        }
-        if keyword_at(bytes, i, "ATTRIBUTE") {
-            let start = skip_ws(bytes, i + "ATTRIBUTE".len());
-            let (text, end) = read_quoted_or_ident(bytes, start);
-            opts.attribute = Some(text);
-            i = skip_ws(bytes, end);
-            continue;
-        }
-        if keyword_at(bytes, i, "RESOURCE") {
-            i = skip_ws(bytes, i + "RESOURCE".len());
-            if !keyword_at(bytes, i, "GROUP") {
-                return Err(Error::unsupported("RESOURCE without GROUP"));
-            }
-            i = skip_ws(bytes, i + "GROUP".len());
-            let (group, end) = read_quoted_or_ident(bytes, i);
-            opts.resource_group = Some(group);
-            i = skip_ws(bytes, end);
-            continue;
-        }
-        if keyword_at(bytes, i, "PASSWORD") {
-            let after = skip_ws(bytes, i + "PASSWORD".len());
-            if keyword_at(bytes, after, "EXPIRE") {
-                let mut j = skip_ws(bytes, after + "EXPIRE".len());
-                if keyword_at(bytes, j, "DEFAULT") {
-                    opts.password_expire = Some(PasswordExpireOption::Default);
-                    j = skip_ws(bytes, j + "DEFAULT".len());
-                } else if keyword_at(bytes, j, "NEVER") {
-                    opts.password_expire = Some(PasswordExpireOption::Never);
-                    j = skip_ws(bytes, j + "NEVER".len());
-                } else if keyword_at(bytes, j, "INTERVAL") {
-                    let value_at = skip_ws(bytes, j + "INTERVAL".len());
-                    let Some((days, after_days)) = read_uint(bytes, value_at) else {
-                        i = value_at;
-                        break;
-                    };
-                    let day_at = skip_ws(bytes, after_days);
-                    if !keyword_at(bytes, day_at, "DAY") {
-                        i = day_at;
-                        break;
-                    }
-                    opts.password_expire = Some(PasswordExpireOption::Interval(days));
-                    j = skip_ws(bytes, day_at + "DAY".len());
-                } else {
-                    opts.password_expire = Some(PasswordExpireOption::Expire);
-                }
-                i = j;
-                continue;
-            }
-            if keyword_at(bytes, after, "HISTORY") {
-                let value_at = skip_ws(bytes, after + "HISTORY".len());
-                if keyword_at(bytes, value_at, "DEFAULT") {
-                    opts.password_history = Some(None);
-                    i = skip_ws(bytes, value_at + "DEFAULT".len());
-                    continue;
-                }
-                let Some((count, after_count)) = read_uint(bytes, value_at) else {
-                    i = value_at;
-                    break;
-                };
-                opts.password_history = Some(Some(count));
-                i = skip_ws(bytes, after_count);
-                continue;
-            }
-            if keyword_at(bytes, after, "REUSE") {
-                let interval_at = skip_ws(bytes, after + "REUSE".len());
-                if !keyword_at(bytes, interval_at, "INTERVAL") {
-                    i = interval_at;
-                    break;
-                }
-                let value_at = skip_ws(bytes, interval_at + "INTERVAL".len());
-                if keyword_at(bytes, value_at, "DEFAULT") {
-                    opts.password_reuse = Some(None);
-                    i = skip_ws(bytes, value_at + "DEFAULT".len());
-                    continue;
-                }
-                let Some((days, after_days)) = read_uint(bytes, value_at) else {
-                    i = value_at;
-                    break;
-                };
-                let day_at = skip_ws(bytes, after_days);
-                if !keyword_at(bytes, day_at, "DAY") {
-                    i = day_at;
-                    break;
-                }
-                opts.password_reuse = Some(Some(days));
-                i = skip_ws(bytes, day_at + "DAY".len());
-                continue;
-            }
-        }
-        break;
-    }
-    Ok((opts, i))
-}
-
-/// TiDB 1064 for a trailing user option the grammar does not take
-/// (`CREATE USER u require ssl ssl`): the reported column is the last byte of
-/// the offending token and `near` starts at that token.
-fn unexpected_user_option(bytes: &[u8], i: usize) -> Error {
-    let token_len = bytes[i..]
-        .iter()
-        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
-        .count()
-        .max(1);
-    syntax_error_at(bytes, i, i + token_len - 1)
-}
-
-/// `REQUIRE {NONE|SSL|X509|ISSUER '…'|SUBJECT '…'|CIPHER '…'}` (clauses may be
-/// joined by `AND`, as in `GRANT … REQUIRE issuer '…' and subject '…'`).
-fn parse_require_clause(bytes: &[u8], mut i: usize) -> Result<(RequireClause, usize)> {
-    let mut clause = RequireClause::default();
-    loop {
-        i = skip_ws(bytes, i);
-        if keyword_at(bytes, i, "NONE") {
-            if clause.none {
-                break;
-            }
-            clause.none = true;
-            i += "NONE".len();
-            continue;
-        }
-        if keyword_at(bytes, i, "SSL") {
-            if clause.ssl {
-                break;
-            }
-            clause.ssl = true;
-            i += "SSL".len();
-            continue;
-        }
-        if keyword_at(bytes, i, "X509") {
-            if clause.x509 {
-                break;
-            }
-            clause.x509 = true;
-            i += "X509".len();
-            continue;
-        }
-        if keyword_at(bytes, i, "AND") {
-            i += "AND".len();
-            continue;
-        }
-        let kind = if keyword_at(bytes, i, "ISSUER") {
-            Some(("ISSUER", "ISSUER".len()))
-        } else if keyword_at(bytes, i, "SUBJECT") {
-            Some(("SUBJECT", "SUBJECT".len()))
-        } else if keyword_at(bytes, i, "CIPHER") {
-            Some(("CIPHER", "CIPHER".len()))
-        } else {
-            None
-        };
-        let Some((name, len)) = kind else {
-            break;
-        };
-        // Duplicates are rejected while parsing (TiDB's grammar does the same,
-        // before any X509 name is validated).
-        let slot = match name {
-            "ISSUER" => &mut clause.issuer,
-            "SUBJECT" => &mut clause.subject,
-            _ => &mut clause.cipher,
-        };
-        if slot.is_some() {
-            return Err(Error::new(
-                sealdb_errno::ERR_UNKNOWN_ERROR,
-                format!("Duplicate require {name} clause"),
-            ));
-        }
-        let value_at = skip_ws(bytes, i + len);
-        let (value, after) = read_quoted_or_ident(bytes, value_at);
-        // MySQL unescapes the quoted literal before it reaches the server, so
-        // `'/CN=TiDB\OU=PingCAP'` is seen as `/CN=TiDBOU=PingCAP`.
-        let value = match value_at < bytes.len() && matches!(bytes[value_at], b'\'' | b'"') {
-            true => unescape_mysql_literal(&value, bytes[value_at]),
-            false => value,
-        };
-        *slot = Some(value);
-        i = skip_ws(bytes, after);
-    }
-    // Semantic checks run after the clause list is complete.
-    if let Some(issuer) = &clause.issuer
-        && !valid_x509_name(issuer)
-    {
-        return Err(Error::new(
-            sealdb_errno::ERR_UNKNOWN_ERROR,
-            format!("invalid X509_NAME input: {issuer}"),
-        ));
-    }
-    if let Some(subject) = &clause.subject
-        && !valid_x509_name(subject)
-    {
-        return Err(Error::new(
-            sealdb_errno::ERR_UNKNOWN_ERROR,
-            format!("invalid X509_NAME input: {subject}"),
-        ));
-    }
-    if let Some(cipher) = &clause.cipher
-        && !SUPPORTED_CIPHERS
-            .iter()
-            .any(|supported| supported.eq_ignore_ascii_case(cipher))
-    {
-        return Err(Error::new(
-            sealdb_errno::ERR_UNKNOWN_ERROR,
-            format!("Unsupported cipher suit: {cipher}"),
-        ));
-    }
-    Ok((clause, i))
-}
-
-/// `ALTER USER [IF EXISTS] 'u'@'%' {IDENTIFIED … | COMMENT '…' | PASSWORD …}`
-/// — sqlparser has no MySQL grammar for it.
-fn parse_alter_user(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)> {
-    i = skip_ws(bytes, i);
-    let if_exists = if keyword_at(bytes, i, "IF") {
-        let after_if = skip_ws(bytes, i + "IF".len());
-        if keyword_at(bytes, after_if, "EXISTS") {
-            i = skip_ws(bytes, after_if + "EXISTS".len());
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    let mut users = Vec::new();
-    loop {
-        i = skip_ws(bytes, i);
-        let (user, after_user) = read_user_identity(bytes, i)?;
-        // TiDB's grammar allows `IDENTIFIED BY '…'` after `USER()` /
-        // `CURRENT_USER()`, but not the legacy `IDENTIFIED BY PASSWORD '…'`.
-        if user.username.is_empty() && user.hostname.is_empty() {
-            let mut j = skip_ws(bytes, after_user);
-            if keyword_at(bytes, j, "IDENTIFIED") {
-                j = skip_ws(bytes, j + "IDENTIFIED".len());
-                if keyword_at(bytes, j, "BY") {
-                    let pwd = skip_ws(bytes, j + "BY".len());
-                    if keyword_at(bytes, pwd, "PASSWORD") {
-                        return Err(syntax_error_at(bytes, pwd, pwd + "PASSWORD".len() - 1));
-                    }
-                }
-            }
-        }
-        let (opts, after_opts) = parse_user_options(bytes, skip_ws(bytes, after_user))?;
-        users.push(opts.into_spec(user));
-        i = after_opts;
-        if i < bytes.len() && bytes[i] == b',' {
-            i += 1;
-            continue;
-        }
-        if i < bytes.len() && bytes[i] != b';' {
-            return Err(unexpected_user_option(bytes, i));
-        }
-        break;
-    }
-    if users.is_empty() {
-        return Err(Error::unsupported("ALTER USER without users"));
-    }
-    Ok((Statement::AlterUser(AlterUserStmt { if_exists, users }), i))
-}
-
-fn parse_drop_user(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)> {
-    i = skip_ws(bytes, i);
-    let if_exists = if keyword_at(bytes, i, "IF") {
-        let after_if = skip_ws(bytes, i + 2);
-        if keyword_at(bytes, after_if, "EXISTS") {
-            i = skip_ws(bytes, after_if + "EXISTS".len());
-            true
-        } else {
-            false
-        }
-    } else {
-        false
-    };
-    let (users, end) = parse_user_list(bytes, i)?;
-    if users.is_empty() {
-        return Err(Error::unsupported("DROP USER without users"));
-    }
-    Ok((Statement::DropUser(DropUserStmt { if_exists, users }), end))
-}
-
 /// Whether `name` is a dynamic privilege registered with the server. Unknown
 /// names are still parsed (TiDB warns 3929) but never stored.
 pub fn is_dynamic_priv(name: &str) -> bool {
@@ -7143,25 +6559,6 @@ pub fn is_dynamic_priv(name: &str) -> bool {
             | "TRACE_ADMIN"
             | "BDR_ROLE_ADMIN"
     )
-}
-
-fn parse_user_list(bytes: &[u8], mut i: usize) -> Result<(Vec<UserIdentity>, usize)> {
-    let mut users = Vec::new();
-    loop {
-        i = skip_ws(bytes, i);
-        if i >= bytes.len() || bytes[i] == b';' {
-            break;
-        }
-        let (user, next) = read_user_identity(bytes, i)?;
-        users.push(user);
-        i = skip_ws(bytes, next);
-        if i < bytes.len() && bytes[i] == b',' {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    Ok((users, i))
 }
 
 fn read_user_identity(bytes: &[u8], mut i: usize) -> Result<(UserIdentity, usize)> {
@@ -18910,6 +18307,121 @@ mod token_normalization_tests {
         // malformed; missing users still report unsupported.
         assert!(parse_sql("GRANT r1 TO").is_err());
         assert!(parse_sql("SET DEFAULT ROLE r1 TO").is_err());
+    }
+
+    #[test]
+    fn user_ddl_rewrites_at_token_level() {
+        let stmts = parse_sql(
+            "SHOW CREATE USER 'u'@'localhost'; \
+             CREATE USER IF NOT EXISTS 'u'@'%' IDENTIFIED BY 'p' PASSWORD EXPIRE INTERVAL 3 DAY, \
+                 v@localhost IDENTIFIED WITH 'mysql_native_password' AS 'h' \
+                 RESOURCE GROUP rg COMMENT 'c' ATTRIBUTE '{}'; \
+             ALTER USER IF EXISTS USER() IDENTIFIED BY 'x', CURRENT_USER() REQUIRE SSL; \
+             DROP USER IF EXISTS 'u'@'%', v; \
+             RENAME USER 'a'@'%' TO 'b'@'localhost'; \
+             SELECT 'CREATE USER x'",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 6);
+
+        let Statement::Show(show) = &stmts[0] else {
+            panic!("expected SHOW CREATE USER");
+        };
+        assert_eq!(show.kind, ShowStmtKind::CreateUser);
+        let user = show.user.as_ref().unwrap();
+        assert_eq!(user.username, "u");
+        assert_eq!(user.hostname, "localhost");
+
+        let Statement::CreateUser(create) = &stmts[1] else {
+            panic!("expected CREATE USER");
+        };
+        assert!(create.if_not_exists);
+        assert_eq!(create.users.len(), 2);
+        assert_eq!(create.users[0].user.username, "u");
+        assert_eq!(create.users[0].user.hostname, "%");
+        assert_eq!(create.users[0].auth.as_deref(), Some("p"));
+        assert_eq!(
+            create.users[0].password_expire,
+            Some(crate::ast::misc::PasswordExpireOption::Interval(3))
+        );
+        assert_eq!(create.users[1].user.username, "v");
+        assert_eq!(create.users[1].user.hostname, "localhost");
+        assert_eq!(
+            create.users[1].auth_plugin.as_deref(),
+            Some("mysql_native_password")
+        );
+        assert_eq!(create.users[1].auth.as_deref(), Some("h"));
+        assert!(create.users[1].auth_is_hash);
+        assert_eq!(create.users[1].resource_group.as_deref(), Some("rg"));
+        assert_eq!(create.users[1].comment.as_deref(), Some("c"));
+        assert_eq!(create.users[1].attribute.as_deref(), Some("{}"));
+
+        let Statement::AlterUser(alter) = &stmts[2] else {
+            panic!("expected ALTER USER");
+        };
+        assert!(alter.if_exists);
+        assert_eq!(alter.users.len(), 2);
+        assert_eq!(alter.users[0].user.username, "");
+        assert_eq!(alter.users[0].user.hostname, "");
+        assert_eq!(alter.users[0].auth.as_deref(), Some("x"));
+        assert_eq!(alter.users[1].user.username, "");
+        assert_eq!(alter.users[1].user.hostname, "");
+        assert!(alter.users[1].require.as_ref().unwrap().ssl);
+
+        let Statement::DropUser(drop) = &stmts[3] else {
+            panic!("expected DROP USER");
+        };
+        assert!(drop.if_exists);
+        assert_eq!(drop.users.len(), 2);
+        assert_eq!(drop.users[0].hostname, "%");
+        assert_eq!(drop.users[1].username, "v");
+        assert_eq!(drop.users[1].hostname, "%");
+
+        let Statement::RenameUser(rename) = &stmts[4] else {
+            panic!("expected RENAME USER");
+        };
+        assert_eq!(rename.user_to_users.len(), 1);
+        assert_eq!(rename.user_to_users[0].old_user.username, "a");
+        assert_eq!(rename.user_to_users[0].new_user.hostname, "localhost");
+
+        let Statement::Select(select) = &stmts[5] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"CREATE USER x".to_vec()));
+
+        assert_eq!(
+            parse_sql("CREATE USER u IDENTIFIED").unwrap_err().code,
+            sealdb_errno::ERR_UNSUPPORTED
+        );
+        assert_eq!(
+            parse_sql("CREATE USER u IDENTIFIED WITH;")
+                .unwrap_err()
+                .code,
+            sealdb_errno::ERR_UNSUPPORTED
+        );
+        assert_eq!(
+            parse_sql("DROP USER").unwrap_err().code,
+            sealdb_errno::ERR_UNSUPPORTED
+        );
+        assert_eq!(
+            parse_sql("RENAME USER a b TO c").unwrap_err().code,
+            sealdb_errno::ERR_UNSUPPORTED
+        );
+        assert_eq!(
+            parse_sql("ALTER USER USER() IDENTIFIED BY PASSWORD 'x'")
+                .unwrap_err()
+                .code,
+            ERR_PARSE_ERROR
+        );
+        assert_eq!(
+            parse_sql("CREATE USER u PASSWORD HISTORY -5")
+                .unwrap_err()
+                .code,
+            ERR_PARSE_ERROR
+        );
     }
 
     #[test]

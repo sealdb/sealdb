@@ -22,8 +22,10 @@ use crate::ast::ddl::{SequenceOptionSet, TtlInfo};
 use crate::ast::dml::CteMaterialize;
 use crate::ast::internal;
 use crate::ast::misc::{
-    GrantLevel, GrantLevelType, GrantRoleStmt, GrantStmt, PrivElem, PrivilegeType, RevokeRoleStmt,
-    RevokeStmt, SetDefaultRoleStmt, SetRoleKind, UserIdentity,
+    AlterUserStmt, CreateUserStmt, DropUserStmt, GrantLevel, GrantLevelType, GrantRoleStmt,
+    GrantStmt, PasswordExpireOption, PrivElem, PrivilegeType, RenameUserStmt, RevokeRoleStmt,
+    RevokeStmt, SetDefaultRoleStmt, SetRoleKind, ShowStmt, ShowStmtKind, ShowVarScope,
+    UserIdentity, UserSpec, UserToUser,
 };
 use sealdb_errno::{ERR_PARSE_ERROR, ERR_TTL_NO_CONFIG, ERR_TTL_TEMPORARY_TABLE, Error};
 
@@ -7738,6 +7740,553 @@ pub(crate) fn rewrite_role_grants(sql: &str) -> Result<(String, Vec<RoleGrantExt
         }
         out.push_str(&sql[last..start]);
         out.push_str(&replacement);
+        last = end;
+    }
+    out.push_str(&sql[last..]);
+    Ok((out, extras))
+}
+
+/// One rewritten user DDL statement; `None` would be an untouched
+/// placeholder slot.
+pub(crate) type UserDdlExtra = Option<SealdbStatement>;
+
+/// Parsed user-attribute suffix shared by `CREATE USER` and `ALTER USER`.
+#[derive(Default)]
+struct ParsedUserOptions {
+    auth: Option<String>,
+    auth_plugin: Option<String>,
+    auth_is_hash: bool,
+    resource_group: Option<String>,
+    comment: Option<String>,
+    attribute: Option<String>,
+    require: Option<RequireClause>,
+    password_expire: Option<PasswordExpireOption>,
+    password_history: Option<Option<u64>>,
+    password_reuse: Option<Option<u64>>,
+}
+
+impl ParsedUserOptions {
+    fn into_spec(self, user: UserIdentity) -> UserSpec {
+        UserSpec {
+            user,
+            auth: self.auth,
+            auth_plugin: self.auth_plugin,
+            auth_is_hash: self.auth_is_hash,
+            resource_group: self.resource_group,
+            comment: self.comment,
+            attribute: self.attribute,
+            require: self.require,
+            password_expire: self.password_expire,
+            password_history: self.password_history,
+            password_reuse: self.password_reuse,
+        }
+    }
+}
+
+/// Value token of a user option (`IDENTIFIED BY` password, `COMMENT`,
+/// `IDENTIFIED WITH` plugin, …): a quoted literal or one identifier/number.
+/// A missing value yields an empty string without consuming a token, matching
+/// the legacy byte reader.
+fn user_ddl_value_token(tokens: &[TokenWithSpan], index: usize) -> (String, usize) {
+    match tokens
+        .get(index)
+        .and_then(|token| grant_quoted_or_ident_token(&token.token))
+    {
+        Some(value) => (value, index + 1),
+        None => (String::new(), index),
+    }
+}
+
+fn user_ddl_uint_token(tokens: &[TokenWithSpan], index: usize) -> Option<u64> {
+    match &tokens.get(index)?.token {
+        Token::Number(value, _)
+            if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            value.parse::<u64>().ok()
+        }
+        _ => None,
+    }
+}
+
+fn required_user_identity_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Result<(UserIdentity, usize), Error> {
+    match parse_grant_user_identity_tokens(tokens, start)? {
+        Some(found) => Ok(found),
+        None => Err(missing_grant_user_error()),
+    }
+}
+
+/// Parse the user-attribute suffix shared by `CREATE USER` and `ALTER USER`:
+/// `IDENTIFIED [WITH 'plugin'] [BY 'pwd'|AS 'hash']` / `REQUIRE …` /
+/// `COMMENT '…'` / `RESOURCE GROUP name` / `PASSWORD EXPIRE …` /
+/// `PASSWORD HISTORY n` / `PASSWORD REUSE INTERVAL n DAY`, in any order.
+/// Returns the options and the index of the first unconsumed token.
+fn parse_user_options_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Result<(ParsedUserOptions, usize), Error> {
+    let mut opts = ParsedUserOptions::default();
+    let mut i = start;
+    loop {
+        i = next_non_trivia_token(tokens, i);
+        if i >= tokens.len() {
+            break;
+        }
+        if binding_word_is(tokens, i, "IDENTIFIED") {
+            let mut j = next_non_trivia_token(tokens, i + 1);
+            if binding_word_is(tokens, j, "WITH") {
+                let plugin_idx = next_non_trivia_token(tokens, j + 1);
+                let (plugin, after_plugin) = user_ddl_value_token(tokens, plugin_idx);
+                if plugin.is_empty() {
+                    return Err(Error::unsupported("IDENTIFIED WITH without plugin"));
+                }
+                opts.auth_plugin = Some(plugin);
+                j = next_non_trivia_token(tokens, after_plugin);
+                if binding_word_is(tokens, j, "BY") {
+                    let pwd_idx = next_non_trivia_token(tokens, j + 1);
+                    let (pwd, after_pwd) = user_ddl_value_token(tokens, pwd_idx);
+                    opts.auth = Some(pwd);
+                    opts.auth_is_hash = false;
+                    j = next_non_trivia_token(tokens, after_pwd);
+                } else if binding_word_is(tokens, j, "AS") {
+                    let hash_idx = next_non_trivia_token(tokens, j + 1);
+                    let (hash, after_hash) = user_ddl_value_token(tokens, hash_idx);
+                    opts.auth = Some(hash);
+                    opts.auth_is_hash = true;
+                    j = next_non_trivia_token(tokens, after_hash);
+                }
+                i = j;
+                continue;
+            }
+            if !binding_word_is(tokens, j, "BY") {
+                return Err(Error::unsupported("IDENTIFIED without BY"));
+            }
+            let mut k = next_non_trivia_token(tokens, j + 1);
+            if binding_word_is(tokens, k, "PASSWORD") {
+                k = next_non_trivia_token(tokens, k + 1);
+            }
+            let (pwd, after_pwd) = user_ddl_value_token(tokens, k);
+            opts.auth = Some(pwd);
+            i = next_non_trivia_token(tokens, after_pwd);
+            continue;
+        }
+        if binding_word_is(tokens, i, "REQUIRE") {
+            let (clause, after) = parse_require_clause_tokens(tokens, i + 1)?;
+            opts.require = Some(clause);
+            i = next_non_trivia_token(tokens, after);
+            continue;
+        }
+        if binding_word_is(tokens, i, "COMMENT") {
+            let value_idx = next_non_trivia_token(tokens, i + 1);
+            let (text, after) = user_ddl_value_token(tokens, value_idx);
+            opts.comment = Some(text);
+            i = next_non_trivia_token(tokens, after);
+            continue;
+        }
+        if binding_word_is(tokens, i, "ATTRIBUTE") {
+            let value_idx = next_non_trivia_token(tokens, i + 1);
+            let (text, after) = user_ddl_value_token(tokens, value_idx);
+            opts.attribute = Some(text);
+            i = next_non_trivia_token(tokens, after);
+            continue;
+        }
+        if binding_word_is(tokens, i, "RESOURCE") {
+            let group_kw = next_non_trivia_token(tokens, i + 1);
+            if !binding_word_is(tokens, group_kw, "GROUP") {
+                return Err(Error::unsupported("RESOURCE without GROUP"));
+            }
+            let value_idx = next_non_trivia_token(tokens, group_kw + 1);
+            let (group, after) = user_ddl_value_token(tokens, value_idx);
+            opts.resource_group = Some(group);
+            i = next_non_trivia_token(tokens, after);
+            continue;
+        }
+        if binding_word_is(tokens, i, "PASSWORD") {
+            let after = next_non_trivia_token(tokens, i + 1);
+            if binding_word_is(tokens, after, "EXPIRE") {
+                let mut j = next_non_trivia_token(tokens, after + 1);
+                if binding_word_is(tokens, j, "DEFAULT") {
+                    opts.password_expire = Some(PasswordExpireOption::Default);
+                    j = next_non_trivia_token(tokens, j + 1);
+                } else if binding_word_is(tokens, j, "NEVER") {
+                    opts.password_expire = Some(PasswordExpireOption::Never);
+                    j = next_non_trivia_token(tokens, j + 1);
+                } else if binding_word_is(tokens, j, "INTERVAL") {
+                    let value_idx = next_non_trivia_token(tokens, j + 1);
+                    let Some(days) = user_ddl_uint_token(tokens, value_idx) else {
+                        i = value_idx;
+                        break;
+                    };
+                    let day_idx = next_non_trivia_token(tokens, value_idx + 1);
+                    if !binding_word_is(tokens, day_idx, "DAY") {
+                        i = day_idx;
+                        break;
+                    }
+                    opts.password_expire = Some(PasswordExpireOption::Interval(days));
+                    j = next_non_trivia_token(tokens, day_idx + 1);
+                } else {
+                    opts.password_expire = Some(PasswordExpireOption::Expire);
+                }
+                i = j;
+                continue;
+            }
+            if binding_word_is(tokens, after, "HISTORY") {
+                let value_idx = next_non_trivia_token(tokens, after + 1);
+                if binding_word_is(tokens, value_idx, "DEFAULT") {
+                    opts.password_history = Some(None);
+                    i = next_non_trivia_token(tokens, value_idx + 1);
+                    continue;
+                }
+                let Some(count) = user_ddl_uint_token(tokens, value_idx) else {
+                    i = value_idx;
+                    break;
+                };
+                opts.password_history = Some(Some(count));
+                i = next_non_trivia_token(tokens, value_idx + 1);
+                continue;
+            }
+            if binding_word_is(tokens, after, "REUSE") {
+                let interval_idx = next_non_trivia_token(tokens, after + 1);
+                if !binding_word_is(tokens, interval_idx, "INTERVAL") {
+                    i = interval_idx;
+                    break;
+                }
+                let value_idx = next_non_trivia_token(tokens, interval_idx + 1);
+                if binding_word_is(tokens, value_idx, "DEFAULT") {
+                    opts.password_reuse = Some(None);
+                    i = next_non_trivia_token(tokens, value_idx + 1);
+                    continue;
+                }
+                let Some(days) = user_ddl_uint_token(tokens, value_idx) else {
+                    i = value_idx;
+                    break;
+                };
+                let day_idx = next_non_trivia_token(tokens, value_idx + 1);
+                if !binding_word_is(tokens, day_idx, "DAY") {
+                    i = day_idx;
+                    break;
+                }
+                opts.password_reuse = Some(Some(days));
+                i = next_non_trivia_token(tokens, day_idx + 1);
+                continue;
+            }
+        }
+        break;
+    }
+    Ok((opts, i))
+}
+
+fn parse_create_user_tokens(
+    sql: &str,
+    slice: &[TokenWithSpan],
+    after_user: usize,
+) -> Result<(usize, SealdbStatement), Error> {
+    let mut i = next_non_trivia_token(slice, after_user);
+    let mut if_not_exists = false;
+    if binding_word_is(slice, i, "IF") {
+        let after_if = next_non_trivia_token(slice, i + 1);
+        if binding_word_is(slice, after_if, "NOT") {
+            let after_not = next_non_trivia_token(slice, after_if + 1);
+            if binding_word_is(slice, after_not, "EXISTS") {
+                i = next_non_trivia_token(slice, after_not + 1);
+                if_not_exists = true;
+            }
+        }
+    }
+    let mut users = Vec::new();
+    loop {
+        i = next_non_trivia_token(slice, i);
+        let (user, after_user) = required_user_identity_tokens(slice, i)?;
+        let (opts, after_opts) = parse_user_options_tokens(slice, after_user)?;
+        i = after_opts;
+        users.push(opts.into_spec(user));
+        if matches!(slice.get(i).map(|t| &t.token), Some(Token::Comma)) {
+            i += 1;
+            continue;
+        }
+        if i < slice.len() {
+            return Err(unexpected_grant_suffix_error(sql, &slice[i]));
+        }
+        break;
+    }
+    if users.is_empty() {
+        return Err(Error::unsupported("CREATE USER without users"));
+    }
+    Ok((
+        i,
+        SealdbStatement::CreateUser(CreateUserStmt {
+            if_not_exists,
+            users,
+        }),
+    ))
+}
+
+fn parse_alter_user_tokens(
+    sql: &str,
+    slice: &[TokenWithSpan],
+    after_user: usize,
+) -> Result<(usize, SealdbStatement), Error> {
+    let mut i = next_non_trivia_token(slice, after_user);
+    let mut if_exists = false;
+    if binding_word_is(slice, i, "IF") {
+        let after_if = next_non_trivia_token(slice, i + 1);
+        if binding_word_is(slice, after_if, "EXISTS") {
+            i = next_non_trivia_token(slice, after_if + 1);
+            if_exists = true;
+        }
+    }
+    let mut users = Vec::new();
+    loop {
+        i = next_non_trivia_token(slice, i);
+        let (user, after_user) = required_user_identity_tokens(slice, i)?;
+        // TiDB's grammar allows `IDENTIFIED BY '…'` after `USER()` /
+        // `CURRENT_USER()`, but not the legacy `IDENTIFIED BY PASSWORD '…'`.
+        if user.username.is_empty() && user.hostname.is_empty() {
+            let j = next_non_trivia_token(slice, after_user);
+            if binding_word_is(slice, j, "IDENTIFIED") {
+                let by = next_non_trivia_token(slice, j + 1);
+                if binding_word_is(slice, by, "BY") {
+                    let pwd = next_non_trivia_token(slice, by + 1);
+                    if binding_word_is(slice, pwd, "PASSWORD") {
+                        return Err(unexpected_grant_suffix_error(sql, &slice[pwd]));
+                    }
+                }
+            }
+        }
+        let (opts, after_opts) = parse_user_options_tokens(slice, after_user)?;
+        users.push(opts.into_spec(user));
+        i = after_opts;
+        if matches!(slice.get(i).map(|t| &t.token), Some(Token::Comma)) {
+            i += 1;
+            continue;
+        }
+        if i < slice.len() {
+            return Err(unexpected_grant_suffix_error(sql, &slice[i]));
+        }
+        break;
+    }
+    if users.is_empty() {
+        return Err(Error::unsupported("ALTER USER without users"));
+    }
+    Ok((
+        i,
+        SealdbStatement::AlterUser(AlterUserStmt { if_exists, users }),
+    ))
+}
+
+fn parse_user_list_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Result<(Vec<UserIdentity>, usize), Error> {
+    let mut users = Vec::new();
+    let mut i = next_non_trivia_token(tokens, start);
+    loop {
+        i = next_non_trivia_token(tokens, i);
+        if i >= tokens.len() || matches!(tokens[i].token, Token::SemiColon) {
+            break;
+        }
+        match parse_grant_user_identity_tokens(tokens, i)? {
+            Some((user, next)) => {
+                users.push(user);
+                i = next_non_trivia_token(tokens, next);
+            }
+            None => break,
+        }
+        if matches!(tokens.get(i).map(|t| &t.token), Some(Token::Comma)) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    Ok((users, i))
+}
+
+fn parse_drop_user_tokens(
+    slice: &[TokenWithSpan],
+    after_user: usize,
+) -> Result<(usize, SealdbStatement), Error> {
+    let mut i = next_non_trivia_token(slice, after_user);
+    let mut if_exists = false;
+    if binding_word_is(slice, i, "IF") {
+        let after_if = next_non_trivia_token(slice, i + 1);
+        if binding_word_is(slice, after_if, "EXISTS") {
+            i = next_non_trivia_token(slice, after_if + 1);
+            if_exists = true;
+        }
+    }
+    let (users, end) = parse_user_list_tokens(slice, i)?;
+    if users.is_empty() {
+        return Err(Error::unsupported("DROP USER without users"));
+    }
+    Ok((
+        end,
+        SealdbStatement::DropUser(DropUserStmt { if_exists, users }),
+    ))
+}
+
+fn parse_rename_user_tokens(
+    slice: &[TokenWithSpan],
+    after_user: usize,
+) -> Result<(usize, SealdbStatement), Error> {
+    let mut i = next_non_trivia_token(slice, after_user);
+    let mut user_to_users = Vec::new();
+    loop {
+        i = next_non_trivia_token(slice, i);
+        let (old_user, after_old) = required_user_identity_tokens(slice, i)?;
+        let to_idx = next_non_trivia_token(slice, after_old);
+        if !binding_word_is(slice, to_idx, "TO") {
+            return Err(Error::unsupported("RENAME USER without TO"));
+        }
+        let new_idx = next_non_trivia_token(slice, to_idx + 1);
+        let (new_user, after_new) = required_user_identity_tokens(slice, new_idx)?;
+        user_to_users.push(UserToUser { old_user, new_user });
+        i = next_non_trivia_token(slice, after_new);
+        if matches!(slice.get(i).map(|t| &t.token), Some(Token::Comma)) {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    Ok((
+        i,
+        SealdbStatement::RenameUser(RenameUserStmt { user_to_users }),
+    ))
+}
+
+/// Rewrite `CREATE/ALTER/DROP/RENAME USER` and `SHOW CREATE USER` statements
+/// to `SET NAMES '__sealdb_user__'` placeholders on a tokenized view of `sql`
+/// and return the structured statement per rewritten statement.
+pub(crate) fn rewrite_user_ddl(sql: &str) -> Result<(String, Vec<UserDdlExtra>), Error> {
+    if !sql_contains_ignore_case(sql, "user")
+        || !(sql_contains_ignore_case(sql, "create")
+            || sql_contains_ignore_case(sql, "alter")
+            || sql_contains_ignore_case(sql, "drop")
+            || sql_contains_ignore_case(sql, "show")
+            || sql_contains_ignore_case(sql, "rename"))
+    {
+        return Ok((sql.to_string(), Vec::new()));
+    }
+    let dialect = TiDBDialect::new();
+    let Ok(tokens) = Tokenizer::new(&dialect, sql)
+        .with_unescape(true)
+        .tokenize_with_location()
+    else {
+        return Ok((sql.to_string(), Vec::new()));
+    };
+    let mut replacements: Vec<(usize, usize)> = Vec::new();
+    let mut extras: Vec<UserDdlExtra> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            let stmt_end = tokens[i..]
+                .iter()
+                .position(|t| matches!(t.token, Token::SemiColon))
+                .map_or(tokens.len(), |rel| i + rel);
+            let slice = &tokens[i..stmt_end];
+            let parsed: Result<Option<(usize, SealdbStatement)>, Error> =
+                if binding_word_is(slice, 0, "CREATE") {
+                    let after = next_non_trivia_token(slice, 1);
+                    if binding_word_is(slice, after, "USER") {
+                        parse_create_user_tokens(sql, slice, after + 1).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                } else if binding_word_is(slice, 0, "ALTER") {
+                    let after = next_non_trivia_token(slice, 1);
+                    if binding_word_is(slice, after, "USER") {
+                        parse_alter_user_tokens(sql, slice, after + 1).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                } else if binding_word_is(slice, 0, "DROP") {
+                    let after = next_non_trivia_token(slice, 1);
+                    if binding_word_is(slice, after, "USER") {
+                        parse_drop_user_tokens(slice, after + 1).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                } else if binding_word_is(slice, 0, "RENAME") {
+                    let after = next_non_trivia_token(slice, 1);
+                    if binding_word_is(slice, after, "USER") {
+                        parse_rename_user_tokens(slice, after + 1).map(Some)
+                    } else {
+                        Ok(None)
+                    }
+                } else if binding_word_is(slice, 0, "SHOW") {
+                    let after_show = next_non_trivia_token(slice, 1);
+                    if binding_word_is(slice, after_show, "CREATE") {
+                        let after_create = next_non_trivia_token(slice, after_show + 1);
+                        if binding_word_is(slice, after_create, "USER") {
+                            required_user_identity_tokens(slice, after_create + 1).map(
+                                |(user, end)| {
+                                    Some((
+                                        end,
+                                        SealdbStatement::Show(ShowStmt {
+                                            kind: ShowStmtKind::CreateUser,
+                                            db_name: None,
+                                            table: None,
+                                            user: Some(user),
+                                            using_roles: Vec::new(),
+                                            full: false,
+                                            pattern: None,
+                                            column: None,
+                                            var_scope: ShowVarScope::Session,
+                                            filter: None,
+                                        }),
+                                    ))
+                                },
+                            )
+                        } else {
+                            Ok(None)
+                        }
+                    } else {
+                        Ok(None)
+                    }
+                } else {
+                    Ok(None)
+                };
+            let parsed = parsed?;
+            if let Some((consumed, stmt)) = parsed
+                && let (Some(start_offset), Some(end_offset)) = (
+                    location_byte_offset(sql, token.span.start),
+                    tokens
+                        .get(i + consumed.saturating_sub(1))
+                        .and_then(|last| location_byte_offset(sql, last.span.end)),
+                )
+            {
+                replacements.push((start_offset, end_offset));
+                extras.push(Some(stmt));
+                i += consumed;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if replacements.is_empty() {
+        return Ok((sql.to_string(), extras));
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    for (start, end) in replacements {
+        if start < last || end > sql.len() || start > end {
+            continue;
+        }
+        out.push_str(&sql[last..start]);
+        out.push_str("SET NAMES '__sealdb_user__'");
         last = end;
     }
     out.push_str(&sql[last..]);
