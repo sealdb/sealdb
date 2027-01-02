@@ -10,7 +10,8 @@ use super::dialect::{
     SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA,
     SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, SUPPORTED_CIPHERS, SequenceDdlExtra,
     cast_charset_type, dialect, parse_sql_statements, rewrite_binding_ddl,
-    rewrite_grant_auth_suffix, rewrite_prepare_from_statements, starts_statement, valid_x509_name,
+    rewrite_grant_auth_suffix, rewrite_prepare_from_statements, rewrite_role_grants,
+    starts_statement, valid_x509_name,
 };
 pub use super::dialect::{BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -41,15 +42,14 @@ use crate::ast::misc::{
     DropPlacementPolicyStmt, DropQueryWatchStmt, DropResourceGroupStmt, DropRoleStmt,
     DropStatsExtendedStmt, DropStatsStmt, DropUserStmt, ExecuteStmt, FlashBackDatabaseStmt,
     FlashBackTableStmt, FlashBackToTimestampStmt, FlushStmt, FlushStmtType, GrantLevel,
-    GrantLevelType, GrantRoleStmt, GrantStmt, ImportIntoStmt, IsolationLevel, KillStmt,
-    LoadStatsStmt, LockStatsStmt, LockTablesStmt, OptimizeTableStmt, PasswordExpireOption,
-    PlanReplayerStmt, PrepareStmt, PrivElem, PrivilegeType, RecommendIndexStmt, RecoverTableStmt,
-    ReleaseSavepointStmt, RenameUserStmt, RepairTableStmt, RequireClause, RevokeRoleStmt,
-    RevokeStmt, RollbackStmt, SavepointStmt, SetAssignment, SetBindingStmt, SetCharacterSetStmt,
-    SetDefaultRoleStmt, SetPwdStmt, SetResourceGroupStmt, SetRoleKind, SetRoleStmt, SetStmt,
-    SetTxnStmt, SetVarScope, ShowStmt, ShowStmtKind, ShowVarFilter, ShowVarScope, ShutdownStmt,
-    SplitRegionStmt, TableLockItem, TableLockType, TraceStmt, UnlockStatsStmt, UseStmt,
-    UserIdentity, UserSpec, UserToUser,
+    GrantLevelType, GrantStmt, ImportIntoStmt, IsolationLevel, KillStmt, LoadStatsStmt,
+    LockStatsStmt, LockTablesStmt, OptimizeTableStmt, PasswordExpireOption, PlanReplayerStmt,
+    PrepareStmt, PrivElem, PrivilegeType, RecommendIndexStmt, RecoverTableStmt,
+    ReleaseSavepointStmt, RenameUserStmt, RepairTableStmt, RequireClause, RevokeStmt, RollbackStmt,
+    SavepointStmt, SetAssignment, SetBindingStmt, SetCharacterSetStmt, SetPwdStmt,
+    SetResourceGroupStmt, SetRoleKind, SetRoleStmt, SetStmt, SetTxnStmt, SetVarScope, ShowStmt,
+    ShowStmtKind, ShowVarFilter, ShowVarScope, ShutdownStmt, SplitRegionStmt, TableLockItem,
+    TableLockType, TraceStmt, UnlockStatsStmt, UseStmt, UserIdentity, UserSpec, UserToUser,
 };
 use crate::ast::{ExplainFormat, ExplainStmt, Node, Statement, StmtNode};
 use crate::opcode::Op;
@@ -677,7 +677,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // role/grant text splitter would consume the statement up to the grantees.
     let (rewritten, grant_suffix_ops) = rewrite_grant_auth_suffix(&rewritten)?;
     // sqlparser rejects MySQL `GRANT/REVOKE role TO/FROM user` (no ON).
-    let (rewritten, role_ops) = extract_role_grants(&rewritten)?;
+    let (rewritten, role_ops) = rewrite_role_grants(&rewritten)?;
     // sqlparser rejects MySQL `CREATE/DROP USER 'u'@'%'`.
     let (rewritten, user_ops) = extract_user_ddl(&rewritten)?;
     // sqlparser rejects TiDB `CREATE/DROP/SET BINDING`.
@@ -7118,601 +7118,6 @@ fn parse_drop_user(bytes: &[u8], mut i: usize) -> Result<(Statement, usize)> {
     Ok((Statement::DropUser(DropUserStmt { if_exists, users }), end))
 }
 
-/// `SET DEFAULT ROLE {NONE | ALL | role[, …]} TO user[, …]`. Default roles
-/// become active on the next login (TiDB `SetDefaultRoleStmt`).
-fn try_parse_set_default_role(bytes: &[u8], start: usize) -> Result<Option<(Statement, usize)>> {
-    let mut i = skip_ws(bytes, start + "SET".len());
-    if !keyword_at(bytes, i, "DEFAULT") {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + "DEFAULT".len());
-    if !keyword_at(bytes, i, "ROLE") {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + "ROLE".len());
-    let kind = if keyword_at(bytes, i, "NONE") {
-        i = skip_ws(bytes, i + "NONE".len());
-        SetRoleKind::None
-    } else if keyword_at(bytes, i, "ALL") {
-        i = skip_ws(bytes, i + "ALL".len());
-        SetRoleKind::All
-    } else {
-        let roles_start = i;
-        let mut depth: i32 = 0;
-        while i < bytes.len() {
-            match bytes[i] {
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
-                b'\'' | b'"' | b'`' => {
-                    let q = bytes[i];
-                    i += 1;
-                    while i < bytes.len() && bytes[i] != q {
-                        i += 1;
-                    }
-                }
-                _ if depth == 0 && keyword_at(bytes, i, "TO") => break,
-                _ => {}
-            }
-            i += 1;
-        }
-        let roles = parse_role_list(&bytes[roles_start..i])?;
-        if roles.is_empty() {
-            return Ok(None);
-        }
-        SetRoleKind::Roles(roles)
-    };
-    if !keyword_at(bytes, i, "TO") {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + "TO".len());
-    let (users, end) = parse_user_list(bytes, i)?;
-    if users.is_empty() {
-        return Err(Error::unsupported("SET DEFAULT ROLE without users"));
-    }
-    Ok(Some((
-        Statement::SetDefaultRole(SetDefaultRoleStmt { kind, users }),
-        end,
-    )))
-}
-
-/// sqlparser rejects MySQL `GRANT role TO user` / dynamic privs like
-/// `GRANT BACKUP_ADMIN ON *.*`. Replace with `SET NAMES '__sealdb_role__'`
-/// and re-attach after lower.
-fn extract_role_grants(sql: &str) -> Result<(String, Vec<Option<Statement>>)> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut ops = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "SET")
-            && let Some((stmt, end)) = try_parse_set_default_role(bytes, i)?
-        {
-            out.push_str("SET NAMES '__sealdb_role__'");
-            ops.push(Some(stmt));
-            i = end;
-            continue;
-        }
-        if keyword_at(bytes, i, "GRANT") {
-            if let Some((stmt, end)) = try_parse_grant_role(bytes, i)? {
-                out.push_str("SET NAMES '__sealdb_role__'");
-                ops.push(Some(stmt));
-                i = end;
-                continue;
-            }
-            if let Some((stmt, end)) = try_parse_dynamic_grant(bytes, i)? {
-                out.push_str("SET NAMES '__sealdb_role__'");
-                ops.push(Some(stmt));
-                i = end;
-                continue;
-            }
-            if let Some((stmt, end)) = try_parse_table_priv_grant(bytes, i)? {
-                out.push_str("SET NAMES '__sealdb_role__'");
-                ops.push(Some(stmt));
-                i = end;
-                continue;
-            }
-        }
-        if keyword_at(bytes, i, "REVOKE") {
-            if let Some((stmt, end)) = try_parse_revoke_role(bytes, i)? {
-                out.push_str("SET NAMES '__sealdb_role__'");
-                ops.push(Some(stmt));
-                i = end;
-                continue;
-            }
-            if let Some((stmt, end)) = try_parse_dynamic_revoke(bytes, i)? {
-                out.push_str("SET NAMES '__sealdb_role__'");
-                ops.push(Some(stmt));
-                i = end;
-                continue;
-            }
-            if let Some((stmt, end)) = try_parse_table_priv_revoke(bytes, i)? {
-                out.push_str("SET NAMES '__sealdb_role__'");
-                ops.push(Some(stmt));
-                i = end;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Ok((out, ops))
-}
-
-fn try_parse_dynamic_grant(bytes: &[u8], start: usize) -> Result<Option<(Statement, usize)>> {
-    let mut i = skip_ws(bytes, start + "GRANT".len());
-    let (privs, after_privs) = parse_dynamic_priv_list(bytes, i)?;
-    if privs.is_empty() {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, after_privs);
-    if !keyword_at(bytes, i, "ON") {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + "ON".len());
-    // Dynamic privileges are global (`*.*`).
-    if !(i + 2 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'.' && bytes[i + 2] == b'*') {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + 3);
-    if !keyword_at(bytes, i, "TO") {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + "TO".len());
-    let (users, mut end) = parse_user_list(bytes, i)?;
-    end = skip_ws(bytes, end);
-    let mut with_grant = false;
-    if keyword_at(bytes, end, "WITH") {
-        let after_with = skip_ws(bytes, end + "WITH".len());
-        if keyword_at(bytes, after_with, "GRANT") {
-            let after_grant = skip_ws(bytes, after_with + "GRANT".len());
-            if keyword_at(bytes, after_grant, "OPTION") {
-                with_grant = true;
-                end = after_grant + "OPTION".len();
-            }
-        }
-    }
-    Ok(Some((
-        Statement::Grant(GrantStmt {
-            privs: Vec::new(),
-            level: GrantLevel {
-                level: GrantLevelType::Global,
-                db_name: String::new(),
-                table_name: String::new(),
-            },
-            users,
-            with_grant,
-            dynamic_privs: privs,
-            auth: None,
-            require: None,
-        }),
-        end,
-    )))
-}
-
-fn try_parse_dynamic_revoke(bytes: &[u8], start: usize) -> Result<Option<(Statement, usize)>> {
-    let mut i = skip_ws(bytes, start + "REVOKE".len());
-    let (privs, after_privs) = parse_dynamic_priv_list(bytes, i)?;
-    if privs.is_empty() {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, after_privs);
-    if !keyword_at(bytes, i, "ON") {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + "ON".len());
-    if !(i + 2 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'.' && bytes[i + 2] == b'*') {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + 3);
-    if !keyword_at(bytes, i, "FROM") {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + "FROM".len());
-    let (users, end) = parse_user_list(bytes, i)?;
-    Ok(Some((
-        Statement::Revoke(RevokeStmt {
-            privs: Vec::new(),
-            level: GrantLevel {
-                level: GrantLevelType::Global,
-                db_name: String::new(),
-                table_name: String::new(),
-            },
-            users,
-            grant_option: false,
-            dynamic_privs: privs,
-        }),
-        end,
-    )))
-}
-
-/// MySQL table-level privileges sqlparser cannot parse — notably the two-word
-/// `SHOW VIEW` (`GRANT SHOW VIEW ON db.v TO u`, `GRANT SELECT, SHOW VIEW …`).
-/// Returns `None` unless the list contains such a privilege so ordinary
-/// GRANT/REVOKE statements stay on the sqlparser path.
-fn try_parse_table_priv_grant(bytes: &[u8], start: usize) -> Result<Option<(Statement, usize)>> {
-    let i = skip_ws(bytes, start + "GRANT".len());
-    // Bare `GRANT USAGE …` grants nothing but is valid MySQL/TiDB.
-    let usage_only = keyword_at(bytes, i, "USAGE");
-    let Some((privs, dynamic_privs, after)) = parse_table_priv_list(bytes, i)? else {
-        return Ok(None);
-    };
-    if privs.is_empty() && dynamic_privs.is_empty() && !usage_only {
-        return Ok(None);
-    }
-    let mut i = skip_ws(bytes, after);
-    if !keyword_at(bytes, i, "ON") {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + "ON".len());
-    let Some((level, after)) = parse_table_priv_level(bytes, i)? else {
-        return Ok(None);
-    };
-    i = skip_ws(bytes, after);
-    if !keyword_at(bytes, i, "TO") {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + "TO".len());
-    let (users, mut end) = parse_user_list(bytes, i)?;
-    end = skip_ws(bytes, end);
-    let mut with_grant = false;
-    if keyword_at(bytes, end, "WITH") {
-        let after_with = skip_ws(bytes, end + "WITH".len());
-        if keyword_at(bytes, after_with, "GRANT") {
-            let after_grant = skip_ws(bytes, after_with + "GRANT".len());
-            if keyword_at(bytes, after_grant, "OPTION") {
-                with_grant = true;
-                end = after_grant + "OPTION".len();
-            }
-        }
-    }
-    Ok(Some((
-        Statement::Grant(GrantStmt {
-            privs,
-            level,
-            users,
-            with_grant,
-            dynamic_privs,
-            auth: None,
-            require: None,
-        }),
-        end,
-    )))
-}
-
-fn try_parse_table_priv_revoke(bytes: &[u8], start: usize) -> Result<Option<(Statement, usize)>> {
-    let mut i = skip_ws(bytes, start + "REVOKE".len());
-    let mut grant_option = false;
-    let mut grant_option_for = false;
-    // MySQL `REVOKE GRANT OPTION ON level FROM user` lists no privileges.
-    let mut only_grant_option = false;
-    if keyword_at(bytes, i, "GRANT") {
-        let after = skip_ws(bytes, i + "GRANT".len());
-        if keyword_at(bytes, after, "OPTION") {
-            let after = skip_ws(bytes, after + "OPTION".len());
-            if keyword_at(bytes, after, "FOR") {
-                grant_option = true;
-                grant_option_for = true;
-                i = skip_ws(bytes, after + "FOR".len());
-            } else if keyword_at(bytes, after, "ON") {
-                grant_option = true;
-                only_grant_option = true;
-                i = after;
-            }
-        }
-    }
-    let (mut privs, dynamic_privs, after) = if only_grant_option {
-        (Vec::new(), Vec::new(), i)
-    } else {
-        let Some((privs, dynamic_privs, after)) = parse_table_priv_list(bytes, i)? else {
-            return Ok(None);
-        };
-        (privs, dynamic_privs, after)
-    };
-    // `REVOKE GRANT OPTION FOR priv ...` clears only the grant option bit and
-    // keeps the named privileges granted.
-    if grant_option_for {
-        privs.clear();
-    }
-    let mut i = skip_ws(bytes, after);
-    // `REVOKE priv, GRANT OPTION ON …`: revoke the named privileges *and*
-    // their grant option.
-    if keyword_at(bytes, i, "GRANT") {
-        let after_grant = skip_ws(bytes, i + "GRANT".len());
-        if keyword_at(bytes, after_grant, "OPTION") {
-            grant_option = true;
-            i = skip_ws(bytes, after_grant + "OPTION".len());
-        }
-    }
-    if !keyword_at(bytes, i, "ON") {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + "ON".len());
-    let Some((level, after)) = parse_table_priv_level(bytes, i)? else {
-        return Ok(None);
-    };
-    i = skip_ws(bytes, after);
-    if !keyword_at(bytes, i, "FROM") {
-        return Ok(None);
-    }
-    i = skip_ws(bytes, i + "FROM".len());
-    let (users, end) = parse_user_list(bytes, i)?;
-    Ok(Some((
-        Statement::Revoke(RevokeStmt {
-            privs,
-            level,
-            users,
-            grant_option,
-            dynamic_privs,
-        }),
-        end,
-    )))
-}
-
-/// `(privileges, dynamic privileges, next offset)` of a GRANT/REVOKE list.
-type TablePrivList = Option<(Vec<PrivElem>, Vec<String>, usize)>;
-
-fn parse_table_priv_list(bytes: &[u8], mut i: usize) -> Result<TablePrivList> {
-    let mut privs = Vec::new();
-    let mut dynamic_privs = Vec::new();
-    loop {
-        i = skip_ws(bytes, i);
-        // `REVOKE SELECT, GRANT OPTION ON …`: the trailing grant-option clause
-        // ends the privilege list (handled by the caller).
-        if keyword_at(bytes, i, "GRANT") {
-            let after_grant = skip_ws(bytes, i + "GRANT".len());
-            if keyword_at(bytes, after_grant, "OPTION") {
-                break;
-            }
-        }
-        // TiDB dynamic privileges (`CONNECTION_ADMIN`, `ROLE_ADMIN`, …) live in
-        // the same list as static ones but have their own grant table.
-        let (dyns, next) = parse_dynamic_priv_list(bytes, i)?;
-        if !dyns.is_empty() {
-            dynamic_privs.extend(dyns);
-            i = skip_ws(bytes, next);
-            if matches!(bytes.get(i), Some(b',')) {
-                i += 1;
-                continue;
-            }
-            break;
-        }
-        // `GRANT ALL [PRIVILEGES]`.
-        if keyword_at(bytes, i, "ALL") {
-            let mut next = skip_ws(bytes, i + "ALL".len());
-            if keyword_at(bytes, next, "PRIVILEGES") {
-                next = skip_ws(bytes, next + "PRIVILEGES".len());
-            }
-            if matches!(bytes.get(next), Some(b',')) || keyword_at(bytes, next, "ON") {
-                privs.push(PrivElem {
-                    tp: PrivilegeType::ALL,
-                    cols: Vec::new(),
-                });
-                i = next;
-                if matches!(bytes.get(i), Some(b',')) {
-                    i += 1;
-                    continue;
-                }
-                break;
-            }
-            return Ok(None);
-        }
-        // `USAGE` grants no privilege.
-        if keyword_at(bytes, i, "USAGE") {
-            i = skip_ws(bytes, i + "USAGE".len());
-            if keyword_at(bytes, i, "ON") {
-                break;
-            }
-            return Ok(None);
-        }
-        let Some((tp, mut next)) = static_priv_at(bytes, i) else {
-            // Unknown privilege (dynamic privileges are handled before this
-            // point): let sqlparser try.
-            return Ok(None);
-        };
-        next = skip_ws(bytes, next);
-        let mut cols = Vec::new();
-        if matches!(bytes.get(next), Some(b'(')) {
-            let (parsed, after) = parse_priv_columns(bytes, next)?;
-            cols = parsed;
-            next = skip_ws(bytes, after);
-        }
-        privs.push(PrivElem { tp, cols });
-        i = next;
-        if matches!(bytes.get(i), Some(b',')) {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    Ok(Some((privs, dynamic_privs, i)))
-}
-
-/// Longest-first static privilege keyword match (`CREATE ROUTINE` before
-/// `CREATE`, `REPLICATION CLIENT` before …).
-fn static_priv_at(bytes: &[u8], i: usize) -> Option<(PrivilegeType, usize)> {
-    const PRIVS: [(&str, PrivilegeType); 31] = [
-        ("CREATE TEMPORARY TABLES", PrivilegeType::CREATE_TEMP_TABLES),
-        ("ALTER ROUTINE", PrivilegeType::ALTER_ROUTINE),
-        ("CREATE ROUTINE", PrivilegeType::CREATE_ROUTINE),
-        ("CREATE TABLESPACE", PrivilegeType::CREATE_TABLESPACE),
-        ("REPLICATION CLIENT", PrivilegeType::REPLICATION_CLIENT),
-        ("REPLICATION SLAVE", PrivilegeType::REPLICATION_SLAVE),
-        ("CREATE USER", PrivilegeType::CREATE_USER),
-        ("CREATE ROLE", PrivilegeType::CREATE_ROLE),
-        ("CREATE VIEW", PrivilegeType::CREATE_VIEW),
-        ("SHOW VIEW", PrivilegeType::SHOW_VIEW),
-        ("LOCK TABLES", PrivilegeType::LOCK_TABLES),
-        ("DROP ROLE", PrivilegeType::DROP_ROLE),
-        ("SYSTEM_USER", PrivilegeType::SYSTEM_USER),
-        ("SELECT", PrivilegeType::SELECT),
-        ("INSERT", PrivilegeType::INSERT),
-        ("UPDATE", PrivilegeType::UPDATE),
-        ("DELETE", PrivilegeType::DELETE),
-        ("CREATE", PrivilegeType::CREATE),
-        ("DROP", PrivilegeType::DROP),
-        ("RELOAD", PrivilegeType::RELOAD),
-        ("SHUTDOWN", PrivilegeType::SHUTDOWN),
-        ("PROCESS", PrivilegeType::PROCESS),
-        ("FILE", PrivilegeType::FILE),
-        ("REFERENCES", PrivilegeType::REFERENCES),
-        ("INDEX", PrivilegeType::INDEX),
-        ("ALTER", PrivilegeType::ALTER),
-        ("SUPER", PrivilegeType::SUPER),
-        ("EXECUTE", PrivilegeType::EXECUTE),
-        ("EVENT", PrivilegeType::EVENT),
-        ("TRIGGER", PrivilegeType::TRIGGER),
-        ("CONFIG", PrivilegeType::CONFIG),
-    ];
-    for (keyword, tp) in PRIVS {
-        if !keyword_at(bytes, i, keyword) {
-            continue;
-        }
-        let next = skip_ws(bytes, i + keyword.len());
-        // `SELECT …` must not swallow `SELECT` inside another word.
-        if keyword.len() < 3 {
-            continue;
-        }
-        return Some((tp, next));
-    }
-    None
-}
-
-fn parse_priv_columns(bytes: &[u8], mut i: usize) -> Result<(Vec<String>, usize)> {
-    // i points at `(`.
-    i += 1;
-    let mut cols = Vec::new();
-    loop {
-        i = skip_ws(bytes, i);
-        let (name, next) = read_quoted_or_ident(bytes, i);
-        if name.is_empty() {
-            return Ok((cols, i));
-        }
-        cols.push(name);
-        i = skip_ws(bytes, next);
-        if matches!(bytes.get(i), Some(b',')) {
-            i += 1;
-            continue;
-        }
-        if matches!(bytes.get(i), Some(b')')) {
-            i += 1;
-        }
-        break;
-    }
-    Ok((cols, i))
-}
-
-fn parse_table_priv_level(bytes: &[u8], mut i: usize) -> Result<Option<(GrantLevel, usize)>> {
-    i = skip_ws(bytes, i);
-    if bytes.get(i) == Some(&b'*') {
-        let mut j = skip_ws(bytes, i + 1);
-        if bytes.get(j) != Some(&b'.') {
-            // `GRANT … ON *` targets every table in the session database.
-            return Ok(Some((
-                GrantLevel {
-                    level: GrantLevelType::DB,
-                    db_name: String::new(),
-                    table_name: String::new(),
-                },
-                skip_ws(bytes, i + 1),
-            )));
-        }
-        j = skip_ws(bytes, j + 1);
-        if bytes.get(j) != Some(&b'*') {
-            return Ok(None);
-        }
-        return Ok(Some((
-            GrantLevel {
-                level: GrantLevelType::Global,
-                db_name: String::new(),
-                table_name: String::new(),
-            },
-            skip_ws(bytes, j + 1),
-        )));
-    }
-    let (first, next) = read_quoted_or_ident(bytes, i);
-    if first.is_empty() {
-        return Ok(None);
-    }
-    let j = skip_ws(bytes, next);
-    if bytes.get(j) != Some(&b'.') {
-        return Ok(Some((
-            GrantLevel {
-                level: GrantLevelType::Table,
-                db_name: String::new(),
-                table_name: first,
-            },
-            j,
-        )));
-    }
-    let mut k = skip_ws(bytes, j + 1);
-    if bytes.get(k) == Some(&b'*') {
-        return Ok(Some((
-            GrantLevel {
-                level: GrantLevelType::DB,
-                db_name: first,
-                table_name: String::new(),
-            },
-            skip_ws(bytes, k + 1),
-        )));
-    }
-    let (second, end) = read_quoted_or_ident(bytes, k);
-    if second.is_empty() {
-        return Ok(None);
-    }
-    k = end;
-    Ok(Some((
-        GrantLevel {
-            level: GrantLevelType::Table,
-            db_name: first,
-            table_name: second,
-        },
-        k,
-    )))
-}
-
-fn parse_dynamic_priv_list(bytes: &[u8], mut i: usize) -> Result<(Vec<String>, usize)> {
-    let mut privs = Vec::new();
-    loop {
-        i = skip_ws(bytes, i);
-        let (name, next) = read_quoted_or_ident(bytes, i);
-        if name.is_empty() || is_static_or_reserved_priv(bytes, i, &name) {
-            break;
-        }
-        privs.push(name.to_ascii_uppercase());
-        i = skip_ws(bytes, next);
-        // Only consume the comma when another dynamic privilege follows;
-        // otherwise leave it for the mixed static/dynamic caller
-        // (`GRANT CONNECTION_ADMIN, PROCESS ON *.*`).
-        if i < bytes.len() && bytes[i] == b',' {
-            let after_comma = skip_ws(bytes, i + 1);
-            let (peek, _) = read_quoted_or_ident(bytes, after_comma);
-            if !peek.is_empty() && !is_static_or_reserved_priv(bytes, after_comma, &peek) {
-                i = after_comma;
-                continue;
-            }
-        }
-        break;
-    }
-    Ok((privs, i))
-}
-
-/// Names that terminate a dynamic-privilege list: `ALL`, `USAGE`,
-/// `GRANT OPTION`, and every static privilege (`SELECT`, `SHOW VIEW`, …).
-fn is_static_or_reserved_priv(bytes: &[u8], i: usize, name: &str) -> bool {
-    if keyword_at(bytes, i, "ALL") || keyword_at(bytes, i, "USAGE") {
-        return true;
-    }
-    if keyword_at(bytes, i, "GRANT") {
-        let after = skip_ws(bytes, i + "GRANT".len());
-        if keyword_at(bytes, after, "OPTION") || keyword_at(bytes, after, "TO") {
-            return true;
-        }
-    }
-    let _ = name;
-    static_priv_at(bytes, i).is_some()
-}
-
 /// Whether `name` is a dynamic privilege registered with the server. Unknown
 /// names are still parsed (TiDB warns 3929) but never stored.
 pub fn is_dynamic_priv(name: &str) -> bool {
@@ -7738,132 +7143,6 @@ pub fn is_dynamic_priv(name: &str) -> bool {
             | "TRACE_ADMIN"
             | "BDR_ROLE_ADMIN"
     )
-}
-
-fn try_parse_grant_role(bytes: &[u8], start: usize) -> Result<Option<(Statement, usize)>> {
-    let mut i = skip_ws(bytes, start + "GRANT".len());
-    // Privilege GRANT has ON before TO; role GRANT has TO without a prior ON.
-    let roles_start = i;
-    let mut saw_on = false;
-    let mut depth: i32 = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b'\'' | b'"' | b'`' => {
-                let q = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-            }
-            _ if depth == 0 && keyword_at(bytes, i, "ON") => {
-                saw_on = true;
-                break;
-            }
-            _ if depth == 0 && keyword_at(bytes, i, "TO") => break,
-            _ => {}
-        }
-        i += 1;
-    }
-    if saw_on || !keyword_at(bytes, i, "TO") {
-        return Ok(None);
-    }
-    let roles = parse_role_list(&bytes[roles_start..i])?;
-    i = skip_ws(bytes, i + "TO".len());
-    let (users, end) = parse_user_list(bytes, i)?;
-    if roles.is_empty() || users.is_empty() {
-        return Err(Error::unsupported("GRANT ROLE without roles/users"));
-    }
-    Ok(Some((
-        Statement::GrantRole(GrantRoleStmt { roles, users }),
-        end,
-    )))
-}
-
-fn try_parse_revoke_role(bytes: &[u8], start: usize) -> Result<Option<(Statement, usize)>> {
-    let mut i = skip_ws(bytes, start + "REVOKE".len());
-    let roles_start = i;
-    let mut saw_on = false;
-    let mut depth: i32 = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b'\'' | b'"' | b'`' => {
-                let q = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != q {
-                    i += 1;
-                }
-            }
-            _ if depth == 0 && keyword_at(bytes, i, "ON") => {
-                saw_on = true;
-                break;
-            }
-            _ if depth == 0 && keyword_at(bytes, i, "FROM") => break,
-            _ => {}
-        }
-        i += 1;
-    }
-    if saw_on || !keyword_at(bytes, i, "FROM") {
-        return Ok(None);
-    }
-    let roles = parse_role_list(&bytes[roles_start..i])?;
-    i = skip_ws(bytes, i + "FROM".len());
-    let (users, end) = parse_user_list(bytes, i)?;
-    if roles.is_empty() || users.is_empty() {
-        return Err(Error::unsupported("REVOKE ROLE without roles/users"));
-    }
-    Ok(Some((
-        Statement::RevokeRole(RevokeRoleStmt { roles, users }),
-        end,
-    )))
-}
-
-fn parse_role_list(raw: &[u8]) -> Result<Vec<UserIdentity>> {
-    let text = std::str::from_utf8(raw).map_err(|_| Error::new(ERR_PARSE_ERROR, "role list"))?;
-    let mut roles = Vec::new();
-    for part in text.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        // Split `user@host` only at an `@` outside quotes: `'aa@bb'` is one
-        // account name (host `%`) while `'u'@'h'` names both parts.
-        let mut quote: Option<u8> = None;
-        let mut at: Option<usize> = None;
-        for (idx, b) in part.bytes().enumerate() {
-            match quote {
-                Some(q) if b == q => quote = None,
-                Some(_) => {}
-                None if b == b'\'' || b == b'"' || b == b'`' => quote = Some(b),
-                None if b == b'@' => {
-                    at = Some(idx);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let unquote = |value: &str| -> String {
-            let value = value.trim();
-            value
-                .strip_prefix('\'')
-                .and_then(|v| v.strip_suffix('\''))
-                .or_else(|| value.strip_prefix('`').and_then(|v| v.strip_suffix('`')))
-                .or_else(|| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
-                .unwrap_or(value)
-                .to_string()
-        };
-        match at {
-            Some(idx) => roles.push(UserIdentity::new(
-                unquote(&part[..idx]),
-                unquote(&part[idx + 1..]),
-            )),
-            None => roles.push(UserIdentity::new(unquote(part), "%")),
-        }
-    }
-    Ok(roles)
 }
 
 fn parse_user_list(bytes: &[u8], mut i: usize) -> Result<(Vec<UserIdentity>, usize)> {
@@ -19706,6 +18985,123 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"GRANT".to_vec()));
+    }
+
+    #[test]
+    fn role_grants_rewrite_at_token_level() {
+        let stmts = parse_sql(
+            "GRANT 'r1'@'%', r2 TO 'u'@'%', v@localhost; \
+             SET DEFAULT ROLE ALL TO 'u'@'%'; \
+             SET DEFAULT ROLE r1 TO 'u'@localhost; \
+             REVOKE r1 FROM 'u'@'%'; \
+             GRANT BACKUP_ADMIN ON *.* TO 'u'@'%' WITH GRANT OPTION; \
+             GRANT CONNECTION_ADMIN, PROCESS ON *.* TO u; \
+             GRANT SELECT(a), SHOW VIEW ON db1.v TO 'u'@'%'; \
+             GRANT ALL PRIVILEGES ON video_ulimit.* TO web@'%'; \
+             REVOKE GRANT OPTION ON *.* FROM 'u'@'%'; \
+             REVOKE GRANT OPTION FOR SELECT ON db1.t FROM 'u'@'%'; \
+             REVOKE SELECT, GRANT OPTION ON db1.t FROM 'u'@'%'; \
+             SELECT 'GRANT r1 TO u'",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 12);
+
+        let Statement::GrantRole(grant_role) = &stmts[0] else {
+            panic!("expected GRANT ROLE");
+        };
+        assert_eq!(grant_role.roles.len(), 2);
+        assert_eq!(grant_role.roles[0].username, "r1");
+        assert_eq!(grant_role.roles[0].hostname, "%");
+        assert_eq!(grant_role.roles[1].username, "r2");
+        assert_eq!(grant_role.roles[1].hostname, "%");
+        assert_eq!(grant_role.users.len(), 2);
+        assert_eq!(grant_role.users[0].username, "u");
+        assert_eq!(grant_role.users[0].hostname, "%");
+        assert_eq!(grant_role.users[1].username, "v");
+        assert_eq!(grant_role.users[1].hostname, "localhost");
+
+        let Statement::SetDefaultRole(default_role) = &stmts[1] else {
+            panic!("expected SET DEFAULT ROLE");
+        };
+        assert_eq!(default_role.kind, SetRoleKind::All);
+        assert_eq!(default_role.users[0].hostname, "%");
+
+        let Statement::SetDefaultRole(default_role) = &stmts[2] else {
+            panic!("expected SET DEFAULT ROLE");
+        };
+        assert!(matches!(&default_role.kind, SetRoleKind::Roles(roles) if roles.len() == 1));
+        assert_eq!(default_role.users[0].hostname, "localhost");
+
+        let Statement::RevokeRole(revoke_role) = &stmts[3] else {
+            panic!("expected REVOKE ROLE");
+        };
+        assert_eq!(revoke_role.roles[0].username, "r1");
+        assert_eq!(revoke_role.users[0].username, "u");
+
+        let Statement::Grant(grant) = &stmts[4] else {
+            panic!("expected GRANT");
+        };
+        assert_eq!(grant.level.level, GrantLevelType::Global);
+        assert_eq!(grant.dynamic_privs, vec!["BACKUP_ADMIN"]);
+        assert!(grant.with_grant);
+
+        let Statement::Grant(grant) = &stmts[5] else {
+            panic!("expected GRANT");
+        };
+        assert_eq!(grant.dynamic_privs, vec!["CONNECTION_ADMIN"]);
+        assert_eq!(grant.privs.len(), 1);
+        assert_eq!(grant.privs[0].tp, PrivilegeType::PROCESS);
+
+        let Statement::Grant(grant) = &stmts[6] else {
+            panic!("expected GRANT");
+        };
+        assert_eq!(grant.level.level, GrantLevelType::Table);
+        assert_eq!(grant.level.db_name, "db1");
+        assert_eq!(grant.level.table_name, "v");
+        assert_eq!(grant.privs.len(), 2);
+        assert_eq!(grant.privs[0].tp, PrivilegeType::SELECT);
+        assert_eq!(grant.privs[0].cols, vec!["a"]);
+        assert_eq!(grant.privs[1].tp, PrivilegeType::SHOW_VIEW);
+
+        let Statement::Grant(grant) = &stmts[7] else {
+            panic!("expected GRANT");
+        };
+        assert_eq!(grant.level.level, GrantLevelType::DB);
+        assert_eq!(grant.level.db_name, "video_ulimit");
+        assert_eq!(grant.users[0].username, "web");
+        assert_eq!(grant.users[0].hostname, "%");
+
+        let Statement::Revoke(revoke) = &stmts[8] else {
+            panic!("expected REVOKE");
+        };
+        assert!(revoke.grant_option);
+        assert!(revoke.privs.is_empty());
+
+        let Statement::Revoke(revoke) = &stmts[9] else {
+            panic!("expected REVOKE");
+        };
+        assert!(revoke.grant_option);
+        assert!(revoke.privs.is_empty());
+
+        let Statement::Revoke(revoke) = &stmts[10] else {
+            panic!("expected REVOKE");
+        };
+        assert!(revoke.grant_option);
+        assert_eq!(revoke.privs.len(), 1);
+        assert_eq!(revoke.privs[0].tp, PrivilegeType::SELECT);
+
+        let Statement::Select(select) = &stmts[11] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"GRANT r1 TO u".to_vec()));
+
+        // `GRANT OPTION FOR` tokens stay rejected only when the statement is
+        // malformed; missing users still report unsupported.
+        assert!(parse_sql("GRANT r1 TO").is_err());
+        assert!(parse_sql("SET DEFAULT ROLE r1 TO").is_err());
     }
 
     #[test]

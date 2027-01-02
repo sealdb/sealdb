@@ -17,9 +17,14 @@ use sqlparser::tokenizer::{
 use crate::ast::CheckDef;
 use crate::ast::ExplainFormat;
 use crate::ast::RequireClause;
+use crate::ast::Statement as SealdbStatement;
 use crate::ast::ddl::SequenceOptionSet;
 use crate::ast::dml::CteMaterialize;
 use crate::ast::internal;
+use crate::ast::misc::{
+    GrantLevel, GrantLevelType, GrantRoleStmt, GrantStmt, PrivElem, PrivilegeType, RevokeRoleStmt,
+    RevokeStmt, SetDefaultRoleStmt, SetRoleKind, UserIdentity,
+};
 use sealdb_errno::{ERR_PARSE_ERROR, Error};
 
 /// TiDB-facing dialect. sqlparser's MySQL dialect is the starting point;
@@ -6709,6 +6714,1015 @@ pub(crate) fn rewrite_grant_auth_suffix(
                 }
                 i = end;
                 continue;
+            }
+        }
+        i += 1;
+    }
+    if replacements.is_empty() {
+        return Ok((sql.to_string(), extras));
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    for (start, end, replacement) in replacements {
+        if start < last || end > sql.len() || start > end {
+            continue;
+        }
+        out.push_str(&sql[last..start]);
+        out.push_str(&replacement);
+        last = end;
+    }
+    out.push_str(&sql[last..]);
+    Ok((out, extras))
+}
+
+/// Statement-level `crate::ast` statements that sqlparser's grammar cannot
+/// represent (role grants, dynamic privileges, `SET DEFAULT ROLE`); `None`
+/// marks a placeholder slot without a pre-built statement.
+pub(crate) type RoleGrantExtra = Option<SealdbStatement>;
+
+fn sql_contains_ignore_case(sql: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    !needle.is_empty()
+        && sql
+            .as_bytes()
+            .windows(needle.len())
+            .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn missing_grant_user_error() -> Error {
+    Error::new(ERR_PARSE_ERROR, "missing user")
+}
+
+/// One quoted or unquoted account-name token: `(value, was_quoted, next)`.
+fn grant_identity_value_token(
+    tokens: &[TokenWithSpan],
+    index: usize,
+) -> Option<(String, bool, usize)> {
+    match &tokens.get(index)?.token {
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => {
+            Some((value.clone(), true, index + 1))
+        }
+        Token::Word(word) => Some((word.value.clone(), word.quote_style.is_some(), index + 1)),
+        Token::Number(value, _)
+            if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some((value.clone(), false, index + 1))
+        }
+        _ => None,
+    }
+}
+
+/// Read the host after `@` was consumed. `from` is the token index after the
+/// `@` (or after a user token whose value ended with `@`, as the tokenizer
+/// keeps `web@'%'` as `Word("web@")` + `'%'`).
+fn parse_grant_host_tokens(tokens: &[TokenWithSpan], from: usize) -> (String, usize) {
+    let idx = next_non_trivia_token(tokens, from);
+    if let Some(Token::Word(word)) = tokens.get(idx).map(|token| &token.token)
+        && word.quote_style.is_none()
+        && word.value.starts_with('@')
+    {
+        let remainder = &word.value[1..];
+        if remainder.is_empty() {
+            let next = next_non_trivia_token(tokens, idx + 1);
+            if let Some((host, _, after)) = grant_identity_value_token(tokens, next) {
+                return (host, after);
+            }
+            return (String::new(), next);
+        }
+        let host = remainder.split('@').next().unwrap_or("").to_string();
+        return (host, idx + 1);
+    }
+    let Some((host, _, after)) = grant_identity_value_token(tokens, idx) else {
+        return (String::new(), idx);
+    };
+    if let Some(Token::Word(word)) = tokens.get(idx).map(|token| &token.token)
+        && word.quote_style.is_none()
+    {
+        let host = host.split('@').next().unwrap_or("").to_string();
+        return (host, after);
+    }
+    (host, after)
+}
+
+/// Read a `user[@host]` identity from the token stream. The host defaults to
+/// `%`. Mirrors MySQL's byte-level reading where `@` is not an identifier
+/// character, including the tokenizer's unquoted `user@host` quirks.
+fn parse_grant_user_identity_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Result<Option<(UserIdentity, usize)>, Error> {
+    let i = next_non_trivia_token(tokens, start);
+    if i >= tokens.len() {
+        return Ok(None);
+    }
+    if binding_word_is(tokens, i, "CURRENT_USER") {
+        let mut end = i + 1;
+        let open = next_non_trivia_token(tokens, end);
+        if matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen)) {
+            let close = next_non_trivia_token(tokens, open + 1);
+            if matches!(tokens.get(close).map(|t| &t.token), Some(Token::RParen)) {
+                end = close + 1;
+            }
+        }
+        return Ok(Some((UserIdentity::new("", ""), end)));
+    }
+    if binding_word_is(tokens, i, "USER") {
+        let open = next_non_trivia_token(tokens, i + 1);
+        if matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen)) {
+            let close = next_non_trivia_token(tokens, open + 1);
+            if matches!(tokens.get(close).map(|t| &t.token), Some(Token::RParen)) {
+                return Ok(Some((UserIdentity::new("", ""), close + 1)));
+            }
+        }
+    }
+    if let Some(Token::Word(word)) = tokens.get(i).map(|t| &t.token)
+        && word.quote_style.is_none()
+        && let Some(at) = word.value.find('@')
+    {
+        let user = &word.value[..at];
+        if user.is_empty() {
+            return Err(missing_grant_user_error());
+        }
+        let remainder = &word.value[at + 1..];
+        if remainder.is_empty() {
+            let (host, end) = parse_grant_host_tokens(tokens, i + 1);
+            return Ok(Some((UserIdentity::new(user.to_string(), host), end)));
+        }
+        let host = remainder.to_string();
+        return Ok(Some((UserIdentity::new(user.to_string(), host), i + 1)));
+    }
+    let Some((user, quoted, after_user)) = grant_identity_value_token(tokens, i) else {
+        return Err(missing_grant_user_error());
+    };
+    if user.is_empty() && !quoted {
+        return Err(missing_grant_user_error());
+    }
+    let next = next_non_trivia_token(tokens, after_user);
+    if matches!(tokens.get(next).map(|t| &t.token), Some(Token::AtSign)) {
+        let (host, end) = parse_grant_host_tokens(tokens, next + 1);
+        return Ok(Some((UserIdentity::new(user, host), end)));
+    }
+    if let Some(Token::Word(word)) = tokens.get(next).map(|t| &t.token)
+        && word.quote_style.is_none()
+        && word.value.starts_with('@')
+    {
+        let (host, end) = parse_grant_host_tokens(tokens, next);
+        return Ok(Some((UserIdentity::new(user, host), end)));
+    }
+    Ok(Some((UserIdentity::new(user, "%"), after_user)))
+}
+
+fn parse_grant_user_list_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Result<(Vec<UserIdentity>, usize), Error> {
+    let mut users = Vec::new();
+    let mut i = next_non_trivia_token(tokens, start);
+    loop {
+        if i >= tokens.len() || matches!(tokens[i].token, Token::SemiColon) {
+            break;
+        }
+        match parse_grant_user_identity_tokens(tokens, i)? {
+            Some((user, next)) => {
+                users.push(user);
+                i = next_non_trivia_token(tokens, next);
+            }
+            None => break,
+        }
+        if matches!(tokens.get(i).map(|t| &t.token), Some(Token::Comma)) {
+            i = next_non_trivia_token(tokens, i + 1);
+            continue;
+        }
+        break;
+    }
+    Ok((users, i))
+}
+
+/// Source text covered by a token range with leading/trailing trivia trimmed.
+fn token_slice_source_text(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+) -> Option<String> {
+    let mut first = start;
+    while first < end
+        && matches!(
+            tokens.get(first).map(|t| &t.token),
+            Some(Token::Whitespace(_))
+        )
+    {
+        first += 1;
+    }
+    let mut last = end;
+    while last > first
+        && matches!(
+            tokens.get(last - 1).map(|t| &t.token),
+            Some(Token::Whitespace(_))
+        )
+    {
+        last -= 1;
+    }
+    if first >= last {
+        return None;
+    }
+    let start_offset = location_byte_offset(sql, tokens[first].span.start)?;
+    let end_offset = location_byte_offset(sql, tokens[last - 1].span.end)?;
+    if start_offset >= end_offset {
+        return None;
+    }
+    let text = sql.get(start_offset..end_offset)?.trim();
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+/// Split one `role[@host]` segment (as isolated source text) at the first `@`
+/// outside quotes and strip one layer of matching quotes.
+fn parse_role_identity_text(text: &str) -> Option<UserIdentity> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let mut quote: Option<char> = None;
+    let mut at: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' || ch == '`' => quote = Some(ch),
+            None if ch == '@' => {
+                at = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let unquote = |value: &str| -> String {
+        let value = value.trim();
+        value
+            .strip_prefix('\'')
+            .and_then(|v| v.strip_suffix('\''))
+            .or_else(|| value.strip_prefix('`').and_then(|v| v.strip_suffix('`')))
+            .or_else(|| value.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
+            .unwrap_or(value)
+            .to_string()
+    };
+    match at {
+        Some(idx) => Some(UserIdentity::new(
+            unquote(&text[..idx]),
+            unquote(&text[idx + 1..]),
+        )),
+        None => Some(UserIdentity::new(unquote(text), "%")),
+    }
+}
+
+fn parse_role_list_tokens(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+) -> Vec<UserIdentity> {
+    let mut roles = Vec::new();
+    let mut segment_start = start;
+    let mut i = start;
+    loop {
+        let separator = i == end
+            || matches!(
+                tokens.get(i).map(|t| &t.token),
+                Some(Token::Comma) | Some(Token::SemiColon)
+            );
+        if separator {
+            if let Some(text) = token_slice_source_text(sql, tokens, segment_start, i)
+                && let Some(role) = parse_role_identity_text(&text)
+            {
+                roles.push(role);
+            }
+            segment_start = i + 1;
+        }
+        if i >= end {
+            break;
+        }
+        i += 1;
+    }
+    roles
+}
+
+/// Static privilege keywords, longest first so `CREATE TEMPORARY TABLES` wins
+/// over `CREATE`.
+const STATIC_PRIVILEGES: [(&str, PrivilegeType); 31] = [
+    ("CREATE TEMPORARY TABLES", PrivilegeType::CREATE_TEMP_TABLES),
+    ("ALTER ROUTINE", PrivilegeType::ALTER_ROUTINE),
+    ("CREATE ROUTINE", PrivilegeType::CREATE_ROUTINE),
+    ("CREATE TABLESPACE", PrivilegeType::CREATE_TABLESPACE),
+    ("REPLICATION CLIENT", PrivilegeType::REPLICATION_CLIENT),
+    ("REPLICATION SLAVE", PrivilegeType::REPLICATION_SLAVE),
+    ("CREATE USER", PrivilegeType::CREATE_USER),
+    ("CREATE ROLE", PrivilegeType::CREATE_ROLE),
+    ("CREATE VIEW", PrivilegeType::CREATE_VIEW),
+    ("SHOW VIEW", PrivilegeType::SHOW_VIEW),
+    ("LOCK TABLES", PrivilegeType::LOCK_TABLES),
+    ("DROP ROLE", PrivilegeType::DROP_ROLE),
+    ("SYSTEM_USER", PrivilegeType::SYSTEM_USER),
+    ("SELECT", PrivilegeType::SELECT),
+    ("INSERT", PrivilegeType::INSERT),
+    ("UPDATE", PrivilegeType::UPDATE),
+    ("DELETE", PrivilegeType::DELETE),
+    ("CREATE", PrivilegeType::CREATE),
+    ("DROP", PrivilegeType::DROP),
+    ("RELOAD", PrivilegeType::RELOAD),
+    ("SHUTDOWN", PrivilegeType::SHUTDOWN),
+    ("PROCESS", PrivilegeType::PROCESS),
+    ("FILE", PrivilegeType::FILE),
+    ("REFERENCES", PrivilegeType::REFERENCES),
+    ("INDEX", PrivilegeType::INDEX),
+    ("ALTER", PrivilegeType::ALTER),
+    ("SUPER", PrivilegeType::SUPER),
+    ("EXECUTE", PrivilegeType::EXECUTE),
+    ("EVENT", PrivilegeType::EVENT),
+    ("TRIGGER", PrivilegeType::TRIGGER),
+    ("CONFIG", PrivilegeType::CONFIG),
+];
+
+fn static_priv_at_tokens(tokens: &[TokenWithSpan], start: usize) -> Option<(PrivilegeType, usize)> {
+    for (keywords, tp) in STATIC_PRIVILEGES {
+        let mut pos = next_non_trivia_token(tokens, start);
+        let mut matched = true;
+        for word in keywords.split(' ') {
+            if !binding_word_is(tokens, pos, word) {
+                matched = false;
+                break;
+            }
+            pos = next_non_trivia_token(tokens, pos + 1);
+        }
+        if matched {
+            return Some((tp, pos));
+        }
+    }
+    None
+}
+
+/// Names that terminate a dynamic-privilege list: `ALL`, `USAGE`,
+/// `GRANT OPTION`, and every static privilege (`SELECT`, `SHOW VIEW`, …).
+fn is_static_or_reserved_priv_tokens(tokens: &[TokenWithSpan], index: usize) -> bool {
+    if binding_word_is(tokens, index, "ALL") || binding_word_is(tokens, index, "USAGE") {
+        return true;
+    }
+    if binding_word_is(tokens, index, "GRANT") {
+        let next = next_non_trivia_token(tokens, index + 1);
+        if binding_word_is(tokens, next, "OPTION") || binding_word_is(tokens, next, "TO") {
+            return true;
+        }
+    }
+    static_priv_at_tokens(tokens, index).is_some()
+}
+
+fn parse_dynamic_priv_list_tokens(tokens: &[TokenWithSpan], start: usize) -> (Vec<String>, usize) {
+    let mut privs = Vec::new();
+    let mut i = next_non_trivia_token(tokens, start);
+    while let Some((name, _, next)) = grant_identity_value_token(tokens, i) {
+        if name.is_empty() || is_static_or_reserved_priv_tokens(tokens, i) {
+            break;
+        }
+        privs.push(name.to_ascii_uppercase());
+        i = next_non_trivia_token(tokens, next);
+        // Only consume the comma when another dynamic privilege follows;
+        // otherwise leave it for the mixed static/dynamic caller.
+        if matches!(tokens.get(i).map(|t| &t.token), Some(Token::Comma)) {
+            let after_comma = next_non_trivia_token(tokens, i + 1);
+            let peek = grant_identity_value_token(tokens, after_comma);
+            if peek.is_some_and(|(peek, _, _)| {
+                !peek.is_empty() && !is_static_or_reserved_priv_tokens(tokens, after_comma)
+            }) {
+                i = after_comma;
+                continue;
+            }
+        }
+        break;
+    }
+    (privs, i)
+}
+
+fn parse_priv_columns_tokens(tokens: &[TokenWithSpan], open: usize) -> (Vec<String>, usize) {
+    let mut cols = Vec::new();
+    let mut i = open + 1;
+    loop {
+        i = next_non_trivia_token(tokens, i);
+        let Some((name, _, next)) = grant_identity_value_token(tokens, i) else {
+            return (cols, i);
+        };
+        if name.is_empty() {
+            return (cols, i);
+        }
+        cols.push(name);
+        i = next_non_trivia_token(tokens, next);
+        if matches!(tokens.get(i).map(|t| &t.token), Some(Token::Comma)) {
+            i = next_non_trivia_token(tokens, i + 1);
+            continue;
+        }
+        if matches!(tokens.get(i).map(|t| &t.token), Some(Token::RParen)) {
+            i += 1;
+        }
+        break;
+    }
+    (cols, i)
+}
+
+fn parse_table_priv_level_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Option<(GrantLevel, usize)> {
+    let i = next_non_trivia_token(tokens, start);
+    if matches!(tokens.get(i).map(|t| &t.token), Some(Token::Mul)) {
+        let j = next_non_trivia_token(tokens, i + 1);
+        if !matches!(tokens.get(j).map(|t| &t.token), Some(Token::Period)) {
+            // `GRANT … ON *` targets every table in the session database.
+            return Some((
+                GrantLevel {
+                    level: GrantLevelType::DB,
+                    db_name: String::new(),
+                    table_name: String::new(),
+                },
+                j,
+            ));
+        }
+        let j = next_non_trivia_token(tokens, j + 1);
+        if !matches!(tokens.get(j).map(|t| &t.token), Some(Token::Mul)) {
+            return None;
+        }
+        return Some((
+            GrantLevel {
+                level: GrantLevelType::Global,
+                db_name: String::new(),
+                table_name: String::new(),
+            },
+            next_non_trivia_token(tokens, j + 1),
+        ));
+    }
+    let (first, _, after_first) = grant_identity_value_token(tokens, i)?;
+    if first.is_empty() {
+        return None;
+    }
+    let j = next_non_trivia_token(tokens, after_first);
+    if !matches!(tokens.get(j).map(|t| &t.token), Some(Token::Period)) {
+        return Some((
+            GrantLevel {
+                level: GrantLevelType::Table,
+                db_name: String::new(),
+                table_name: first,
+            },
+            j,
+        ));
+    }
+    let k = next_non_trivia_token(tokens, j + 1);
+    if matches!(tokens.get(k).map(|t| &t.token), Some(Token::Mul)) {
+        return Some((
+            GrantLevel {
+                level: GrantLevelType::DB,
+                db_name: first,
+                table_name: String::new(),
+            },
+            next_non_trivia_token(tokens, k + 1),
+        ));
+    }
+    let (second, _, after_second) = grant_identity_value_token(tokens, k)?;
+    if second.is_empty() {
+        return None;
+    }
+    Some((
+        GrantLevel {
+            level: GrantLevelType::Table,
+            db_name: first,
+            table_name: second,
+        },
+        after_second,
+    ))
+}
+
+fn parse_table_priv_list_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> Option<(Vec<PrivElem>, Vec<String>, usize)> {
+    let mut privs = Vec::new();
+    let mut dynamic_privs: Vec<String> = Vec::new();
+    let mut i = next_non_trivia_token(tokens, start);
+    loop {
+        // `REVOKE SELECT, GRANT OPTION ON …`: the trailing grant-option clause
+        // ends the privilege list (handled by the caller).
+        if binding_word_is(tokens, i, "GRANT") {
+            let after_grant = next_non_trivia_token(tokens, i + 1);
+            if binding_word_is(tokens, after_grant, "OPTION") {
+                break;
+            }
+        }
+        let (dyns, next) = parse_dynamic_priv_list_tokens(tokens, i);
+        if !dyns.is_empty() {
+            dynamic_privs.extend(dyns);
+            i = next_non_trivia_token(tokens, next);
+            if matches!(tokens.get(i).map(|t| &t.token), Some(Token::Comma)) {
+                i = next_non_trivia_token(tokens, i + 1);
+                continue;
+            }
+            break;
+        }
+        if binding_word_is(tokens, i, "ALL") {
+            let mut next = next_non_trivia_token(tokens, i + 1);
+            if binding_word_is(tokens, next, "PRIVILEGES") {
+                next = next_non_trivia_token(tokens, next + 1);
+            }
+            if matches!(tokens.get(next).map(|t| &t.token), Some(Token::Comma))
+                || binding_word_is(tokens, next, "ON")
+            {
+                privs.push(PrivElem {
+                    tp: PrivilegeType::ALL,
+                    cols: Vec::new(),
+                });
+                i = next;
+                if matches!(tokens.get(i).map(|t| &t.token), Some(Token::Comma)) {
+                    i = next_non_trivia_token(tokens, i + 1);
+                    continue;
+                }
+                break;
+            }
+            return None;
+        }
+        // `USAGE` grants no privilege.
+        if binding_word_is(tokens, i, "USAGE") {
+            let next = next_non_trivia_token(tokens, i + 1);
+            if binding_word_is(tokens, next, "ON") {
+                i = next;
+                break;
+            }
+            return None;
+        }
+        let (tp, next_after_kw) = static_priv_at_tokens(tokens, i)?;
+        let mut next = next_non_trivia_token(tokens, next_after_kw);
+        let mut cols = Vec::new();
+        if matches!(tokens.get(next).map(|t| &t.token), Some(Token::LParen)) {
+            let (parsed, after_cols) = parse_priv_columns_tokens(tokens, next);
+            cols = parsed;
+            next = next_non_trivia_token(tokens, after_cols);
+        }
+        privs.push(PrivElem { tp, cols });
+        i = next;
+        if matches!(tokens.get(i).map(|t| &t.token), Some(Token::Comma)) {
+            i = next_non_trivia_token(tokens, i + 1);
+            continue;
+        }
+        break;
+    }
+    Some((privs, dynamic_privs, i))
+}
+
+fn parse_with_grant_option_tokens(tokens: &[TokenWithSpan], index: usize) -> Option<usize> {
+    let with = next_non_trivia_token(tokens, index);
+    if !binding_word_is(tokens, with, "WITH") {
+        return None;
+    }
+    let grant = next_non_trivia_token(tokens, with + 1);
+    if !binding_word_is(tokens, grant, "GRANT") {
+        return None;
+    }
+    let option = next_non_trivia_token(tokens, grant + 1);
+    if !binding_word_is(tokens, option, "OPTION") {
+        return None;
+    }
+    Some(option + 1)
+}
+
+fn parse_set_default_role_tokens(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+) -> Result<Option<(usize, SealdbStatement)>, Error> {
+    let mut i = next_non_trivia_token(tokens, 1);
+    if !binding_word_is(tokens, i, "DEFAULT") {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    if !binding_word_is(tokens, i, "ROLE") {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    let kind = if binding_word_is(tokens, i, "NONE") {
+        i = next_non_trivia_token(tokens, i + 1);
+        SetRoleKind::None
+    } else if binding_word_is(tokens, i, "ALL") {
+        i = next_non_trivia_token(tokens, i + 1);
+        SetRoleKind::All
+    } else {
+        let roles_start = i;
+        let mut depth = 0i32;
+        let mut separator = None;
+        let mut j = roles_start;
+        while j < tokens.len() {
+            match &tokens[j].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                _ if depth == 0 && token_is_unquoted_word(&tokens[j].token, "TO") => {
+                    separator = Some(j);
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        let Some(separator) = separator else {
+            return Ok(None);
+        };
+        let roles = parse_role_list_tokens(sql, tokens, roles_start, separator);
+        if roles.is_empty() {
+            return Ok(None);
+        }
+        i = separator;
+        SetRoleKind::Roles(roles)
+    };
+    if !binding_word_is(tokens, i, "TO") {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    let (users, end) = parse_grant_user_list_tokens(tokens, i)?;
+    if users.is_empty() {
+        return Err(Error::unsupported("SET DEFAULT ROLE without users"));
+    }
+    Ok(Some((
+        end,
+        SealdbStatement::SetDefaultRole(SetDefaultRoleStmt { kind, users }),
+    )))
+}
+
+fn try_parse_grant_role_tokens(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+) -> Result<Option<(usize, SealdbStatement)>, Error> {
+    let mut saw_on = false;
+    let mut separator = None;
+    let mut depth = 0i32;
+    let mut i = 1usize;
+    while i < tokens.len() {
+        match &tokens[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && token_is_unquoted_word(&tokens[i].token, "ON") => {
+                saw_on = true;
+                break;
+            }
+            _ if depth == 0 && token_is_unquoted_word(&tokens[i].token, "TO") => {
+                separator = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if saw_on {
+        return Ok(None);
+    }
+    let Some(separator) = separator else {
+        return Ok(None);
+    };
+    let roles = parse_role_list_tokens(sql, tokens, 1, separator);
+    let users_start = next_non_trivia_token(tokens, separator + 1);
+    let (users, end) = parse_grant_user_list_tokens(tokens, users_start)?;
+    if roles.is_empty() || users.is_empty() {
+        return Err(Error::unsupported("GRANT ROLE without roles/users"));
+    }
+    Ok(Some((
+        end,
+        SealdbStatement::GrantRole(GrantRoleStmt { roles, users }),
+    )))
+}
+
+fn try_parse_revoke_role_tokens(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+) -> Result<Option<(usize, SealdbStatement)>, Error> {
+    let mut saw_on = false;
+    let mut separator = None;
+    let mut depth = 0i32;
+    let mut i = 1usize;
+    while i < tokens.len() {
+        match &tokens[i].token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && token_is_unquoted_word(&tokens[i].token, "ON") => {
+                saw_on = true;
+                break;
+            }
+            _ if depth == 0 && token_is_unquoted_word(&tokens[i].token, "FROM") => {
+                separator = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if saw_on {
+        return Ok(None);
+    }
+    let Some(separator) = separator else {
+        return Ok(None);
+    };
+    let roles = parse_role_list_tokens(sql, tokens, 1, separator);
+    let users_start = next_non_trivia_token(tokens, separator + 1);
+    let (users, end) = parse_grant_user_list_tokens(tokens, users_start)?;
+    if roles.is_empty() || users.is_empty() {
+        return Err(Error::unsupported("REVOKE ROLE without roles/users"));
+    }
+    Ok(Some((
+        end,
+        SealdbStatement::RevokeRole(RevokeRoleStmt { roles, users }),
+    )))
+}
+
+fn try_parse_dynamic_grant_tokens(
+    tokens: &[TokenWithSpan],
+) -> Result<Option<(usize, SealdbStatement)>, Error> {
+    let start = next_non_trivia_token(tokens, 1);
+    let (privs, after_privs) = parse_dynamic_priv_list_tokens(tokens, start);
+    if privs.is_empty() {
+        return Ok(None);
+    }
+    let mut i = next_non_trivia_token(tokens, after_privs);
+    if !binding_word_is(tokens, i, "ON") {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    // Dynamic privileges are global (`*.*`).
+    if !(matches!(tokens.get(i).map(|t| &t.token), Some(Token::Mul))
+        && matches!(tokens.get(i + 1).map(|t| &t.token), Some(Token::Period))
+        && matches!(tokens.get(i + 2).map(|t| &t.token), Some(Token::Mul)))
+    {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 3);
+    if !binding_word_is(tokens, i, "TO") {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    let (users, end) = parse_grant_user_list_tokens(tokens, i)?;
+    let (with_grant, end) = match parse_with_grant_option_tokens(tokens, end) {
+        Some(after) => (true, after),
+        None => (false, end),
+    };
+    Ok(Some((
+        end,
+        SealdbStatement::Grant(GrantStmt {
+            privs: Vec::new(),
+            level: GrantLevel {
+                level: GrantLevelType::Global,
+                db_name: String::new(),
+                table_name: String::new(),
+            },
+            users,
+            with_grant,
+            dynamic_privs: privs,
+            auth: None,
+            require: None,
+        }),
+    )))
+}
+
+fn try_parse_dynamic_revoke_tokens(
+    tokens: &[TokenWithSpan],
+) -> Result<Option<(usize, SealdbStatement)>, Error> {
+    let start = next_non_trivia_token(tokens, 1);
+    let (privs, after_privs) = parse_dynamic_priv_list_tokens(tokens, start);
+    if privs.is_empty() {
+        return Ok(None);
+    }
+    let mut i = next_non_trivia_token(tokens, after_privs);
+    if !binding_word_is(tokens, i, "ON") {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    if !(matches!(tokens.get(i).map(|t| &t.token), Some(Token::Mul))
+        && matches!(tokens.get(i + 1).map(|t| &t.token), Some(Token::Period))
+        && matches!(tokens.get(i + 2).map(|t| &t.token), Some(Token::Mul)))
+    {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 3);
+    if !binding_word_is(tokens, i, "FROM") {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    let (users, end) = parse_grant_user_list_tokens(tokens, i)?;
+    Ok(Some((
+        end,
+        SealdbStatement::Revoke(RevokeStmt {
+            privs: Vec::new(),
+            level: GrantLevel {
+                level: GrantLevelType::Global,
+                db_name: String::new(),
+                table_name: String::new(),
+            },
+            users,
+            grant_option: false,
+            dynamic_privs: privs,
+        }),
+    )))
+}
+
+fn try_parse_table_priv_grant_tokens(
+    tokens: &[TokenWithSpan],
+) -> Result<Option<(usize, SealdbStatement)>, Error> {
+    let start = next_non_trivia_token(tokens, 1);
+    // Bare `GRANT USAGE …` grants nothing but is valid MySQL/TiDB.
+    let usage_only = binding_word_is(tokens, start, "USAGE");
+    let Some((privs, dynamic_privs, after)) = parse_table_priv_list_tokens(tokens, start) else {
+        return Ok(None);
+    };
+    if privs.is_empty() && dynamic_privs.is_empty() && !usage_only {
+        return Ok(None);
+    }
+    let mut i = next_non_trivia_token(tokens, after);
+    if !binding_word_is(tokens, i, "ON") {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    let Some((level, after)) = parse_table_priv_level_tokens(tokens, i) else {
+        return Ok(None);
+    };
+    i = next_non_trivia_token(tokens, after);
+    if !binding_word_is(tokens, i, "TO") {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    let (users, end) = parse_grant_user_list_tokens(tokens, i)?;
+    let (with_grant, end) = match parse_with_grant_option_tokens(tokens, end) {
+        Some(after) => (true, after),
+        None => (false, end),
+    };
+    Ok(Some((
+        end,
+        SealdbStatement::Grant(GrantStmt {
+            privs,
+            level,
+            users,
+            with_grant,
+            dynamic_privs,
+            auth: None,
+            require: None,
+        }),
+    )))
+}
+
+fn try_parse_table_priv_revoke_tokens(
+    tokens: &[TokenWithSpan],
+) -> Result<Option<(usize, SealdbStatement)>, Error> {
+    let mut i = next_non_trivia_token(tokens, 1);
+    let mut grant_option = false;
+    let mut grant_option_for = false;
+    // MySQL `REVOKE GRANT OPTION ON level FROM user` lists no privileges.
+    let mut only_grant_option = false;
+    if binding_word_is(tokens, i, "GRANT") {
+        let after = next_non_trivia_token(tokens, i + 1);
+        if binding_word_is(tokens, after, "OPTION") {
+            let after_option = next_non_trivia_token(tokens, after + 1);
+            if binding_word_is(tokens, after_option, "FOR") {
+                grant_option = true;
+                grant_option_for = true;
+                i = next_non_trivia_token(tokens, after_option + 1);
+            } else if binding_word_is(tokens, after_option, "ON") {
+                grant_option = true;
+                only_grant_option = true;
+                i = after_option;
+            }
+        }
+    }
+    let (mut privs, dynamic_privs, after) = if only_grant_option {
+        (Vec::new(), Vec::new(), i)
+    } else {
+        let Some((privs, dynamic_privs, after)) = parse_table_priv_list_tokens(tokens, i) else {
+            return Ok(None);
+        };
+        (privs, dynamic_privs, after)
+    };
+    // `REVOKE GRANT OPTION FOR priv ...` clears only the grant option bit and
+    // keeps the named privileges granted.
+    if grant_option_for {
+        privs.clear();
+    }
+    i = next_non_trivia_token(tokens, after);
+    // `REVOKE priv, GRANT OPTION ON …`: revoke the named privileges *and*
+    // their grant option.
+    if binding_word_is(tokens, i, "GRANT") {
+        let after_grant = next_non_trivia_token(tokens, i + 1);
+        if binding_word_is(tokens, after_grant, "OPTION") {
+            grant_option = true;
+            i = next_non_trivia_token(tokens, after_grant + 1);
+        }
+    }
+    if !binding_word_is(tokens, i, "ON") {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    let Some((level, after)) = parse_table_priv_level_tokens(tokens, i) else {
+        return Ok(None);
+    };
+    i = next_non_trivia_token(tokens, after);
+    if !binding_word_is(tokens, i, "FROM") {
+        return Ok(None);
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    let (users, end) = parse_grant_user_list_tokens(tokens, i)?;
+    Ok(Some((
+        end,
+        SealdbStatement::Revoke(RevokeStmt {
+            privs,
+            level,
+            users,
+            grant_option,
+            dynamic_privs,
+        }),
+    )))
+}
+
+/// sqlparser rejects MySQL `GRANT role TO user`, dynamic privileges like
+/// `GRANT BACKUP_ADMIN ON *.*`, two-word privileges (`SHOW VIEW`), and
+/// `SET DEFAULT ROLE`. Rewrites each matched statement to
+/// `SET NAMES '__sealdb_role__'` and returns the structured statement per
+/// placeholder so lowering re-attaches it.
+pub(crate) fn rewrite_role_grants(sql: &str) -> Result<(String, Vec<RoleGrantExtra>), Error> {
+    if !(sql_contains_ignore_case(sql, "grant")
+        || sql_contains_ignore_case(sql, "revoke")
+        || (sql_contains_ignore_case(sql, "set")
+            && sql_contains_ignore_case(sql, "default")
+            && sql_contains_ignore_case(sql, "role")))
+    {
+        return Ok((sql.to_string(), Vec::new()));
+    }
+    let dialect = TiDBDialect::new();
+    let Ok(tokens) = Tokenizer::new(&dialect, sql)
+        .with_unescape(true)
+        .tokenize_with_location()
+    else {
+        return Ok((sql.to_string(), Vec::new()));
+    };
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut extras: Vec<RoleGrantExtra> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            let is_set = token_is_unquoted_word(&token.token, "SET");
+            let is_grant = token_is_unquoted_word(&token.token, "GRANT");
+            let is_revoke = token_is_unquoted_word(&token.token, "REVOKE");
+            if is_set || is_grant || is_revoke {
+                let stmt_end = tokens[i..]
+                    .iter()
+                    .position(|t| matches!(t.token, Token::SemiColon))
+                    .map_or(tokens.len(), |rel| i + rel);
+                let slice = &tokens[i..stmt_end];
+                let parsed = if is_set {
+                    parse_set_default_role_tokens(sql, slice)?
+                } else if is_grant {
+                    match try_parse_grant_role_tokens(sql, slice)? {
+                        Some(parsed) => Some(parsed),
+                        None => match try_parse_dynamic_grant_tokens(slice)? {
+                            Some(parsed) => Some(parsed),
+                            None => try_parse_table_priv_grant_tokens(slice)?,
+                        },
+                    }
+                } else {
+                    match try_parse_revoke_role_tokens(sql, slice)? {
+                        Some(parsed) => Some(parsed),
+                        None => match try_parse_dynamic_revoke_tokens(slice)? {
+                            Some(parsed) => Some(parsed),
+                            None => try_parse_table_priv_revoke_tokens(slice)?,
+                        },
+                    }
+                };
+                if let Some((end, stmt)) = parsed {
+                    let start_offset = location_byte_offset(sql, token.span.start).unwrap_or(0);
+                    let end_offset = if end < slice.len() {
+                        location_byte_offset(sql, slice[end].span.start)
+                    } else {
+                        tokens
+                            .get(stmt_end)
+                            .and_then(|semi| location_byte_offset(sql, semi.span.start))
+                            .or(Some(sql.len()))
+                    };
+                    if let Some(end_offset) = end_offset {
+                        replacements.push((
+                            start_offset,
+                            end_offset,
+                            "SET NAMES '__sealdb_role__'".to_string(),
+                        ));
+                    }
+                    extras.push(Some(stmt));
+                    i = stmt_end;
+                    continue;
+                }
             }
         }
         i += 1;
