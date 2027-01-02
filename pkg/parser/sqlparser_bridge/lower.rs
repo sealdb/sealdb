@@ -680,8 +680,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let (rewritten, role_ops) = extract_role_grants(&rewritten)?;
     // sqlparser rejects MySQL `CREATE/DROP USER 'u'@'%'`.
     let (rewritten, user_ops) = extract_user_ddl(&rewritten)?;
-    // sqlparser rejects TiDB `ANALYZE TABLE t INDEX idx` / multi-table lists.
-    let (rewritten, analyze_extras) = extract_analyze_index(&rewritten)?;
     // sqlparser rejects TiDB `CREATE/DROP BINDING`.
     let (rewritten, binding_ops) = extract_binding_ddl(&rewritten)?;
     // sqlparser rejects MySQL `DO` / `SET PASSWORD` / `SHUTDOWN` / `ALTER DATABASE … CHARSET`.
@@ -696,6 +694,13 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     // `SHOW … LIKE <identifier>` resolves the identifier as a column (1054).
     reject_show_like_identifier(&rewritten)?;
     let parsed = parse_sql_statements(&rewritten).map_err(|e| tidb_parse_error(&rewritten, &e))?;
+    if parsed.analyze_incremental {
+        return Err(Error::new(
+            ERR_UNKNOWN_ERROR,
+            "the incremental analyze feature has already been removed in TiDB v7.5.0, \
+             so this will have no effect",
+        ));
+    }
     let stmts = parsed.statements;
     let group_by_order_seen = parsed.group_by_order_seen;
     let materialize_hints = parsed.cte_materialize_hints;
@@ -718,7 +723,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let mut role_ops = role_ops.into_iter();
     let mut user_ops = user_ops.into_iter();
     let mut grant_suffix_ops = grant_suffix_ops.into_iter();
-    let mut analyze_extras = analyze_extras.into_iter();
+    let mut analyze_extras = parsed.analyze_extras.into_iter();
     let mut binding_ops = binding_ops.into_iter();
     let mut misc_ops = misc_ops.into_iter();
     let mut seq_ops = seq_ops.into_iter();
@@ -5313,204 +5318,6 @@ fn push_sql_char(out: &mut String, sql: &str, i: usize) -> usize {
     let ch = sql[i..].chars().next().expect("sql index in bounds");
     out.push(ch);
     i + ch.len_utf8()
-}
-
-/// sqlparser rejects TiDB `ANALYZE TABLE t INDEX idx [, idx2]` and
-/// `ANALYZE TABLE t1, t2 ALL COLUMNS`. Strip INDEX / ALL COLUMNS / extra
-/// tables and re-attach after lower. Returns `(indexes, table_names)`.
-/// TiDB analyze options after the object list: `WITH <n> BUCKETS` and/or
-/// `WITH <n> TOPN` (comma-separated, any order). Returns the position after
-/// the options plus the requested histogram bucket / TopN sizes.
-fn read_analyze_options(bytes: &[u8], sql: &str, k: usize) -> (usize, Option<u64>, Option<u64>) {
-    let start_pos = skip_ws(bytes, k);
-    if !keyword_at(bytes, start_pos, "WITH") {
-        return (start_pos, None, None);
-    }
-    let mut p = skip_ws(bytes, start_pos + "WITH".len());
-    let mut buckets = None;
-    let mut topn = None;
-    loop {
-        let start = p;
-        while p < bytes.len() && bytes[p].is_ascii_digit() {
-            p += 1;
-        }
-        let digits = &sql[start..p];
-        let Ok(count) = digits.parse::<u64>() else {
-            return (start_pos, None, None);
-        };
-        let after = skip_ws(bytes, p);
-        if keyword_at(bytes, after, "BUCKETS") {
-            buckets = Some(count);
-            p = skip_ws(bytes, after + "BUCKETS".len());
-        } else if keyword_at(bytes, after, "TOPN") {
-            topn = Some(count);
-            p = skip_ws(bytes, after + "TOPN".len());
-        } else {
-            return (start_pos, None, None);
-        }
-        if p < bytes.len() && bytes[p] == b',' {
-            p = skip_ws(bytes, p + 1);
-            continue;
-        }
-        break;
-    }
-    (p, buckets, topn)
-}
-
-/// `(indexes, tables, buckets, topn)` per `ANALYZE` table target; `None`
-/// mirrors the analyzer list for targets without explicit options.
-type AnalyzeTableExtras = Vec<
-    Option<(
-        Vec<String>,
-        Vec<String>,
-        Vec<String>,
-        Option<u64>,
-        Option<u64>,
-    )>,
->;
-
-/// Read a comma-separated identifier list after an `ANALYZE` keyword
-/// (`INDEX idx1, idx2` / `COLUMNS c1, c2`). Returns the names and the offset
-/// after the list.
-fn read_analyze_name_list(bytes: &[u8], mut k: usize) -> (Vec<String>, usize) {
-    let mut names = Vec::new();
-    loop {
-        let (name, next) = read_quoted_or_ident(bytes, k);
-        if name.is_empty() {
-            break;
-        }
-        names.push(name);
-        k = skip_ws(bytes, next);
-        if k < bytes.len() && bytes[k] == b',' {
-            k = skip_ws(bytes, k + 1);
-            continue;
-        }
-        break;
-    }
-    (names, k)
-}
-
-fn extract_analyze_index(sql: &str) -> Result<(String, AnalyzeTableExtras)> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut extras = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "ANALYZE") {
-            let after = skip_ws(bytes, i + "ANALYZE".len());
-            // TiDB v7.5 removed incremental analyze; the parser still accepts
-            // the syntax and fails with 1105 (executor/analyze.test).
-            if keyword_at(bytes, after, "INCREMENTAL") {
-                return Err(Error::new(
-                    ERR_UNKNOWN_ERROR,
-                    "the incremental analyze feature has already been removed in TiDB v7.5.0, \
-                     so this will have no effect",
-                ));
-            }
-            if keyword_at(bytes, after, "TABLE") {
-                let tables_start = skip_ws(bytes, after + "TABLE".len());
-                let mut j = tables_start;
-                let mut table_names = Vec::new();
-                loop {
-                    let name_start = j;
-                    j = skip_ident_or_quoted(bytes, j);
-                    j = skip_ws(bytes, j);
-                    if j < bytes.len() && bytes[j] == b'.' {
-                        j = skip_ident_or_quoted(bytes, skip_ws(bytes, j + 1));
-                        j = skip_ws(bytes, j);
-                    }
-                    let raw = sql[name_start..j].trim().trim_matches('`').to_string();
-                    if !raw.is_empty() {
-                        // Keep unqualified name for TableName::new.
-                        let name = raw
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(&raw)
-                            .trim_matches('`')
-                            .to_string();
-                        table_names.push(name);
-                    }
-                    if j < bytes.len() && bytes[j] == b',' {
-                        j = skip_ws(bytes, j + 1);
-                        continue;
-                    }
-                    break;
-                }
-                let first_end = {
-                    // End of first table token for sqlparser rewrite.
-                    let mut k = tables_start;
-                    k = skip_ident_or_quoted(bytes, k);
-                    k = skip_ws(bytes, k);
-                    if k < bytes.len() && bytes[k] == b'.' {
-                        k = skip_ident_or_quoted(bytes, skip_ws(bytes, k + 1));
-                    }
-                    k
-                };
-                // TiDB writes `PARTITION p0, p1` without parentheses while
-                // sqlparser expects `PARTITION (p0, p1)`.
-                let mut partitions: Option<Vec<String>> = None;
-                if keyword_at(bytes, j, "PARTITION") {
-                    let (names, k) =
-                        read_analyze_name_list(bytes, skip_ws(bytes, j + "PARTITION".len()));
-                    j = skip_ws(bytes, k);
-                    partitions = Some(names);
-                }
-                let mut indexes = Vec::new();
-                if keyword_at(bytes, j, "INDEX") {
-                    let (names, k) =
-                        read_analyze_name_list(bytes, skip_ws(bytes, j + "INDEX".len()));
-                    indexes = names;
-                    j = skip_ws(bytes, k);
-                }
-                // TiDB `ANALYZE TABLE t ALL COLUMNS` — strip; full-table analyze.
-                let mut columns: Option<Vec<String>> = None;
-                if keyword_at(bytes, j, "ALL") {
-                    let after_all = skip_ws(bytes, j + "ALL".len());
-                    if keyword_at(bytes, after_all, "COLUMNS") {
-                        j = skip_ws(bytes, after_all + "COLUMNS".len());
-                        columns = Some(Vec::new());
-                    }
-                } else if keyword_at(bytes, j, "COLUMNS") {
-                    let (names, k) =
-                        read_analyze_name_list(bytes, skip_ws(bytes, j + "COLUMNS".len()));
-                    columns = Some(names);
-                    j = skip_ws(bytes, k);
-                }
-                push_analyze_head(&mut out, &sql[i..first_end], partitions.as_deref());
-                let (k, buckets, topn) = read_analyze_options(bytes, sql, j);
-                extras.push(Some((
-                    indexes,
-                    table_names,
-                    columns.unwrap_or_default(),
-                    buckets,
-                    topn,
-                )));
-                i = k;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Ok((out, extras))
-}
-
-/// Emit the `ANALYZE TABLE t` head plus an optional TiDB partition list in
-/// the parenthesized form sqlparser accepts.
-fn push_analyze_head(out: &mut String, head: &str, partitions: Option<&[String]>) {
-    out.push_str(head);
-    let Some(names) = partitions.filter(|names| !names.is_empty()) else {
-        return;
-    };
-    out.push_str(" PARTITION (");
-    for (index, name) in names.iter().enumerate() {
-        if index > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(name);
-    }
-    out.push(')');
 }
 
 /// sqlparser rejects MySQL `CREATE/DROP USER 'u'@'%'`, `SHOW CREATE USER` and
@@ -20565,6 +20372,72 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"PREPARE x FROM 'z'".to_vec()));
+    }
+
+    #[test]
+    fn analyze_table_extensions_normalize_at_token_level() {
+        let analyze = |sql: &str| {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::AnalyzeTable(analyze) = &stmts[0] else {
+                panic!("expected ANALYZE TABLE");
+            };
+            analyze.clone()
+        };
+
+        let full = analyze(
+            "ANALYZE TABLE t PARTITION p0, p1 INDEX idx1, idx2 COLUMNS c1, c2 WITH 2 TOPN, 3 BUCKETS",
+        );
+        assert_eq!(full.table.name, "t");
+        assert_eq!(full.partitions, vec!["p0", "p1"]);
+        assert_eq!(full.indexes, vec!["idx1", "idx2"]);
+        assert_eq!(full.columns, vec!["c1", "c2"]);
+        assert_eq!(full.bucket_count, Some(3));
+        assert_eq!(full.topn_count, Some(2));
+
+        // Multiple tables, `ALL COLUMNS`, and index/column lists without names.
+        // The multi-table list stores unqualified names (matching the legacy
+        // extractor), so the first table is replaced by the unqualified entry.
+        let multi = analyze("ANALYZE TABLE db.t1, t2 ALL COLUMNS");
+        assert_eq!(multi.table.name, "t1");
+        assert_eq!(multi.tables.len(), 2);
+        assert_eq!(multi.tables[0].name, "t1");
+        assert_eq!(multi.tables[1].name, "t2");
+        assert!(multi.columns.is_empty());
+
+        let bare = analyze("ANALYZE TABLE t INDEX");
+        assert_eq!(bare.table.name, "t");
+        assert!(bare.indexes.is_empty());
+
+        // Statement slots stay aligned when options differ between statements.
+        let stmts = parse_sql("ANALYZE TABLE a INDEX i WITH 1 BUCKETS; ANALYZE TABLE b").unwrap();
+        let Statement::AnalyzeTable(first) = &stmts[0] else {
+            panic!("expected ANALYZE TABLE");
+        };
+        let Statement::AnalyzeTable(second) = &stmts[1] else {
+            panic!("expected ANALYZE TABLE");
+        };
+        assert_eq!(first.indexes, vec!["i"]);
+        assert_eq!(first.bucket_count, Some(1));
+        assert!(second.indexes.is_empty());
+        assert_eq!(second.bucket_count, None);
+
+        // Removed TiDB incremental analyze still reports 1105.
+        let err = parse_sql("ANALYZE INCREMENTAL TABLE t INDEX").unwrap_err();
+        assert_eq!(err.code, ERR_UNKNOWN_ERROR);
+        assert!(err.message.contains("incremental analyze"));
+
+        // A string literal holding ANALYZE syntax is not rewritten.
+        let stmts = parse_sql("SELECT 'ANALYZE TABLE t INDEX i'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"ANALYZE TABLE t INDEX i".to_vec())
+        );
     }
 
     #[test]

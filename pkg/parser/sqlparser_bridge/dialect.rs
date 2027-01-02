@@ -6052,6 +6052,319 @@ pub(crate) fn rewrite_prepare_from_statements(sql: &str) -> (String, Vec<Option<
     (out, prepares)
 }
 
+/// Per-`ANALYZE TABLE` side-channel data: `(indexes, tables, columns,
+/// buckets, topn)`.
+pub(crate) type AnalyzeTableExtra = (
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Option<u64>,
+    Option<u64>,
+);
+pub(crate) type AnalyzeTableExtras = Vec<Option<AnalyzeTableExtra>>;
+
+fn analyze_ident_token_value(token: &Token) -> Option<String> {
+    match token {
+        Token::Word(word) => Some(word.value.clone()),
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => Some(value.clone()),
+        Token::Number(value, _) if value.bytes().all(|b| b.is_ascii_digit()) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Parse one `[catalog.][schema.]table` name, returning the final component
+/// (the form `AnalyzeTableStmt.tables` stores) and the token index after it.
+fn parse_analyze_table_name(tokens: &[TokenWithSpan], start: usize) -> Option<(String, usize)> {
+    let mut value = analyze_ident_token_value(&tokens.get(start)?.token)?;
+    let mut end = start + 1;
+    loop {
+        let dot = next_non_trivia_token(tokens, end);
+        if !matches!(tokens.get(dot).map(|t| &t.token), Some(Token::Period)) {
+            return Some((value, end));
+        }
+        let part = next_non_trivia_token(tokens, dot + 1);
+        let Some(next_value) = tokens
+            .get(part)
+            .and_then(|token| analyze_ident_token_value(&token.token))
+        else {
+            return Some((value, end));
+        };
+        value = next_value;
+        end = part + 1;
+    }
+}
+
+/// Read a comma-separated identifier list (`PARTITION p0, p1` / `INDEX i` /
+/// `COLUMNS c`). Returns the decoded names, the first/last name token indices,
+/// and the next non-trivia token index.
+fn parse_analyze_name_list(
+    tokens: &[TokenWithSpan],
+    start: usize,
+) -> (Vec<String>, Option<usize>, Option<usize>, usize) {
+    let mut names = Vec::new();
+    let mut first = None;
+    let mut last = None;
+    let mut pos = next_non_trivia_token(tokens, start);
+    while let Some(name) = tokens
+        .get(pos)
+        .and_then(|token| analyze_ident_token_value(&token.token))
+    {
+        names.push(name);
+        if first.is_none() {
+            first = Some(pos);
+        }
+        last = Some(pos);
+        let next = next_non_trivia_token(tokens, pos + 1);
+        if matches!(tokens.get(next).map(|t| &t.token), Some(Token::Comma)) {
+            pos = next_non_trivia_token(tokens, next + 1);
+            if tokens
+                .get(pos)
+                .and_then(|token| analyze_ident_token_value(&token.token))
+                .is_none()
+            {
+                return (names, first, last, pos);
+            }
+            continue;
+        }
+        return (names, first, last, next);
+    }
+    (names, first, last, pos)
+}
+
+/// Parse TiDB `WITH [n] BUCKETS/TOPN [, [n] BUCKETS/TOPN …]` options.
+/// Returns `(next_token, buckets, topn)`, or `None` when the option list is
+/// malformed (leaving the tokens for sqlparser to reject).
+fn parse_analyze_with_options(
+    tokens: &[TokenWithSpan],
+    with_token: usize,
+) -> Option<(usize, Option<u64>, Option<u64>)> {
+    let mut buckets = None;
+    let mut topn = None;
+    let mut pos = next_non_trivia_token(tokens, with_token + 1);
+    loop {
+        let count_text = match tokens.get(pos).map(|t| &t.token) {
+            Some(Token::Number(value, _)) if value.bytes().all(|b| b.is_ascii_digit()) => value,
+            _ => return None,
+        };
+        let count = count_text.parse::<u64>().ok()?;
+        let keyword = next_non_trivia_token(tokens, pos + 1);
+        if tokens
+            .get(keyword)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "BUCKETS"))
+        {
+            buckets = Some(count);
+        } else if tokens
+            .get(keyword)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "TOPN"))
+        {
+            topn = Some(count);
+        } else {
+            return None;
+        }
+        let next = next_non_trivia_token(tokens, keyword + 1);
+        if matches!(tokens.get(next).map(|t| &t.token), Some(Token::Comma)) {
+            pos = next_non_trivia_token(tokens, next + 1);
+            continue;
+        }
+        return Some((next, buckets, topn));
+    }
+}
+
+/// Rewrite one `ANALYZE TABLE …` statement slice into the sqlparser-accepted
+/// `ANALYZE TABLE [first_table] [PARTITION (…)]` form and collect the TiDB-only
+/// options. Returns `None` when the slice is not a statement-initial ANALYZE.
+fn normalize_analyze_statement_tokens(
+    tokens: &[TokenWithSpan],
+) -> Option<(Vec<TokenWithSpan>, Option<AnalyzeTableExtra>, bool)> {
+    if !tokens
+        .first()
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "ANALYZE"))
+    {
+        return None;
+    }
+    let after = next_non_trivia_token(tokens, 1);
+    let incremental = tokens
+        .get(after)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "INCREMENTAL"));
+    let table_pos = if incremental {
+        next_non_trivia_token(tokens, after + 1)
+    } else {
+        after
+    };
+    if !tokens
+        .get(table_pos)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+    {
+        if !incremental {
+            return None;
+        }
+        // Strip INCREMENTAL so parsing can continue; lowering rejects the
+        // statement with the TiDB v7.5 removed-feature error.
+        let mut out = Vec::with_capacity(tokens.len() - 1);
+        for (idx, token) in tokens.iter().enumerate() {
+            if idx != after {
+                out.push(token.clone());
+            }
+        }
+        return Some((out, None, true));
+    }
+
+    let first_table_start = next_non_trivia_token(tokens, table_pos + 1);
+    let (first_name, first_table_end) = parse_analyze_table_name(tokens, first_table_start)?;
+    let mut table_names = vec![first_name];
+    let mut table_end = first_table_end;
+    let mut next = next_non_trivia_token(tokens, table_end);
+    while matches!(tokens.get(next).map(|t| &t.token), Some(Token::Comma)) {
+        let name_start = next_non_trivia_token(tokens, next + 1);
+        let Some((name, end)) = parse_analyze_table_name(tokens, name_start) else {
+            next = name_start;
+            break;
+        };
+        table_names.push(name);
+        table_end = end;
+        next = next_non_trivia_token(tokens, table_end);
+    }
+
+    let mut pos = next;
+    let mut partition: Option<(usize, usize, usize)> = None;
+    if tokens
+        .get(pos)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "PARTITION"))
+    {
+        let (names, first, last, after_part) = parse_analyze_name_list(tokens, pos + 1);
+        if let (Some(first), Some(last)) = (first, last)
+            && !names.is_empty()
+        {
+            partition = Some((pos, first, last));
+        }
+        pos = after_part;
+    }
+
+    let mut indexes = Vec::new();
+    if tokens
+        .get(pos)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "INDEX"))
+    {
+        let (names, _, _, after_index) = parse_analyze_name_list(tokens, pos + 1);
+        indexes = names;
+        pos = after_index;
+    }
+
+    let mut columns = None;
+    if tokens
+        .get(pos)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "ALL"))
+    {
+        let columns_pos = next_non_trivia_token(tokens, pos + 1);
+        if tokens
+            .get(columns_pos)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "COLUMNS"))
+        {
+            columns = Some(Vec::new());
+            pos = next_non_trivia_token(tokens, columns_pos + 1);
+        }
+    } else if tokens
+        .get(pos)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "COLUMNS"))
+    {
+        let (names, _, _, after_columns) = parse_analyze_name_list(tokens, pos + 1);
+        columns = Some(names);
+        pos = after_columns;
+    }
+
+    let mut buckets = None;
+    let mut topn = None;
+    if tokens
+        .get(pos)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "WITH"))
+        && let Some((after_with, parsed_buckets, parsed_topn)) =
+            parse_analyze_with_options(tokens, pos)
+    {
+        buckets = parsed_buckets;
+        topn = parsed_topn;
+        pos = after_with;
+    }
+
+    let span = tokens[0].span;
+    let mut out = Vec::with_capacity(8 + table_end - first_table_start);
+    out.push(tokens[0].clone());
+    out.push(space_token(span));
+    out.push(tokens[table_pos].clone());
+    out.push(space_token(span));
+    out.extend_from_slice(&tokens[first_table_start..first_table_end]);
+    if let Some((partition_kw, first_name, last_name)) = partition {
+        out.push(space_token(span));
+        out.extend_from_slice(&tokens[partition_kw..first_name]);
+        out.push(TokenWithSpan {
+            token: Token::LParen,
+            span,
+        });
+        out.extend_from_slice(&tokens[first_name..=last_name]);
+        out.push(TokenWithSpan {
+            token: Token::RParen,
+            span,
+        });
+    }
+    out.extend_from_slice(&tokens[pos..]);
+    let extra = (
+        indexes,
+        table_names,
+        columns.unwrap_or_default(),
+        buckets,
+        topn,
+    );
+    Some((out, Some(extra), incremental))
+}
+
+/// Normalize statement-initial TiDB `ANALYZE TABLE` extensions on the token
+/// stream: keep only the first table + normalized partition list for
+/// sqlparser and return per-statement `(indexes, tables, columns, buckets,
+/// topn)` extras plus the removed `INCREMENTAL` marker.
+fn normalize_analyze_table_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, AnalyzeTableExtras, bool) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut extras = Vec::new();
+    let mut incremental = false;
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            let end = tokens[i..]
+                .iter()
+                .position(|t| matches!(t.token, Token::SemiColon))
+                .map_or(tokens.len(), |rel| i + rel);
+            if let Some((rewritten, extra, removed)) =
+                normalize_analyze_statement_tokens(&tokens[i..end])
+            {
+                out.extend(rewritten);
+                if let Some(extra) = extra {
+                    extras.push(Some(extra));
+                }
+                incremental |= removed;
+                i = end;
+                continue;
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    (out, extras, incremental)
+}
+
 /// Parse SQL with the TiDB dialect after normalizing type aliases and
 /// token-level syntax extensions on the token stream.
 /// Output of the tokenized parse pass: the sqlparser statements plus the
@@ -6069,6 +6382,8 @@ pub(crate) struct ParsedStatements {
     pub create_affinities: Vec<Option<String>>,
     pub create_checks: Vec<Vec<CheckDef>>,
     pub create_placement: Vec<Option<String>>,
+    pub analyze_extras: AnalyzeTableExtras,
+    pub analyze_incremental: bool,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -6078,6 +6393,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         .tokenize_with_location()?;
     let tokens = expand_tidb_comment_hints_tokens(&dialect, tokens)?;
     let tokens = normalize_numeric_prefixed_identifiers_tokens(&dialect, tokens);
+    let (tokens, analyze_extras, analyze_incremental) = normalize_analyze_table_tokens(tokens);
     let (tokens, create_placement) = normalize_create_table_placement_tokens(tokens);
     let (tokens, create_checks) = normalize_create_table_checks_tokens(sql, tokens);
     let (tokens, create_affinities) = normalize_affinity_options_tokens(tokens);
@@ -6133,6 +6449,8 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         create_affinities,
         create_checks,
         create_placement,
+        analyze_extras,
+        analyze_incremental,
     })
 }
 
