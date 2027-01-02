@@ -1,15 +1,15 @@
 use super::dialect::{
     ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_AFFINITY_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER,
-    ALTER_TABLE_OPTION_KEYWORDS, CLUSTERED_MARKER, DESC_COL_MARKER, DML_IGNORE_HINT,
-    GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP,
-    NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA,
-    SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA, SHOW_ERRORS_SCHEMA,
-    SHOW_GRANT_CURRENT_MARKER, SHOW_GRANT_MARKER, SHOW_GRANT_PREFIX, SHOW_GRANT_USING_MARKER,
-    SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA, SHOW_NEXT_ROW_ID_SCHEMA,
-    SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA, SHOW_STATS_BUCKETS_SCHEMA,
-    SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA, SHOW_TABLE_STATUS_SCHEMA,
-    SHOW_WARNINGS_SCHEMA, SequenceDdlExtra, cast_charset_type, dialect, parse_sql_statements,
-    rewrite_prepare_from_statements, starts_statement,
+    ALTER_TABLE_OPTION_KEYWORDS, BindingDdlExtra, CLUSTERED_MARKER, DESC_COL_MARKER,
+    DML_IGNORE_HINT, GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER,
+    LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP,
+    SHOW_BINDINGS_SCHEMA, SHOW_BUILTINS_SCHEMA, SHOW_CREATE_DB_SCHEMA, SHOW_ENGINES_SCHEMA,
+    SHOW_ERRORS_SCHEMA, SHOW_GRANT_CURRENT_MARKER, SHOW_GRANT_MARKER, SHOW_GRANT_PREFIX,
+    SHOW_GRANT_USING_MARKER, SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA,
+    SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
+    SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA,
+    SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, SequenceDdlExtra, cast_charset_type, dialect,
+    parse_sql_statements, rewrite_binding_ddl, rewrite_prepare_from_statements, starts_statement,
 };
 pub use super::dialect::{BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -679,8 +679,8 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let (rewritten, role_ops) = extract_role_grants(&rewritten)?;
     // sqlparser rejects MySQL `CREATE/DROP USER 'u'@'%'`.
     let (rewritten, user_ops) = extract_user_ddl(&rewritten)?;
-    // sqlparser rejects TiDB `CREATE/DROP BINDING`.
-    let (rewritten, binding_ops) = extract_binding_ddl(&rewritten)?;
+    // sqlparser rejects TiDB `CREATE/DROP/SET BINDING`.
+    let (rewritten, binding_ops) = rewrite_binding_ddl(&rewritten)?;
     // sqlparser rejects MySQL `DO` / `SET PASSWORD` / `SHUTDOWN` / `ALTER DATABASE … CHARSET`.
     let (rewritten, misc_ops) = extract_misc_allowlist(&rewritten)?;
     // sqlparser comments on but does not capture MySQL `WITH [CASCADED|LOCAL] CHECK OPTION`.
@@ -948,9 +948,37 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             grant.require = require;
         }
         if matches!(&lowered, Statement::Set(s) if is_placeholder(s, "__sealdb_binding__"))
-            && let Some(op) = binding_ops.next().flatten()
+            && let Some(extra) = binding_ops.next().flatten()
         {
-            lowered = op;
+            lowered = match extra {
+                BindingDdlExtra::Create {
+                    original_sql,
+                    bind_sql,
+                    global,
+                    plan_digest,
+                } => Statement::CreateBinding(CreateBindingStmt {
+                    original_sql,
+                    bind_sql,
+                    global,
+                    plan_digest,
+                }),
+                BindingDdlExtra::Set {
+                    original_sql,
+                    enabled,
+                } => Statement::SetBinding(SetBindingStmt {
+                    original_sql,
+                    enabled,
+                }),
+                BindingDdlExtra::Drop {
+                    original_sql,
+                    sql_digest,
+                    global,
+                } => Statement::DropBinding(DropBindingStmt {
+                    original_sql,
+                    sql_digest,
+                    global,
+                }),
+            };
         }
         if matches!(&lowered, Statement::Set(s) if is_placeholder(s, "__sealdb_misc__"))
             && let Some(op) = misc_ops.next().flatten()
@@ -3368,249 +3396,6 @@ fn reject_describe_column_syntax(sql: &str) -> Result<()> {
             "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column {col} near \"{near};\" "
         ),
     ))
-}
-
-/// sqlparser rejects TiDB `CREATE/DROP BINDING`; replace with `SET NAMES` placeholders.
-fn extract_binding_ddl(sql: &str) -> Result<(String, Vec<Option<Statement>>)> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut ops = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "CREATE") {
-            let after = skip_ws(bytes, i + "CREATE".len());
-            let global = keyword_at(bytes, after, "GLOBAL");
-            let after_scope = skip_binding_scope(bytes, after);
-            if keyword_at(bytes, after_scope, "BINDING") {
-                let (stmt, end) =
-                    parse_create_binding(bytes, after_scope + "BINDING".len(), global)?;
-                out.push_str("SET NAMES '__sealdb_binding__'");
-                ops.push(Some(stmt));
-                i = end;
-                continue;
-            }
-        }
-        if keyword_at(bytes, i, "SET") {
-            let after = skip_ws(bytes, i + "SET".len());
-            if keyword_at(bytes, after, "BINDING") {
-                let after_binding = skip_ws(bytes, after + "BINDING".len());
-                let qualified = if keyword_at(bytes, after_binding, "DISABLED") {
-                    Some((false, after_binding + "DISABLED".len()))
-                } else if keyword_at(bytes, after_binding, "ENABLED") {
-                    Some((true, after_binding + "ENABLED".len()))
-                } else {
-                    None
-                };
-                if let Some((enabled, after_kw)) = qualified {
-                    let after_for = skip_ws(bytes, after_kw);
-                    if keyword_at(bytes, after_for, "FOR") {
-                        let (original, end) =
-                            take_sql_until_semicolon(bytes, after_for + "FOR".len());
-                        out.push_str("SET NAMES '__sealdb_binding__'");
-                        ops.push(Some(Statement::SetBinding(SetBindingStmt {
-                            original_sql: original.trim().to_string(),
-                            enabled,
-                        })));
-                        i = end;
-                        continue;
-                    }
-                }
-            }
-        }
-        if keyword_at(bytes, i, "DROP") {
-            let after = skip_ws(bytes, i + "DROP".len());
-            let global = keyword_at(bytes, after, "GLOBAL");
-            let after_scope = skip_binding_scope(bytes, after);
-            if keyword_at(bytes, after_scope, "BINDING") {
-                let (stmt, end) = parse_drop_binding(bytes, after_scope + "BINDING".len(), global)?;
-                out.push_str("SET NAMES '__sealdb_binding__'");
-                ops.push(Some(stmt));
-                i = end;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Ok((out, ops))
-}
-
-fn skip_binding_scope(bytes: &[u8], i: usize) -> usize {
-    if keyword_at(bytes, i, "GLOBAL") || keyword_at(bytes, i, "SESSION") {
-        let kw = if keyword_at(bytes, i, "GLOBAL") {
-            "GLOBAL"
-        } else {
-            "SESSION"
-        };
-        return skip_ws(bytes, i + kw.len());
-    }
-    i
-}
-
-fn parse_create_binding(bytes: &[u8], mut i: usize, global: bool) -> Result<(Statement, usize)> {
-    i = skip_ws(bytes, i);
-    if keyword_at(bytes, i, "FROM") {
-        // `CREATE … BINDING FROM HISTORY USING PLAN DIGEST '<digest>'`.
-        i = skip_ws(bytes, i + "FROM".len());
-        if !keyword_at(bytes, i, "HISTORY") {
-            return Err(Error::unsupported("CREATE BINDING FROM without HISTORY"));
-        }
-        i = skip_ws(bytes, i + "HISTORY".len());
-        if !keyword_at(bytes, i, "USING") {
-            return Err(Error::unsupported(
-                "CREATE BINDING FROM HISTORY without USING",
-            ));
-        }
-        i = skip_ws(bytes, i + "USING".len());
-        if !keyword_at(bytes, i, "PLAN") {
-            return Err(Error::unsupported(
-                "CREATE BINDING FROM HISTORY without PLAN",
-            ));
-        }
-        i = skip_ws(bytes, i + "PLAN".len());
-        if !keyword_at(bytes, i, "DIGEST") {
-            return Err(Error::unsupported(
-                "CREATE BINDING FROM HISTORY without DIGEST",
-            ));
-        }
-        i = skip_ws(bytes, i + "DIGEST".len());
-        let (digest, end) = take_string_literal(bytes, i)
-            .ok_or_else(|| Error::unsupported("CREATE BINDING FROM HISTORY digest"))?;
-        return Ok((
-            Statement::CreateBinding(CreateBindingStmt {
-                original_sql: String::new(),
-                bind_sql: String::new(),
-                global,
-                plan_digest: Some(digest),
-            }),
-            end,
-        ));
-    }
-    if !keyword_at(bytes, i, "FOR") {
-        return Err(Error::unsupported("CREATE BINDING without FOR"));
-    }
-    i = skip_ws(bytes, i + "FOR".len());
-    let (original, using_at) = take_sql_until_keyword(bytes, i, "USING")
-        .ok_or_else(|| Error::unsupported("CREATE BINDING without USING"))?;
-    i = skip_ws(bytes, using_at + "USING".len());
-    let (bind_sql, end) = take_sql_until_semicolon(bytes, i);
-    let original_sql = original.trim().to_string();
-    let bind_sql = bind_sql.trim().to_string();
-    if original_sql.is_empty() || bind_sql.is_empty() {
-        return Err(Error::unsupported("CREATE BINDING with empty SQL"));
-    }
-    Ok((
-        Statement::CreateBinding(CreateBindingStmt {
-            original_sql,
-            bind_sql,
-            global,
-            plan_digest: None,
-        }),
-        end,
-    ))
-}
-
-/// Parse a single- or double-quoted string literal starting at `i`.
-fn take_string_literal(bytes: &[u8], mut i: usize) -> Option<(String, usize)> {
-    i = skip_ws(bytes, i);
-    let quote = *bytes.get(i)?;
-    if quote != b'\'' && quote != b'"' {
-        return None;
-    }
-    let end = skip_quoted(bytes, i);
-    let text = String::from_utf8_lossy(&bytes[i + 1..end.saturating_sub(1)]).into_owned();
-    let end = skip_ws(bytes, end);
-    let end = if bytes.get(end) == Some(&b';') {
-        end + 1
-    } else {
-        end
-    };
-    Some((text, end))
-}
-
-fn parse_drop_binding(bytes: &[u8], mut i: usize, global: bool) -> Result<(Statement, usize)> {
-    i = skip_ws(bytes, i);
-    if keyword_at(bytes, i, "FOR") {
-        i = skip_ws(bytes, i + "FOR".len());
-    }
-    if keyword_at(bytes, i, "SQL") {
-        // `DROP … BINDING FOR SQL DIGEST '<digest>'`.
-        i = skip_ws(bytes, i + "SQL".len());
-        if !keyword_at(bytes, i, "DIGEST") {
-            return Err(Error::unsupported("DROP BINDING FOR SQL without DIGEST"));
-        }
-        i = skip_ws(bytes, i + "DIGEST".len());
-        let (digest, end) = take_string_literal(bytes, i)
-            .ok_or_else(|| Error::unsupported("DROP BINDING digest"))?;
-        return Ok((
-            Statement::DropBinding(DropBindingStmt {
-                original_sql: String::new(),
-                sql_digest: Some(digest),
-                global,
-            }),
-            end,
-        ));
-    }
-    // `DROP … BINDING FOR <sql> [USING <sql>]`: the optional USING clause only
-    // narrows the match by bind SQL, so keep the original SQL and drop the rest.
-    let (original, end) = match take_sql_until_keyword(bytes, i, "USING") {
-        Some((original, using_at)) => {
-            let (_, end) = take_sql_until_semicolon(bytes, using_at + "USING".len());
-            (original, end)
-        }
-        None => take_sql_until_semicolon(bytes, i),
-    };
-    let original_sql = original.trim().to_string();
-    if original_sql.is_empty() {
-        return Err(Error::unsupported("DROP BINDING with empty SQL"));
-    }
-    Ok((
-        Statement::DropBinding(DropBindingStmt {
-            original_sql,
-            sql_digest: None,
-            global,
-        }),
-        end,
-    ))
-}
-
-/// Scan SQL text from `start` until a top-level `keyword` (not inside quotes).
-fn take_sql_until_keyword(bytes: &[u8], start: usize, keyword: &str) -> Option<(String, usize)> {
-    let mut i = start;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' || b == b'"' || b == b'`' {
-            i = skip_quoted(bytes, i);
-            continue;
-        }
-        if keyword_at(bytes, i, keyword) {
-            let sql = String::from_utf8_lossy(&bytes[start..i]).into_owned();
-            return Some((sql, i));
-        }
-        i += 1;
-    }
-    None
-}
-
-fn take_sql_until_semicolon(bytes: &[u8], start: usize) -> (String, usize) {
-    let mut i = start;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' || b == b'"' || b == b'`' {
-            i = skip_quoted(bytes, i);
-            continue;
-        }
-        if b == b';' {
-            let sql = String::from_utf8_lossy(&bytes[start..i]).into_owned();
-            return (sql, i);
-        }
-        i += 1;
-    }
-    (
-        String::from_utf8_lossy(&bytes[start..]).into_owned(),
-        bytes.len(),
-    )
 }
 
 /// A LIMIT/OFFSET literal beyond `u64::MAX` is a TiDB syntax error at the
@@ -20016,6 +19801,63 @@ mod token_normalization_tests {
         let err = parse_sql("CREATE SEQUENCE ;").unwrap_err();
         assert_eq!(err.code, ERR_PARSE_ERROR);
         assert_eq!(err.message, "missing sequence name");
+    }
+
+    #[test]
+    fn binding_ddl_normalizes_at_token_level() {
+        let stmts = parse_sql(
+            "CREATE GLOBAL BINDING FOR SELECT * FROM t WHERE a = 'USING' \
+             USING SELECT * FROM t USE INDEX (idx_a); \
+             SET BINDING DISABLED FOR SELECT a FROM t; \
+             CREATE SESSION BINDING FROM HISTORY USING PLAN DIGEST 'abc123'; \
+             DROP BINDING FOR SQL DIGEST 'dig'; \
+             DROP GLOBAL BINDING FOR SELECT a FROM t USING SELECT a FROM t; \
+             SELECT 'CREATE BINDING FOR x USING y'",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 6);
+        let Statement::CreateBinding(create) = &stmts[0] else {
+            panic!("expected CREATE BINDING");
+        };
+        assert!(create.global);
+        assert_eq!(create.original_sql, "SELECT * FROM t WHERE a = 'USING'");
+        assert_eq!(create.bind_sql, "SELECT * FROM t USE INDEX (idx_a)");
+        assert!(create.plan_digest.is_none());
+
+        let Statement::SetBinding(set) = &stmts[1] else {
+            panic!("expected SET BINDING");
+        };
+        assert!(!set.enabled);
+        assert_eq!(set.original_sql, "SELECT a FROM t");
+
+        let Statement::CreateBinding(create) = &stmts[2] else {
+            panic!("expected CREATE BINDING FROM HISTORY");
+        };
+        assert!(!create.global);
+        assert_eq!(create.plan_digest.as_deref(), Some("abc123"));
+
+        let Statement::DropBinding(drop) = &stmts[3] else {
+            panic!("expected DROP BINDING FOR SQL DIGEST");
+        };
+        assert_eq!(drop.sql_digest.as_deref(), Some("dig"));
+        assert!(!drop.global);
+
+        let Statement::DropBinding(drop) = &stmts[4] else {
+            panic!("expected DROP GLOBAL BINDING");
+        };
+        assert!(drop.global);
+        assert_eq!(drop.original_sql, "SELECT a FROM t");
+
+        let Statement::Select(select) = &stmts[5] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(
+            value.datum,
+            Datum::Bytes(b"CREATE BINDING FOR x USING y".to_vec())
+        );
     }
 
     #[test]

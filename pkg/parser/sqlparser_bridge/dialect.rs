@@ -6054,6 +6054,311 @@ pub(crate) fn rewrite_prepare_from_statements(sql: &str) -> (String, Vec<Option<
     (out, prepares)
 }
 
+/// Per-statement binding DDL extras carried from the token-level binding
+/// rewrite to lowering (sqlparser rejects TiDB `CREATE/DROP/SET BINDING`).
+pub(crate) enum BindingDdlExtra {
+    Create {
+        original_sql: String,
+        bind_sql: String,
+        global: bool,
+        plan_digest: Option<String>,
+    },
+    Set {
+        original_sql: String,
+        enabled: bool,
+    },
+    Drop {
+        original_sql: String,
+        sql_digest: Option<String>,
+        global: bool,
+    },
+}
+
+fn binding_word_is(tokens: &[TokenWithSpan], index: usize, expected: &str) -> bool {
+    tokens
+        .get(index)
+        .is_some_and(|token| token_is_unquoted_word(&token.token, expected))
+}
+
+fn binding_string_token(tokens: &[TokenWithSpan], index: usize) -> Option<String> {
+    tokens
+        .get(index)
+        .and_then(|token| string_token_value(&token.token))
+}
+
+/// Parse a `CREATE [GLOBAL|SESSION] BINDING` body starting at
+/// `after_binding`. Returns the consumed token count (within `slice`) and the
+/// structured statement fields.
+fn parse_create_binding_tokens(
+    sql: &str,
+    slice: &[TokenWithSpan],
+    after_binding: usize,
+    global: bool,
+) -> Result<(usize, BindingDdlExtra), Error> {
+    let pos = next_non_trivia_token(slice, after_binding);
+    if binding_word_is(slice, pos, "FROM") {
+        // `CREATE … BINDING FROM HISTORY USING PLAN DIGEST '<digest>'`.
+        let history = next_non_trivia_token(slice, pos + 1);
+        if !binding_word_is(slice, history, "HISTORY") {
+            return Err(Error::unsupported("CREATE BINDING FROM without HISTORY"));
+        }
+        let using = next_non_trivia_token(slice, history + 1);
+        if !binding_word_is(slice, using, "USING") {
+            return Err(Error::unsupported(
+                "CREATE BINDING FROM HISTORY without USING",
+            ));
+        }
+        let plan = next_non_trivia_token(slice, using + 1);
+        if !binding_word_is(slice, plan, "PLAN") {
+            return Err(Error::unsupported(
+                "CREATE BINDING FROM HISTORY without PLAN",
+            ));
+        }
+        let digest_kw = next_non_trivia_token(slice, plan + 1);
+        if !binding_word_is(slice, digest_kw, "DIGEST") {
+            return Err(Error::unsupported(
+                "CREATE BINDING FROM HISTORY without DIGEST",
+            ));
+        }
+        let digest_idx = next_non_trivia_token(slice, digest_kw + 1);
+        let digest = binding_string_token(slice, digest_idx)
+            .ok_or_else(|| Error::unsupported("CREATE BINDING FROM HISTORY digest"))?;
+        return Ok((
+            digest_idx + 1,
+            BindingDdlExtra::Create {
+                original_sql: String::new(),
+                bind_sql: String::new(),
+                global,
+                plan_digest: Some(digest),
+            },
+        ));
+    }
+    if !binding_word_is(slice, pos, "FOR") {
+        return Err(Error::unsupported("CREATE BINDING without FOR"));
+    }
+    let after_for = next_non_trivia_token(slice, pos + 1);
+    let using_idx = (after_for..slice.len())
+        .find(|&idx| token_is_unquoted_word(&slice[idx].token, "USING"))
+        .ok_or_else(|| Error::unsupported("CREATE BINDING without USING"))?;
+    let original_sql =
+        token_range_source_text(sql, slice, after_for, using_idx).unwrap_or_default();
+    let bind_start = next_non_trivia_token(slice, using_idx + 1);
+    let bind_sql = token_range_source_text(sql, slice, bind_start, slice.len()).unwrap_or_default();
+    if original_sql.is_empty() || bind_sql.is_empty() {
+        return Err(Error::unsupported("CREATE BINDING with empty SQL"));
+    }
+    Ok((
+        slice.len(),
+        BindingDdlExtra::Create {
+            original_sql,
+            bind_sql,
+            global,
+            plan_digest: None,
+        },
+    ))
+}
+
+/// Parse a `DROP [GLOBAL|SESSION] BINDING` body starting after `BINDING`.
+fn parse_drop_binding_tokens(
+    sql: &str,
+    slice: &[TokenWithSpan],
+    after_binding: usize,
+    global: bool,
+) -> Result<(usize, BindingDdlExtra), Error> {
+    let mut pos = next_non_trivia_token(slice, after_binding);
+    if binding_word_is(slice, pos, "FOR") {
+        pos = next_non_trivia_token(slice, pos + 1);
+    }
+    if binding_word_is(slice, pos, "SQL") {
+        // `DROP … BINDING FOR SQL DIGEST '<digest>'`.
+        let digest_kw = next_non_trivia_token(slice, pos + 1);
+        if !binding_word_is(slice, digest_kw, "DIGEST") {
+            return Err(Error::unsupported("DROP BINDING FOR SQL without DIGEST"));
+        }
+        let digest_idx = next_non_trivia_token(slice, digest_kw + 1);
+        let digest = binding_string_token(slice, digest_idx)
+            .ok_or_else(|| Error::unsupported("DROP BINDING digest"))?;
+        return Ok((
+            digest_idx + 1,
+            BindingDdlExtra::Drop {
+                original_sql: String::new(),
+                sql_digest: Some(digest),
+                global,
+            },
+        ));
+    }
+    // `DROP … BINDING FOR <sql> [USING <sql>]`: the optional USING clause only
+    // narrows the match by bind SQL, so keep the original SQL and drop the rest.
+    let using_idx =
+        (pos..slice.len()).find(|&idx| token_is_unquoted_word(&slice[idx].token, "USING"));
+    let original_end = using_idx.unwrap_or(slice.len());
+    let original_sql = token_range_source_text(sql, slice, pos, original_end).unwrap_or_default();
+    if original_sql.is_empty() {
+        return Err(Error::unsupported("DROP BINDING with empty SQL"));
+    }
+    Ok((
+        slice.len(),
+        BindingDdlExtra::Drop {
+            original_sql,
+            sql_digest: None,
+            global,
+        },
+    ))
+}
+
+/// Rewrite statement-initial TiDB `CREATE/DROP/SET BINDING` statements to
+/// `SET NAMES '__sealdb_binding__'` placeholders on a tokenized view of `sql`
+/// before the remaining text-level bridge passes run (so binding SQL is not
+/// scanned by those passes). Returns one extra slot per rewritten statement.
+pub(crate) fn rewrite_binding_ddl(
+    sql: &str,
+) -> Result<(String, Vec<Option<BindingDdlExtra>>), Error> {
+    if !sql
+        .as_bytes()
+        .windows("binding".len())
+        .any(|window| window.eq_ignore_ascii_case(b"binding"))
+    {
+        return Ok((sql.to_string(), Vec::new()));
+    }
+    let dialect = TiDBDialect::new();
+    let Ok(tokens) = Tokenizer::new(&dialect, sql)
+        .with_unescape(true)
+        .tokenize_with_location()
+    else {
+        return Ok((sql.to_string(), Vec::new()));
+    };
+    let mut replacements: Vec<(usize, usize)> = Vec::new();
+    let mut extras: Vec<Option<BindingDdlExtra>> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            let end = tokens[i..]
+                .iter()
+                .position(|t| matches!(t.token, Token::SemiColon))
+                .map_or(tokens.len(), |rel| i + rel);
+            let slice = &tokens[i..end];
+            let parsed = if binding_word_is(slice, 0, "CREATE") {
+                let mut global = false;
+                let mut after_scope = next_non_trivia_token(slice, 1);
+                if binding_word_is(slice, after_scope, "GLOBAL")
+                    || binding_word_is(slice, after_scope, "SESSION")
+                {
+                    global = binding_word_is(slice, after_scope, "GLOBAL");
+                    after_scope = next_non_trivia_token(slice, after_scope + 1);
+                }
+                if binding_word_is(slice, after_scope, "BINDING") {
+                    let after_binding = next_non_trivia_token(slice, after_scope + 1);
+                    Some(parse_create_binding_tokens(
+                        sql,
+                        slice,
+                        after_binding,
+                        global,
+                    )?)
+                } else {
+                    None
+                }
+            } else if binding_word_is(slice, 0, "DROP") {
+                let mut global = false;
+                let mut after_scope = next_non_trivia_token(slice, 1);
+                if binding_word_is(slice, after_scope, "GLOBAL")
+                    || binding_word_is(slice, after_scope, "SESSION")
+                {
+                    global = binding_word_is(slice, after_scope, "GLOBAL");
+                    after_scope = next_non_trivia_token(slice, after_scope + 1);
+                }
+                if binding_word_is(slice, after_scope, "BINDING") {
+                    let after_binding = next_non_trivia_token(slice, after_scope + 1);
+                    Some(parse_drop_binding_tokens(
+                        sql,
+                        slice,
+                        after_binding,
+                        global,
+                    )?)
+                } else {
+                    None
+                }
+            } else if binding_word_is(slice, 0, "SET") {
+                let binding = next_non_trivia_token(slice, 1);
+                if binding_word_is(slice, binding, "BINDING") {
+                    let qualified = next_non_trivia_token(slice, binding + 1);
+                    let enabled = if binding_word_is(slice, qualified, "DISABLED") {
+                        Some(false)
+                    } else if binding_word_is(slice, qualified, "ENABLED") {
+                        Some(true)
+                    } else {
+                        None
+                    };
+                    if let Some(enabled) = enabled {
+                        let after_kw = next_non_trivia_token(slice, qualified + 1);
+                        if binding_word_is(slice, after_kw, "FOR") {
+                            let original_start = next_non_trivia_token(slice, after_kw + 1);
+                            let original_sql =
+                                token_range_source_text(sql, slice, original_start, slice.len())
+                                    .unwrap_or_default();
+                            Some((
+                                slice.len(),
+                                BindingDdlExtra::Set {
+                                    original_sql,
+                                    enabled,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((consumed, extra)) = parsed
+                && let (Some(start_offset), Some(end_offset)) = (
+                    location_byte_offset(sql, token.span.start),
+                    tokens
+                        .get(i + consumed.saturating_sub(1))
+                        .and_then(|last| location_byte_offset(sql, last.span.end)),
+                )
+            {
+                replacements.push((start_offset, end_offset));
+                extras.push(Some(extra));
+                i += consumed;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if replacements.is_empty() {
+        return Ok((sql.to_string(), extras));
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    for (start, end) in replacements {
+        if start < last || end > sql.len() {
+            continue;
+        }
+        out.push_str(&sql[last..start]);
+        out.push_str("SET NAMES '__sealdb_binding__'");
+        last = end;
+    }
+    out.push_str(&sql[last..]);
+    Ok((out, extras))
+}
+
 /// Per-`ANALYZE TABLE` side-channel data: `(indexes, tables, columns,
 /// buckets, topn)`.
 pub(crate) type AnalyzeTableExtra = (
