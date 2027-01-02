@@ -839,3 +839,13 @@
   - 扩展 parser 单测 `alter_spec_forms_normalize_at_token_level`：在真实 `RENAME COLUMN`、`ADD COLUMN` 与 `SELECT` 之间混排三种特殊操作及多语句，验证语句序号与操作序号对齐、占位不泄漏且普通操作保留；既有单测保持通过。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（184 passed）；`./tests/integrationtest/run-tests.sh -s memory -t ddl/constraint`；`./tests/integrationtest/run-tests.sh -s memory -t ddl/multi_schema_change`；`./tests/integrationtest/run-tests.sh -s memory` → PASS（255/255）；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余占位/注释标记（`LOCK_OF_MARKER`、`ADD_COLUMN_IF_NOT_EXISTS_MARKER`、`CLUSTERED_MARKER`/`NONCLUSTERED_MARKER`、`GLOBAL_INDEX_MARKER` 等）、`rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。
+
+## 84. 修复记录（2027-01-02，AU-025 部分：`ADD COLUMN IF NOT EXISTS` 列名标记改为按语句/操作序号回填）
+
+- **问题**：`normalize_alter_add_columns_tokens` 为保留 `IF NOT EXISTS` 语义，把列名 token 前缀加上 `__sealdb_add_if_not_exists__` 标记（对引号标识符重写成反引号形式），`lower_alter_spec` 再按列名 `strip_prefix` 恢复 `if_not_exists`；列名被标记字符串污染，且无法与真实同名前缀列名区分。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：`normalize_alter_add_columns_tokens` 改为直接输出原始列名 token（`IF NOT EXISTS` 子句仍被剥离），并按语句序号（分号分段）与 `ALTER TABLE` 顶层操作序号（顶层逗号计数、括号深度忽略列表内逗号；括号列表展开后按展开后的操作序号推进）记录 `(stmt ordinal, operation ordinal)` 到 `ParsedStatements.add_column_if_not_exists`；`push_add_column_part` 去掉 `if_not_exists` 标记逻辑；删除 `ADD_COLUMN_IF_NOT_EXISTS_MARKER`、`mark_add_column_name`。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：收集 `add_column_if_not_exists` 为按语句序号分组的 `HashMap<usize, Vec<usize>>`，在 lowering 后把对应操作序号的 `AlterTableSpec::AddColumn.if_not_exists` 置为 `true`；`lower_alter_spec` 不再剥离列名前缀。
+  - 扩展 parser 单测 `alter_add_columns_normalize_at_token_level`：在前置 `SELECT 1, 2`（含顶层逗号）、普通 `ADD COLUMN`、单列/括号列表 `IF NOT EXISTS` 与后续 `ALTER TABLE` 之间验证语句/操作序号对齐、引号与普通列名不带标记且重启语句序号清零。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（184 passed）；`./tests/integrationtest/run-tests.sh -s memory -t ddl/multi_schema_change` → PASS；`./tests/integrationtest/run-tests.sh -s memory` → PASS（255/255）；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余占位/注释标记（`LOCK_OF_MARKER`、`CLUSTERED_MARKER`/`NONCLUSTERED_MARKER`、`GLOBAL_INDEX_MARKER` 等）、`rewrite_*`、会话态线程局部广播与 34k 行单体仍 open。

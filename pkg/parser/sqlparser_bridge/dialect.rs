@@ -693,10 +693,6 @@ impl ShowOverride {
         self
     }
 }
-/// Marker put in front of a column name expanded from
-/// `ADD COLUMN IF NOT EXISTS …`: sqlparser's MySQL dialect drops the clause, so
-/// the rewrite carries it to `lower_alter_spec` through the name.
-pub(crate) const ADD_COLUMN_IF_NOT_EXISTS_MARKER: &str = "__sealdb_add_if_not_exists__";
 
 /// `SHOW <name>` forms that sqlparser has no dedicated statement variant for;
 /// keyword, extra trailing keyword (if two-word) and the real `ShowStmtKind`
@@ -1183,29 +1179,6 @@ fn normalize_describe_column_tokens(
     (out, overrides)
 }
 
-/// Prefix `ADD COLUMN IF NOT EXISTS`'s marker onto the column name token,
-/// preserving its quoting style. Returns `None` when the token is not an
-/// identifier-like token.
-fn mark_add_column_name(token: &TokenWithSpan, marker: &str) -> Option<TokenWithSpan> {
-    match &token.token {
-        Token::Word(word) => {
-            let value = format!("{marker}{}", word.value);
-            Some(TokenWithSpan {
-                token: Token::make_word(&value, word.quote_style),
-                span: token.span,
-            })
-        }
-        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => {
-            let value = format!("{marker}{value}");
-            Some(TokenWithSpan {
-                token: Token::make_word(&value, Some('`')),
-                span: token.span,
-            })
-        }
-        _ => None,
-    }
-}
-
 /// Emit one expanded `ADD [COLUMN] <definition>` part of a parenthesized
 /// `ALTER TABLE … ADD COLUMN (…)` list.
 fn push_add_column_part(
@@ -1214,7 +1187,6 @@ fn push_add_column_part(
     add_token: &TokenWithSpan,
     column_token: &TokenWithSpan,
     index_def: bool,
-    if_not_exists: bool,
 ) {
     out.push(replacement_word("ADD", add_token));
     out.push(space_token(add_token.span));
@@ -1222,33 +1194,20 @@ fn push_add_column_part(
         out.push(replacement_word("COLUMN", column_token));
         out.push(space_token(add_token.span));
     }
-    let Some(first) = part
-        .iter()
-        .position(|t| !matches!(t.token, Token::Whitespace(_)))
-    else {
-        out.extend(part.iter().cloned());
-        return;
-    };
-    out.extend(part[..first].iter().cloned());
-    if if_not_exists
-        && !index_def
-        && let Some(marked) = mark_add_column_name(&part[first], ADD_COLUMN_IF_NOT_EXISTS_MARKER)
-    {
-        out.push(marked);
-        out.extend(part[first + 1..].iter().cloned());
-        return;
-    }
-    out.extend(part[first..].iter().cloned());
+    out.extend(part.iter().cloned());
 }
 
 /// MySQL `ALTER TABLE t ADD COLUMN (c1 def, c2 def)` and `ADD COLUMN IF NOT
 /// EXISTS …`: sqlparser only knows the single-column form and its MySQL dialect
 /// drops `IF NOT EXISTS`. Normalize both on the token stream:
 /// - expand a parenthesized definition list into one `ADD COLUMN`/`ADD` per
-///   definition, marking each column name when `IF NOT EXISTS` was present;
-/// - drop `IF NOT EXISTS` from `ADD COLUMN IF NOT EXISTS <def>` and mark the
-///   column name so `lower_alter_spec` restores the flag.
-fn normalize_alter_add_columns_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+///   definition;
+/// - drop `IF NOT EXISTS` from `ADD COLUMN IF NOT EXISTS <def>`, recording the
+///   `(statement ordinal, operation ordinal)` out-of-band so lowering restores
+///   the flag without rewriting the column name.
+fn normalize_alter_add_columns_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<(usize, usize)>) {
     const INDEX_DEFS: &[&str] = &[
         "INDEX",
         "KEY",
@@ -1261,9 +1220,14 @@ fn normalize_alter_add_columns_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWi
         "CHECK",
     ];
     let mut out = Vec::with_capacity(tokens.len() + 16);
+    let mut if_not_exists_ops = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
     let mut in_alter = false;
+    let mut stmt_index = 0usize;
+    let mut current_index = 0usize;
+    let mut spec_index = 0usize;
+    let mut paren_depth = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -1274,13 +1238,23 @@ fn normalize_alter_add_columns_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWi
         if matches!(token.token, Token::SemiColon) {
             at_statement_start = true;
             in_alter = false;
+            spec_index = 0;
+            paren_depth = 0;
             out.push(token.clone());
             i += 1;
             continue;
         }
         if at_statement_start {
             at_statement_start = false;
+            current_index = stmt_index;
+            stmt_index += 1;
             in_alter = token_is_unquoted_word(&token.token, "ALTER");
+        }
+        match token.token {
+            Token::Comma if paren_depth == 0 => spec_index += 1,
+            Token::LParen => paren_depth += 1,
+            Token::RParen => paren_depth = paren_depth.saturating_sub(1),
+            _ => {}
         }
         if !in_alter || !token_is_unquoted_word(&token.token, "ADD") {
             out.push(token.clone());
@@ -1376,35 +1350,33 @@ fn normalize_alter_add_columns_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWi
                         .any(|kw| word.value.eq_ignore_ascii_case(kw)),
                     _ => false,
                 });
-                push_add_column_part(
-                    &mut out,
-                    part,
-                    token,
-                    &tokens[after_add],
-                    index_def,
-                    if_not_exists,
-                );
+                if if_not_exists && !index_def {
+                    if_not_exists_ops.push((current_index, spec_index + pos));
+                }
+                push_add_column_part(&mut out, part, token, &tokens[after_add], index_def);
             }
+            spec_index += parts.len().saturating_sub(1);
             i = close + 1;
             continue;
         }
         if if_not_exists
-            && tokens.get(open).is_some()
-            && let Some(marked) =
-                mark_add_column_name(&tokens[open], ADD_COLUMN_IF_NOT_EXISTS_MARKER)
+            && tokens
+                .get(open)
+                .is_some_and(|t| token_ident_value(&t.token).is_some())
         {
+            if_not_exists_ops.push((current_index, spec_index));
             out.push(replacement_word("ADD", token));
             out.push(space_token(token.span));
             out.push(replacement_word("COLUMN", &tokens[after_add]));
             out.push(space_token(token.span));
-            out.push(marked);
+            out.push(tokens[open].clone());
             i = open + 1;
             continue;
         }
         out.push(token.clone());
         i += 1;
     }
-    out
+    (out, if_not_exists_ops)
 }
 
 /// Push the tokens spelling `SELECT * FROM` using `span` on synthesized tokens.
@@ -13295,6 +13267,9 @@ pub(crate) struct ParsedStatements {
     /// `(statement ordinal, operation ordinal, override)` for `ALTER TABLE`
     /// operations canonicalized to `ALGORITHM = DEFAULT` placeholders.
     pub alter_spec_overrides: Vec<(usize, usize, AlterSpecOverride)>,
+    /// `(statement ordinal, operation ordinal)` for `ALTER TABLE … ADD COLUMN
+    /// IF NOT EXISTS` operations whose clause sqlparser drops.
+    pub add_column_if_not_exists: Vec<(usize, usize)>,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -13341,7 +13316,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     show_overrides.extend(extended_overrides);
     let (tokens, describe_overrides) = normalize_describe_column_tokens(tokens);
     show_overrides.extend(describe_overrides);
-    let tokens = normalize_alter_add_columns_tokens(tokens);
+    let (tokens, add_column_if_not_exists) = normalize_alter_add_columns_tokens(tokens);
     let tokens = normalize_lock_of_list_tokens(tokens);
     let tokens = normalize_alter_table_comment_tokens(tokens);
     let tokens = normalize_alter_table_mixed_options_tokens(tokens);
@@ -13399,6 +13374,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         load_extras,
         load_data_error: None,
         alter_spec_overrides,
+        add_column_if_not_exists,
     })
 }
 

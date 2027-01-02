@@ -1,13 +1,12 @@
 use super::dialect::{
-    ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_AFFINITY_MARKER, ALTER_TABLE_OPTION_KEYWORDS,
-    AdminDdlExtra, AlterPartOp, AlterSpecOverride, BindingDdlExtra, CLUSTERED_MARKER,
-    DML_IGNORE_HINT, GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER,
-    LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER, SYNTAX_ERROR_PREFIX, SequenceDdlExtra,
-    cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements, rewrite_admin_show_ddl,
-    rewrite_alter_partitions, rewrite_binding_ddl, rewrite_create_table_partitions,
-    rewrite_create_table_ttl, rewrite_grant_auth_suffix, rewrite_misc_allowlist,
-    rewrite_prepare_from_statements, rewrite_role_grants, rewrite_update_comma_join,
-    rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
+    ALTER_AFFINITY_MARKER, ALTER_TABLE_OPTION_KEYWORDS, AdminDdlExtra, AlterPartOp,
+    AlterSpecOverride, BindingDdlExtra, CLUSTERED_MARKER, DML_IGNORE_HINT, GLOBAL_INDEX_MARKER,
+    HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP, NONCLUSTERED_MARKER,
+    SYNTAX_ERROR_PREFIX, SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr,
+    parse_sql_statements, rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
+    rewrite_create_table_partitions, rewrite_create_table_ttl, rewrite_grant_auth_suffix,
+    rewrite_misc_allowlist, rewrite_prepare_from_statements, rewrite_role_grants,
+    rewrite_update_comma_join, rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
 };
 pub use super::dialect::{AdminOp, AdminReloadKind, BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -683,6 +682,13 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             .or_default()
             .push((spec_idx, ov));
     }
+    let mut add_column_if_not_exists: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (stmt_idx, spec_idx) in parsed.add_column_if_not_exists {
+        add_column_if_not_exists
+            .entry(stmt_idx)
+            .or_default()
+            .push(spec_idx);
+    }
     let mut view_checks = view_checks.into_iter();
     let mut explain_formats = explain_formats.into_iter();
     let mut drop_global_temporary = drop_global_temporary.into_iter();
@@ -738,6 +744,17 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
                         AlterTableSpec::AlterIndexVisibility { name, invisible }
                     }
                 };
+            }
+        }
+        if let Statement::AlterTable(alter) = &mut lowered
+            && let Some(specs) = add_column_if_not_exists.remove(&stmt_index)
+        {
+            for spec_idx in specs {
+                if let Some(AlterTableSpec::AddColumn { if_not_exists, .. }) =
+                    alter.specs.get_mut(spec_idx)
+                {
+                    *if_not_exists = true;
+                }
             }
         }
         if into_outfile {
@@ -11282,12 +11299,8 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
             column_position,
             ..
         } => {
-            let mut name = column_def.name.value.clone();
-            let mut if_not_exists = *if_not_exists;
-            if let Some(stripped) = name.strip_prefix(ADD_COLUMN_IF_NOT_EXISTS_MARKER) {
-                name = stripped.to_string();
-                if_not_exists = true;
-            }
+            let name = column_def.name.value.clone();
+            let if_not_exists = *if_not_exists;
             let default = lower_add_column_default(&name, &column_def.options, ctx)?;
             Ok(AlterTableSpec::AddColumn {
                 if_not_exists,
@@ -16310,6 +16323,58 @@ mod token_normalization_tests {
                 column,
                 ..
             } if column.name == "c"
+        ));
+
+        // Ordinal-aligned overrides survive statement boundaries, preceding
+        // commas, ordinary ADD COLUMN specs, and parenthesized expansion.
+        let stmts = parse_sql(
+            "SELECT 1, 2; \
+             ALTER TABLE t ADD COLUMN c INT, ADD COLUMN IF NOT EXISTS d INT, \
+             ADD COLUMN IF NOT EXISTS (e INT, f INT); \
+             ALTER TABLE t ADD COLUMN g INT, ADD COLUMN IF NOT EXISTS h INT",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 3);
+        assert!(matches!(stmts[0], Statement::Select(_)));
+        let Statement::AlterTable(first) = &stmts[1] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert_eq!(first.specs.len(), 4);
+        let flags: Vec<_> = first
+            .specs
+            .iter()
+            .map(|spec| match spec {
+                AlterTableSpec::AddColumn {
+                    if_not_exists,
+                    column,
+                    ..
+                } => (column.name.as_str(), *if_not_exists),
+                other => panic!("expected ADD COLUMN, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            flags,
+            vec![("c", false), ("d", true), ("e", true), ("f", true)]
+        );
+        let Statement::AlterTable(last) = &stmts[2] else {
+            panic!("expected ALTER TABLE");
+        };
+        assert_eq!(last.specs.len(), 2);
+        assert!(matches!(
+            &last.specs[0],
+            AlterTableSpec::AddColumn {
+                if_not_exists: false,
+                column,
+                ..
+            } if column.name == "g"
+        ));
+        assert!(matches!(
+            &last.specs[1],
+            AlterTableSpec::AddColumn {
+                if_not_exists: true,
+                column,
+                ..
+            } if column.name == "h"
         ));
 
         // The marker text inside a string literal is untouched.
