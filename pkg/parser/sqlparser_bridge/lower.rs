@@ -658,14 +658,18 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let mut partitions = partitions.into_iter();
     let mut alter_parts = alter_parts.into_iter();
     let mut prepares = prepares.into_iter();
-    let mut role_ops = role_ops.into_iter();
-    let mut user_ops = user_ops.into_iter();
+    let mut role_ops: HashMap<usize, Statement> = role_ops.into_iter().collect();
+    let mut user_ops: HashMap<usize, Statement> = user_ops.into_iter().collect();
     let mut grant_suffix_ops = grant_suffix_ops.into_iter();
     let mut analyze_extras = parsed.analyze_extras.into_iter();
-    let mut binding_ops = binding_ops.into_iter();
-    let mut misc_ops = misc_ops.into_iter();
-    let mut seq_extras = parsed.sequence_ddl_extras.into_iter();
-    let mut load_extras = parsed.load_extras.into_iter();
+    let mut binding_ops: HashMap<usize, BindingDdlExtra> = binding_ops.into_iter().collect();
+    let mut misc_ops: HashMap<usize, Statement> = misc_ops.into_iter().collect();
+    let mut seq_extras: HashMap<usize, SequenceDdlExtra> =
+        parsed.sequence_ddl_extras.into_iter().collect();
+    let mut load_extras = parsed
+        .load_extras
+        .into_iter()
+        .collect::<HashMap<usize, _>>();
     let mut view_checks = view_checks.into_iter();
     let mut explain_formats = explain_formats.into_iter();
     let mut drop_global_temporary = drop_global_temporary.into_iter();
@@ -865,15 +869,12 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
                 }
             }
         }
-        // Placeholders from extract_role_grants / extract_user_ddl become Set NAMES.
-        if matches!(&lowered, Statement::Set(s) if is_placeholder(s, "__sealdb_role__"))
-            && let Some(op) = role_ops.next().flatten()
-        {
+        // Token passes emit plain SHOW TABLES stubs for statements they parse
+        // out-of-band; replace them by statement ordinal.
+        if let Some(op) = role_ops.remove(&stmt_index) {
             lowered = op;
         }
-        if matches!(&lowered, Statement::Set(s) if is_placeholder(s, "__sealdb_user__"))
-            && let Some(op) = user_ops.next().flatten()
-        {
+        if let Some(op) = user_ops.remove(&stmt_index) {
             lowered = op;
         }
         if let Statement::Grant(grant) = &mut lowered
@@ -882,9 +883,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             grant.auth = auth;
             grant.require = require;
         }
-        if matches!(&lowered, Statement::Set(s) if is_placeholder(s, "__sealdb_binding__"))
-            && let Some(extra) = binding_ops.next().flatten()
-        {
+        if let Some(extra) = binding_ops.remove(&stmt_index) {
             lowered = match extra {
                 BindingDdlExtra::Create {
                     original_sql,
@@ -915,14 +914,10 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
                 }),
             };
         }
-        if matches!(&lowered, Statement::Set(s) if is_placeholder(s, "__sealdb_misc__"))
-            && let Some(op) = misc_ops.next().flatten()
-        {
+        if let Some(op) = misc_ops.remove(&stmt_index) {
             lowered = op;
         }
-        if matches!(&lowered, Statement::Set(s) if is_placeholder(s, "__sealdb_seq__"))
-            && let Some(extra) = seq_extras.next().flatten()
-        {
+        if let Some(extra) = seq_extras.remove(&stmt_index) {
             lowered = match extra {
                 SequenceDdlExtra::ShowCreate { schema, name } => Statement::Show(ShowStmt {
                     kind: ShowStmtKind::CreateSequence,
@@ -968,9 +963,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
                 }),
             };
         }
-        if matches!(&lowered, Statement::Set(s) if is_placeholder(s, "__sealdb_load__"))
-            && let Some(extra) = load_extras.next().flatten()
-        {
+        if let Some(extra) = load_extras.remove(&stmt_index) {
             lowered = Statement::LoadData(LoadDataStmt {
                 local: extra.local,
                 path: extra.path,
@@ -1757,14 +1750,6 @@ fn split_select_list(list: &str) -> Vec<String> {
         out.push(last.to_string());
     }
     out
-}
-
-fn is_placeholder(stmt: &SetStmt, marker: &str) -> bool {
-    matches!(
-        stmt.assignments.as_slice(),
-        [SetAssignment { name, value, .. }]
-            if name.eq_ignore_ascii_case("names") && value.eq_ignore_ascii_case(marker)
-    )
 }
 
 fn lower_statement(stmt: &SqlStatement, ctx: &ParseContext) -> Result<Statement> {
@@ -16387,6 +16372,49 @@ mod token_normalization_tests {
                 if alter.name == "db"
                     && alter.charset.as_deref() == Some("utf8mb4")
                     && alter.collate.as_deref() == Some("utf8mb4_bin")
+        ));
+    }
+
+    #[test]
+    fn structured_slot_overrides_align_by_statement_ordinal() {
+        let stmts = parse_sql(
+            "SHOW TABLES; \
+             GRANT 'r1'@'%' TO 'u'@'%'; \
+             SHOW TABLES LIKE 'x'; \
+             CREATE USER u; \
+             SET NAMES 'utf8mb4'; \
+             CREATE BINDING FOR SELECT 1 USING SELECT 2; \
+             CREATE SEQUENCE s; \
+             LOAD DATA INFILE '/tmp/x' INTO TABLE t; \
+             DO 1 + 1; \
+             SHOW TABLES",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 10);
+        assert!(matches!(
+            &stmts[0],
+            Statement::Show(show) if show.kind == ShowStmtKind::Tables && show.pattern.is_none()
+        ));
+        assert!(matches!(&stmts[1], Statement::GrantRole(_)));
+        assert!(matches!(
+            &stmts[2],
+            Statement::Show(show) if show.kind == ShowStmtKind::Tables && show.pattern.is_some()
+        ));
+        assert!(matches!(&stmts[3], Statement::CreateUser(_)));
+        assert!(matches!(
+            &stmts[4],
+            Statement::Set(set) if set.assignments.len() == 1
+        ));
+        assert!(matches!(&stmts[5], Statement::CreateBinding(_)));
+        assert!(matches!(&stmts[6], Statement::CreateSequence(_)));
+        assert!(matches!(&stmts[7], Statement::LoadData(_)));
+        assert!(matches!(
+            &stmts[8],
+            Statement::Do(do_stmt) if do_stmt.exprs.len() == 1
+        ));
+        assert!(matches!(
+            &stmts[9],
+            Statement::Show(show) if show.kind == ShowStmtKind::Tables && show.pattern.is_none()
         ));
     }
 

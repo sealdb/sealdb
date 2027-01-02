@@ -6829,12 +6829,12 @@ fn parse_drop_binding_tokens(
 }
 
 /// Rewrite statement-initial TiDB `CREATE/DROP/SET BINDING` statements to
-/// `SET NAMES '__sealdb_binding__'` placeholders on a tokenized view of `sql`
-/// before the remaining text-level bridge passes run (so binding SQL is not
-/// scanned by those passes). Returns one extra slot per rewritten statement.
+/// plain `SHOW TABLES` stubs on a tokenized view of `sql` before the remaining
+/// text-level bridge passes run (so binding SQL is not scanned by those
+/// passes). Returns `(statement ordinal, extra)` for each rewritten statement.
 pub(crate) fn rewrite_binding_ddl(
     sql: &str,
-) -> Result<(String, Vec<Option<BindingDdlExtra>>), Error> {
+) -> Result<(String, Vec<(usize, BindingDdlExtra)>), Error> {
     if !sql
         .as_bytes()
         .windows("binding".len())
@@ -6850,9 +6850,10 @@ pub(crate) fn rewrite_binding_ddl(
         return Ok((sql.to_string(), Vec::new()));
     };
     let mut replacements: Vec<(usize, usize)> = Vec::new();
-    let mut extras: Vec<Option<BindingDdlExtra>> = Vec::new();
+    let mut extras: Vec<(usize, BindingDdlExtra)> = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -6866,6 +6867,8 @@ pub(crate) fn rewrite_binding_ddl(
         }
         if at_statement_start {
             at_statement_start = false;
+            let current_index = stmt_index;
+            stmt_index += 1;
             let end = tokens[i..]
                 .iter()
                 .position(|t| matches!(t.token, Token::SemiColon))
@@ -6957,7 +6960,7 @@ pub(crate) fn rewrite_binding_ddl(
                 )
             {
                 replacements.push((start_offset, end_offset));
-                extras.push(Some(extra));
+                extras.push((current_index, extra));
                 i += consumed;
                 continue;
             }
@@ -6974,7 +6977,7 @@ pub(crate) fn rewrite_binding_ddl(
             continue;
         }
         out.push_str(&sql[last..start]);
-        out.push_str("SET NAMES '__sealdb_binding__'");
+        out.push_str("SHOW TABLES");
         last = end;
     }
     out.push_str(&sql[last..]);
@@ -7350,11 +7353,6 @@ pub(crate) fn rewrite_grant_auth_suffix(
     out.push_str(&sql[last..]);
     Ok((out, extras))
 }
-
-/// Statement-level `crate::ast` statements that sqlparser's grammar cannot
-/// represent (role grants, dynamic privileges, `SET DEFAULT ROLE`); `None`
-/// marks a placeholder slot without a pre-built statement.
-pub(crate) type RoleGrantExtra = Option<SealdbStatement>;
 
 fn sql_contains_ignore_case(sql: &str, needle: &str) -> bool {
     let needle = needle.as_bytes();
@@ -8254,10 +8252,12 @@ fn try_parse_table_priv_revoke_tokens(
 
 /// sqlparser rejects MySQL `GRANT role TO user`, dynamic privileges like
 /// `GRANT BACKUP_ADMIN ON *.*`, two-word privileges (`SHOW VIEW`), and
-/// `SET DEFAULT ROLE`. Rewrites each matched statement to
-/// `SET NAMES '__sealdb_role__'` and returns the structured statement per
-/// placeholder so lowering re-attaches it.
-pub(crate) fn rewrite_role_grants(sql: &str) -> Result<(String, Vec<RoleGrantExtra>), Error> {
+/// `SET DEFAULT ROLE`. Rewrites each matched statement to a plain
+/// `SHOW TABLES` stub and returns `(statement ordinal, structured statement)`
+/// so lowering re-attaches it.
+pub(crate) fn rewrite_role_grants(
+    sql: &str,
+) -> Result<(String, Vec<(usize, SealdbStatement)>), Error> {
     if !(sql_contains_ignore_case(sql, "grant")
         || sql_contains_ignore_case(sql, "revoke")
         || (sql_contains_ignore_case(sql, "set")
@@ -8274,9 +8274,10 @@ pub(crate) fn rewrite_role_grants(sql: &str) -> Result<(String, Vec<RoleGrantExt
         return Ok((sql.to_string(), Vec::new()));
     };
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-    let mut extras: Vec<RoleGrantExtra> = Vec::new();
+    let mut extras: Vec<(usize, SealdbStatement)> = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -8290,6 +8291,8 @@ pub(crate) fn rewrite_role_grants(sql: &str) -> Result<(String, Vec<RoleGrantExt
         }
         if at_statement_start {
             at_statement_start = false;
+            let current_index = stmt_index;
+            stmt_index += 1;
             let is_set = token_is_unquoted_word(&token.token, "SET");
             let is_grant = token_is_unquoted_word(&token.token, "GRANT");
             let is_revoke = token_is_unquoted_word(&token.token, "REVOKE");
@@ -8329,13 +8332,9 @@ pub(crate) fn rewrite_role_grants(sql: &str) -> Result<(String, Vec<RoleGrantExt
                             .or(Some(sql.len()))
                     };
                     if let Some(end_offset) = end_offset {
-                        replacements.push((
-                            start_offset,
-                            end_offset,
-                            "SET NAMES '__sealdb_role__'".to_string(),
-                        ));
+                        replacements.push((start_offset, end_offset, "SHOW TABLES".to_string()));
+                        extras.push((current_index, stmt));
                     }
-                    extras.push(Some(stmt));
                     i = stmt_end;
                     continue;
                 }
@@ -8359,10 +8358,6 @@ pub(crate) fn rewrite_role_grants(sql: &str) -> Result<(String, Vec<RoleGrantExt
     out.push_str(&sql[last..]);
     Ok((out, extras))
 }
-
-/// One rewritten user DDL statement; `None` would be an untouched
-/// placeholder slot.
-pub(crate) type UserDdlExtra = Option<SealdbStatement>;
 
 /// Parsed user-attribute suffix shared by `CREATE USER` and `ALTER USER`.
 #[derive(Default)]
@@ -8770,9 +8765,11 @@ fn parse_rename_user_tokens(
 }
 
 /// Rewrite `CREATE/ALTER/DROP/RENAME USER` and `SHOW CREATE USER` statements
-/// to `SET NAMES '__sealdb_user__'` placeholders on a tokenized view of `sql`
-/// and return the structured statement per rewritten statement.
-pub(crate) fn rewrite_user_ddl(sql: &str) -> Result<(String, Vec<UserDdlExtra>), Error> {
+/// to plain `SHOW TABLES` stubs on a tokenized view of `sql` and return
+/// `(statement ordinal, structured statement)` for each rewritten statement.
+pub(crate) fn rewrite_user_ddl(
+    sql: &str,
+) -> Result<(String, Vec<(usize, SealdbStatement)>), Error> {
     if !sql_contains_ignore_case(sql, "user")
         || !(sql_contains_ignore_case(sql, "create")
             || sql_contains_ignore_case(sql, "alter")
@@ -8790,9 +8787,10 @@ pub(crate) fn rewrite_user_ddl(sql: &str) -> Result<(String, Vec<UserDdlExtra>),
         return Ok((sql.to_string(), Vec::new()));
     };
     let mut replacements: Vec<(usize, usize)> = Vec::new();
-    let mut extras: Vec<UserDdlExtra> = Vec::new();
+    let mut extras: Vec<(usize, SealdbStatement)> = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -8806,6 +8804,8 @@ pub(crate) fn rewrite_user_ddl(sql: &str) -> Result<(String, Vec<UserDdlExtra>),
         }
         if at_statement_start {
             at_statement_start = false;
+            let current_index = stmt_index;
+            stmt_index += 1;
             let stmt_end = tokens[i..]
                 .iter()
                 .position(|t| matches!(t.token, Token::SemiColon))
@@ -8883,7 +8883,7 @@ pub(crate) fn rewrite_user_ddl(sql: &str) -> Result<(String, Vec<UserDdlExtra>),
                 )
             {
                 replacements.push((start_offset, end_offset));
-                extras.push(Some(stmt));
+                extras.push((current_index, stmt));
                 i += consumed;
                 continue;
             }
@@ -8900,7 +8900,7 @@ pub(crate) fn rewrite_user_ddl(sql: &str) -> Result<(String, Vec<UserDdlExtra>),
             continue;
         }
         out.push_str(&sql[last..start]);
-        out.push_str("SET NAMES '__sealdb_user__'");
+        out.push_str("SHOW TABLES");
         last = end;
     }
     out.push_str(&sql[last..]);
@@ -10890,11 +10890,11 @@ pub(crate) fn rewrite_admin_show_ddl(sql: &str) -> Result<(String, AdminDdlExtra
 /// Statement-initial TiDB/MySQL miscellaneous commands that sqlparser does not
 /// parse: raw-captured administrative statements plus the small allowlisted
 /// commands (`DO`, `SHUTDOWN`, `OPTIMIZE`, `LOCK TABLES`, …). Normalized on the
-/// token stream; each matched statement is replaced by the misc placeholder
-/// and its lowered AST is returned in slot order.
+/// token stream; each matched statement is replaced by a plain `SHOW TABLES`
+/// stub and its structured statement is returned keyed by statement ordinal.
 pub(crate) fn rewrite_misc_allowlist(
     sql: &str,
-) -> Result<(String, Vec<Option<SealdbStatement>>), Error> {
+) -> Result<(String, Vec<(usize, SealdbStatement)>), Error> {
     let dialect = TiDBDialect::new();
     let Ok(tokens) = Tokenizer::new(&dialect, sql)
         .with_unescape(true)
@@ -10902,10 +10902,10 @@ pub(crate) fn rewrite_misc_allowlist(
     else {
         return Ok((sql.to_string(), Vec::new()));
     };
-    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-    let mut ops: Vec<Option<SealdbStatement>> = Vec::new();
+    let mut replacements: Vec<(usize, usize, usize, SealdbStatement)> = Vec::new();
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -10922,6 +10922,8 @@ pub(crate) fn rewrite_misc_allowlist(
             continue;
         }
         at_statement_start = false;
+        let current_index = stmt_index;
+        stmt_index += 1;
         if !matches!(token.token, Token::Word(_)) {
             i += 1;
             continue;
@@ -10955,12 +10957,7 @@ pub(crate) fn rewrite_misc_allowlist(
             if let Some(end) = end_offset
                 && stmt_start_offset <= end
             {
-                replacements.push((
-                    stmt_start_offset,
-                    end,
-                    "SET NAMES '__sealdb_misc__'".to_string(),
-                ));
-                ops.push(Some(statement));
+                replacements.push((current_index, stmt_start_offset, end, statement));
             }
             i = stmt_end.max(i + 1);
         } else {
@@ -10968,26 +10965,22 @@ pub(crate) fn rewrite_misc_allowlist(
         }
     }
     if replacements.is_empty() {
-        return Ok((sql.to_string(), ops));
+        return Ok((sql.to_string(), Vec::new()));
     }
     let mut out = String::with_capacity(sql.len());
     let mut last = 0usize;
-    let mut kept_ops = Vec::new();
-    let mut op_iter = ops.into_iter();
-    for (start, end, replacement) in replacements {
-        let op = op_iter.next();
+    let mut ops = Vec::new();
+    for (ordinal, start, end, statement) in replacements {
         if start < last || end > sql.len() || start > end {
             continue;
         }
-        if let Some(op) = op {
-            kept_ops.push(op);
-        }
+        ops.push((ordinal, statement));
         out.push_str(&sql[last..start]);
-        out.push_str(&replacement);
+        out.push_str("SHOW TABLES");
         last = end;
     }
     out.push_str(&sql[last..]);
-    Ok((out, kept_ops))
+    Ok((out, ops))
 }
 
 fn misc_take_ident(tokens: &[TokenWithSpan], start: usize) -> (String, usize) {
@@ -12417,7 +12410,7 @@ pub(crate) struct LoadDataExtra {
     pub columns: Vec<String>,
 }
 
-pub(crate) type LoadDataExtras = Vec<Option<LoadDataExtra>>;
+pub(crate) type LoadDataExtras = Vec<(usize, LoadDataExtra)>;
 
 fn string_token_value(token: &Token) -> Option<String> {
     match token {
@@ -12426,22 +12419,17 @@ fn string_token_value(token: &Token) -> Option<String> {
     }
 }
 
-/// `SET NAMES '<marker>'` placeholder for a consumed statement that
-/// sqlparser cannot represent.
-fn set_names_placeholder_tokens(span: Span, marker: &str) -> Vec<TokenWithSpan> {
+/// Plain `SHOW TABLES` stub for a consumed statement that sqlparser cannot
+/// represent; lowering replaces it using the statement ordinal side-channel.
+fn show_tables_placeholder_tokens(span: Span) -> Vec<TokenWithSpan> {
     vec![
         TokenWithSpan {
-            token: Token::make_word("SET", None),
+            token: Token::make_word("SHOW", None),
             span,
         },
         space_token(span),
         TokenWithSpan {
-            token: Token::make_word("NAMES", None),
-            span,
-        },
-        space_token(span),
-        TokenWithSpan {
-            token: Token::SingleQuotedString(marker.to_string()),
+            token: Token::make_word("TABLES", None),
             span,
         },
     ]
@@ -12693,8 +12681,9 @@ fn parse_load_data_statement_tokens(
 }
 
 /// Normalize statement-initial MySQL `LOAD DATA [LOCAL] INFILE …` statements
-/// into `SET NAMES '__sealdb_load__'` placeholders on the token stream and
-/// return one extra per rewritten statement (plus the first error, if any).
+/// into plain `SHOW TABLES` stubs on the token stream and return
+/// `(statement ordinal, extra)` for each rewritten statement (plus the first
+/// error, if any).
 fn normalize_load_data_tokens(
     tokens: Vec<TokenWithSpan>,
 ) -> (Vec<TokenWithSpan>, LoadDataExtras, Option<Error>) {
@@ -12703,6 +12692,7 @@ fn normalize_load_data_tokens(
     let mut error = None;
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -12718,6 +12708,8 @@ fn normalize_load_data_tokens(
         }
         if at_statement_start {
             at_statement_start = false;
+            let current_index = stmt_index;
+            stmt_index += 1;
             let end = tokens[i..]
                 .iter()
                 .position(|t| matches!(t.token, Token::SemiColon))
@@ -12730,8 +12722,8 @@ fn normalize_load_data_tokens(
                         continue;
                     }
                     let span = tokens[i].span;
-                    out.extend(set_names_placeholder_tokens(span, "__sealdb_load__"));
-                    extras.push(Some(extra));
+                    out.extend(show_tables_placeholder_tokens(span));
+                    extras.push((current_index, extra));
                     i += consumed;
                     continue;
                 }
@@ -12776,7 +12768,7 @@ pub(crate) enum SequenceDdlExtra {
     },
 }
 
-pub(crate) type SequenceDdlExtras = Vec<Option<SequenceDdlExtra>>;
+pub(crate) type SequenceDdlExtras = Vec<(usize, SequenceDdlExtra)>;
 
 /// Skip an optional `=` token after a sequence option keyword
 /// (`INCREMENT = 2`, `COMMENT = 'x'`), as TiDB's grammar does.
@@ -13170,9 +13162,9 @@ fn parse_sequence_ddl_statement_tokens(
     Ok(None)
 }
 
-/// Normalize statement-initial sequence DDL statements into
-/// `SET NAMES '__sealdb_seq__'` placeholders on the token stream and return
-/// one extra per rewritten statement (plus the first error, if any).
+/// Normalize statement-initial sequence DDL statements into plain `SHOW TABLES`
+/// stubs on the token stream and return `(statement ordinal, extra)` for each
+/// rewritten statement (plus the first error, if any).
 fn normalize_sequence_ddl_tokens(
     tokens: Vec<TokenWithSpan>,
 ) -> (Vec<TokenWithSpan>, SequenceDdlExtras, Option<Error>) {
@@ -13181,6 +13173,7 @@ fn normalize_sequence_ddl_tokens(
     let mut error = None;
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -13196,6 +13189,8 @@ fn normalize_sequence_ddl_tokens(
         }
         if at_statement_start {
             at_statement_start = false;
+            let current_index = stmt_index;
+            stmt_index += 1;
             let end = tokens[i..]
                 .iter()
                 .position(|t| matches!(t.token, Token::SemiColon))
@@ -13208,8 +13203,8 @@ fn normalize_sequence_ddl_tokens(
                         continue;
                     }
                     let span = tokens[i].span;
-                    out.extend(set_names_placeholder_tokens(span, "__sealdb_seq__"));
-                    extras.push(Some(extra));
+                    out.extend(show_tables_placeholder_tokens(span));
+                    extras.push((current_index, extra));
                     i += consumed;
                     continue;
                 }
