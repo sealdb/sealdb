@@ -1,5 +1,5 @@
 use super::dialect::{
-    ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER,
+    ADD_COLUMN_IF_NOT_EXISTS_MARKER, ALTER_AFFINITY_MARKER, ALTER_CHECK_MARKER, ALTER_INDEX_MARKER,
     ALTER_TABLE_OPTION_KEYWORDS, CLUSTERED_MARKER, DESC_COL_MARKER, DML_IGNORE_HINT,
     GLOBAL_INDEX_MARKER, HYPO_INDEX_MARKER, INVISIBLE_INDEX_MARKER, LOCK_OF_MARKER, LOCK_OF_SEP,
     NONCLUSTERED_MARKER, RENAME_INDEX_MARKER, RENAME_INDEX_SEP, SHOW_BINDINGS_SCHEMA,
@@ -654,19 +654,19 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     reject_dot_numeric_alias_trailing(sql)?;
     // MySQL/TiDB identifiers that begin with digits (`1e`, `99e`, `123abc`,
     // `.78$123`) are normalized on the token stream in `dialect.rs`.
-    // TiDB `/*T![clustered_index] … */`, `/*T![global_index] … */` and
-    // `/*T![auto_rand] … */` comments are expanded there as well (MySQL
-    // `/*!NNNNN … */` version comments are expanded by the tokenizer itself).
-    let rewritten = rewrite_tidb_affinity_comment(sql);
+    // TiDB `/*T![clustered_index] … */`, `/*T![global_index] … */`,
+    // `/*T![auto_rand] … */` and `/*T![affinity] … */` comments are expanded
+    // on the token stream in `dialect.rs` (MySQL `/*!NNNNN … */` version
+    // comments are expanded by the tokenizer itself).
     // Validate temporal function fractional precision arguments on the
     // original text so the TiDB parse-error column matches.
-    validate_temporal_precision_calls(&rewritten)?;
+    validate_temporal_precision_calls(sql)?;
     // TiDB `CREATE TABLE (... PRIMARY KEY (c) CLUSTERED) pre_split_regions=2`:
     // drop index-option/table-option clauses sqlparser rejects.
-    let rewritten = strip_tidb_create_table_options(&rewritten, ctx)?;
+    let rewritten = strip_tidb_create_table_options(sql, ctx)?;
     // Extract TiDB `TTL = expr` before the composite-interval rewrite below so
     // the stored TTL expression keeps its original unit spelling.
-    let (rewritten, ttls, create_affinities) = extract_create_table_ttl(&rewritten)?;
+    let (rewritten, ttls) = extract_create_table_ttl(&rewritten)?;
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
@@ -706,6 +706,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let explain_formats = parsed.explain_formats;
     let drop_global_temporary = parsed.drop_global_temporary;
     let view_checks = parsed.view_check_options;
+    let create_affinities = parsed.create_affinities;
     ctx.pending_group_by_order.set(group_by_order_seen);
     ctx.pending_as_of_count.set(parsed.as_of_count);
     let mut ttls = ttls.into_iter();
@@ -876,9 +877,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
                     alter
                         .specs
                         .push(AlterTableSpec::ConvertCharset { charset, collate });
-                }
-                AlterPartOp::Affinity(value) => {
-                    alter.specs.push(AlterTableSpec::SetAffinity(value));
                 }
                 AlterPartOp::RemovePartitioning => {
                     alter.specs.push(AlterTableSpec::RemovePartitioning);
@@ -4104,60 +4102,6 @@ fn apply_with_materialize(
             cte.materialize = hints.remove(i).1;
         }
     }
-}
-
-/// Expand TiDB `/*T![affinity] AFFINITY='table' */` into the bare table option
-/// so the CREATE/ALTER option extractors can capture it.
-fn rewrite_tidb_affinity_comment(sql: &str) -> String {
-    const PREFIX: &str = "/*T![affinity]";
-    let lower = sql.to_ascii_lowercase();
-    if !lower.contains(&PREFIX.to_ascii_lowercase()) {
-        return sql.to_string();
-    }
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if matches!(bytes[i], b'\'' | b'"' | b'`') {
-            let q = bytes[i];
-            out.push(q as char);
-            i += 1;
-            while i < bytes.len() {
-                let ch = sql[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
-                if q == b'\'' && ch == '\\' {
-                    if let Some(next) = sql[i..].chars().next() {
-                        out.push(next);
-                        i += next.len_utf8();
-                    }
-                    continue;
-                }
-                if ch == q as char {
-                    if i < bytes.len() && bytes[i] == q {
-                        out.push(q as char);
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            continue;
-        }
-        if lower[i..].starts_with(&PREFIX.to_ascii_lowercase())
-            && let Some(end) = lower[i..].find("*/")
-        {
-            out.push(' ');
-            out.push_str(&sql[i + PREFIX.len()..i + end]);
-            out.push(' ');
-            i += end + 2;
-            continue;
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 /// True when the index options carry [`GLOBAL_INDEX_MARKER`].
@@ -9008,8 +8952,6 @@ enum AlterPartOp {
         partition: Option<String>,
         attributes: Option<String>,
     },
-    /// `AFFINITY [=] '<table|partition|none|>'`.
-    Affinity(String),
     /// `[PARTITION p] PLACEMENT POLICY [=] name|DEFAULT`.
     PlacementPolicy {
         partition: Option<String>,
@@ -9483,21 +9425,6 @@ fn extract_alter_partitions(sql: &str) -> Result<(String, Vec<Option<AlterPartOp
                     ops.push(Some(AlterPartOp::Ttl(spec)));
                     i = skip_ws(bytes, end);
                     continue;
-                }
-                // `ALTER TABLE t AFFINITY [=] 'table'|'partition'|'none'|''`.
-                if keyword_at(bytes, after_name, "AFFINITY") {
-                    let mut j = skip_ws(bytes, after_name + "AFFINITY".len());
-                    if j < bytes.len() && bytes[j] == b'=' {
-                        j = skip_ws(bytes, j + 1);
-                    }
-                    if j < bytes.len() && matches!(bytes[j], b'\'' | b'"') {
-                        let (value, next) = read_sql_string(bytes, j)?;
-                        out.push_str(&sql[i..after_name]);
-                        out.push_str("ALGORITHM=DEFAULT");
-                        ops.push(Some(AlterPartOp::Affinity(value)));
-                        i = skip_ws(bytes, next);
-                        continue;
-                    }
                 }
                 // `ALTER TABLE t REORGANIZE PARTITION p0, p1 INTO (...)`.
                 if keyword_at(bytes, after_name, "REORGANIZE")
@@ -10361,21 +10288,17 @@ fn strip_checks_from_create(stmt: &str) -> (String, Vec<CheckDef>) {
     (new_stmt, checks)
 }
 
-/// sqlparser-rs MySQL dialect does not accept TiDB/MySQL `PARTITION BY`.
-/// Strip the clause and re-attach it after lowering, same pattern as
-/// `BEGIN PESSIMISTIC`.
-/// `(TTL, AFFINITY)` options extracted from each CREATE TABLE.
-type CreateTableOptions = (String, Vec<Option<TtlInfo>>, Vec<Option<String>>);
+/// Rewritten SQL plus the `TTL` option extracted from each CREATE TABLE.
+type CreateTableOptions = (String, Vec<Option<TtlInfo>>);
 
-/// Strip `TTL = expr` / `TTL_ENABLE = …` / `TTL_JOB_INTERVAL = …` and
-/// `AFFINITY [=] '…'` table options so sqlparser / PARTITION extract see a
-/// clean CREATE TABLE (...). One slot per CREATE TABLE. Repeated options keep
-/// the last value (TiDB semantics).
+/// Strip `TTL = expr` / `TTL_ENABLE = …` / `TTL_JOB_INTERVAL = …` table
+/// options so sqlparser / PARTITION extract see a clean CREATE TABLE (...).
+/// One slot per CREATE TABLE. Repeated options keep the last value (TiDB
+/// semantics).
 fn extract_create_table_ttl(sql: &str) -> Result<CreateTableOptions> {
     let bytes = sql.as_bytes();
     let mut out = String::new();
     let mut ttls = Vec::new();
-    let mut affinities = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
         if keyword_at(bytes, i, "CREATE") {
@@ -10399,7 +10322,6 @@ fn extract_create_table_ttl(sql: &str) -> Result<CreateTableOptions> {
                     let mut ttl: Option<TtlInfo> = None;
                     let mut enable: Option<bool> = None;
                     let mut interval: Option<String> = None;
-                    let mut affinity: Option<String> = None;
                     let mut j = close + 1;
                     while j < bytes.len() {
                         if bytes[j].is_ascii_whitespace() {
@@ -10443,18 +10365,6 @@ fn extract_create_table_ttl(sql: &str) -> Result<CreateTableOptions> {
                                 continue;
                             }
                         }
-                        if keyword_at(bytes, j, "AFFINITY") {
-                            let mut k = skip_ws(bytes, j + "AFFINITY".len());
-                            if k < bytes.len() && bytes[k] == b'=' {
-                                k = skip_ws(bytes, k + 1);
-                            }
-                            if k < bytes.len() && matches!(bytes[k], b'\'' | b'"') {
-                                let (value, next) = read_sql_string(bytes, k)?;
-                                affinity = Some(value);
-                                j = skip_ws(bytes, next);
-                                continue;
-                            }
-                        }
                         j = copy_sql_token(&mut out, sql, bytes, j);
                     }
                     if ttl.is_none() && (enable.is_some() || interval.is_some()) {
@@ -10481,7 +10391,6 @@ fn extract_create_table_ttl(sql: &str) -> Result<CreateTableOptions> {
                     } else {
                         ttls.push(None);
                     }
-                    affinities.push(affinity);
                     i = j;
                     continue;
                 }
@@ -10490,7 +10399,7 @@ fn extract_create_table_ttl(sql: &str) -> Result<CreateTableOptions> {
         out.push(sql[i..].chars().next().unwrap());
         i += sql[i..].chars().next().unwrap().len_utf8();
     }
-    Ok((out, ttls, affinities))
+    Ok((out, ttls))
 }
 
 /// Value of `TTL_ENABLE = …` / `TTL_JOB_INTERVAL = …`: a quoted literal or a
@@ -18660,6 +18569,19 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
                     };
                     return Ok(AlterTableSpec::TableComment(text));
                 }
+                // Marker emitted by `normalize_affinity_options_tokens`:
+                // a TiDB `ALTER TABLE … AFFINITY [=] '…'` spec.
+                if key.value.eq_ignore_ascii_case(ALTER_AFFINITY_MARKER) {
+                    let text = match value {
+                        sqlparser::ast::Expr::Value(v) => match &v.value {
+                            sqlparser::ast::Value::SingleQuotedString(s)
+                            | sqlparser::ast::Value::DoubleQuotedString(s) => s.clone(),
+                            other => other.to_string(),
+                        },
+                        other => other.to_string().trim_matches(['\'', '"']).to_string(),
+                    };
+                    return Ok(AlterTableSpec::SetAffinity(text));
+                }
                 // Marker emitted by `normalize_alter_table_mixed_options_tokens`:
                 // a table option (COMMENT / CHARSET / COLLATE / AUTO_INCREMENT / …)
                 // written inside a multi-spec ALTER TABLE.
@@ -21469,6 +21391,54 @@ mod token_normalization_tests {
 
         // Real numbers, hex/binary literals and exponents are untouched.
         assert!(parse_sql("SELECT 1e+1, 0x1f, 0b101, .5e10").is_ok());
+    }
+
+    #[test]
+    fn affinity_options_normalize_at_token_level() {
+        // Bare CREATE TABLE option and the `/*T![affinity] … */` comment body
+        // are both captured by the token-level pass.
+        for sql in [
+            "CREATE TABLE t (a INT) AFFINITY = 'table'",
+            "CREATE TABLE t (a INT) AFFINITY 'table'",
+            "CREATE TABLE t (a INT) /*T![affinity] AFFINITY='table' */",
+            "CREATE TEMPORARY TABLE t (a INT) /*T![affinity] AFFINITY='table' */",
+        ] {
+            let stmts = parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            let Statement::CreateTable(create) = &stmts[0] else {
+                panic!("expected CREATE TABLE for {sql}");
+            };
+            assert_eq!(create.affinity.as_deref(), Some("table"), "{sql}");
+        }
+
+        // `ALTER TABLE t AFFINITY` is rewritten into the `SET (...)` marker
+        // for both spellings.
+        for sql in [
+            "ALTER TABLE t AFFINITY = 'table'",
+            "ALTER TABLE t /*T![affinity] AFFINITY='table' */",
+        ] {
+            let stmts = parse_sql(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            let Statement::AlterTable(alter) = &stmts[0] else {
+                panic!("expected ALTER TABLE for {sql}");
+            };
+            assert!(
+                alter
+                    .specs
+                    .iter()
+                    .any(|spec| matches!(spec, AlterTableSpec::SetAffinity(v) if v == "table")),
+                "{sql}: {:?}",
+                alter.specs
+            );
+        }
+
+        // String literals mentioning AFFINITY are untouched.
+        let stmts = parse_sql("SELECT 'AFFINITY = ''table'''").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"AFFINITY = 'table'".to_vec()));
     }
 
     #[test]

@@ -3314,6 +3314,39 @@ fn map_hint_location(body_start: Location, relative: Location) -> Location {
     }
 }
 
+/// Re-tokenize the trimmed body of a TiDB T comment, mapping spans back onto
+/// the enclosing SQL text so parse errors keep their original location.
+fn expand_hint_body_tokens(
+    dialect: &TiDBDialect,
+    body: &str,
+    content: &str,
+    body_offset: usize,
+    token: &TokenWithSpan,
+) -> Result<Vec<TokenWithSpan>, TokenizerError> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(vec![token.clone()]);
+    }
+    let lead_chars = body[..body.len() - body.trim_start().len()].chars().count();
+    let body_col = token.span.start.column
+        + 2
+        + content[..body_offset].chars().count() as u64
+        + lead_chars as u64;
+    let body_start = Location::new(token.span.start.line, body_col);
+    let mut body_tokens = Tokenizer::new(dialect, trimmed)
+        .with_unescape(true)
+        .tokenize_with_location()
+        .map_err(|mut error| {
+            error.location = map_hint_location(body_start, error.location);
+            error
+        })?;
+    for inner in &mut body_tokens {
+        inner.span.start = map_hint_location(body_start, inner.span.start);
+        inner.span.end = map_hint_location(body_start, inner.span.end);
+    }
+    Ok(body_tokens)
+}
+
 /// Expand TiDB `/*T![flag] body */` comments whose body feeds token-level
 /// parsers into real tokens (other MySQL clients ignore the comment, so the
 /// syntax stays dialect-only):
@@ -3322,7 +3355,9 @@ fn map_hint_location(body_start: Location, relative: Location) -> Location {
 /// - `global_index` → the [`GLOBAL_INDEX_MARKER`] index option when it follows
 ///   an index definition (bare `GLOBAL` options are stripped from the text);
 /// - `auto_rand` → the re-tokenized body (`AUTO_RANDOM[(shard[, range])]`),
-///   parsed by `TiDBDialect::parse_column_option`.
+///   parsed by `TiDBDialect::parse_column_option`;
+/// - `affinity` → the re-tokenized body (`AFFINITY='…'`), consumed by
+///   [`normalize_affinity_options_tokens`].
 fn expand_tidb_comment_hints_tokens(
     dialect: &TiDBDialect,
     tokens: Vec<TokenWithSpan>,
@@ -3365,35 +3400,269 @@ fn expand_tidb_comment_hints_tokens(
             }
             continue;
         }
-        if flag.eq_ignore_ascii_case("auto_rand") {
-            let trimmed = body.trim();
-            if trimmed.is_empty() {
-                out.push(token);
-                continue;
-            }
-            let lead_chars = body[..body.len() - body.trim_start().len()].chars().count();
-            let body_col = token.span.start.column
-                + 2
-                + content[..body_offset].chars().count() as u64
-                + lead_chars as u64;
-            let body_start = Location::new(token.span.start.line, body_col);
-            let mut body_tokens = Tokenizer::new(dialect, trimmed)
-                .with_unescape(true)
-                .tokenize_with_location()
-                .map_err(|mut error| {
-                    error.location = map_hint_location(body_start, error.location);
-                    error
-                })?;
-            for inner in &mut body_tokens {
-                inner.span.start = map_hint_location(body_start, inner.span.start);
-                inner.span.end = map_hint_location(body_start, inner.span.end);
-            }
+        if flag.eq_ignore_ascii_case("auto_rand") || flag.eq_ignore_ascii_case("affinity") {
+            let mut body_tokens =
+                expand_hint_body_tokens(dialect, body, content, body_offset, &token)?;
             out.append(&mut body_tokens);
             continue;
         }
         out.push(token);
     }
     Ok(out)
+}
+
+/// Table option key carrying an `ALTER TABLE … AFFINITY` value through
+/// sqlparser's `SET (...)` option grammar.
+pub(crate) const ALTER_AFFINITY_MARKER: &str = "sealdb_alter_affinity";
+
+/// Match `CREATE [GLOBAL] [TEMPORARY] TABLE [IF NOT EXISTS] <name> (` and
+/// return the index of the column list `(`.
+fn create_table_affinity_open(tokens: &[TokenWithSpan], create: usize) -> Option<usize> {
+    let mut i = next_non_trivia_token(tokens, create + 1);
+    for keyword in ["GLOBAL", "TEMPORARY"] {
+        if tokens
+            .get(i)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, keyword))
+        {
+            i = next_non_trivia_token(tokens, i + 1);
+        }
+    }
+    if !tokens
+        .get(i)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+    {
+        return None;
+    }
+    i = next_non_trivia_token(tokens, i + 1);
+    if tokens
+        .get(i)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "IF"))
+    {
+        i = next_non_trivia_token(tokens, i + 1);
+        if tokens
+            .get(i)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "NOT"))
+        {
+            i = next_non_trivia_token(tokens, i + 1);
+        }
+        if !tokens
+            .get(i)
+            .is_some_and(|t| token_is_unquoted_word(&t.token, "EXISTS"))
+        {
+            return None;
+        }
+        i = next_non_trivia_token(tokens, i + 1);
+    }
+    let after_name = qualified_ident_tokens_end(tokens, i)?;
+    let open = next_non_trivia_token(tokens, after_name);
+    matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen)).then_some(open)
+}
+
+/// Read `AFFINITY [=] '<value>'` at `index`; returns the value and the token
+/// index right after the string literal.
+fn affinity_option_at(tokens: &[TokenWithSpan], index: usize) -> Option<(String, usize)> {
+    if !tokens
+        .get(index)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "AFFINITY"))
+    {
+        return None;
+    }
+    let mut value_index = next_non_trivia_token(tokens, index + 1);
+    if matches!(tokens.get(value_index).map(|t| &t.token), Some(Token::Eq)) {
+        value_index = next_non_trivia_token(tokens, value_index + 1);
+    }
+    let value = match &tokens.get(value_index)?.token {
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => value.clone(),
+        _ => return None,
+    };
+    Some((value, value_index + 1))
+}
+
+/// Tokens for `SET (sealdb_alter_affinity = '<value>')`, carrying an
+/// `ALTER TABLE … AFFINITY` clause through sqlparser's `SET (...)` grammar.
+fn alter_affinity_set_tokens(value: &str, span: sqlparser::tokenizer::Span) -> Vec<TokenWithSpan> {
+    vec![
+        TokenWithSpan {
+            token: Token::make_word("SET", None),
+            span,
+        },
+        space_token(span),
+        TokenWithSpan {
+            token: Token::LParen,
+            span,
+        },
+        TokenWithSpan {
+            token: Token::make_word(ALTER_AFFINITY_MARKER, None),
+            span,
+        },
+        space_token(span),
+        TokenWithSpan {
+            token: Token::Eq,
+            span,
+        },
+        space_token(span),
+        TokenWithSpan {
+            token: Token::SingleQuotedString(value.to_string()),
+            span,
+        },
+        TokenWithSpan {
+            token: Token::RParen,
+            span,
+        },
+    ]
+}
+
+/// Strip TiDB `AFFINITY [=] '…'` table options (including those expanded from
+/// `/*T![affinity] … */` comments) from `CREATE TABLE` and `ALTER TABLE`
+/// statements. `CREATE TABLE` affinities are returned per statement for
+/// lowering; `ALTER TABLE` affinities are rewritten to the
+/// [`ALTER_AFFINITY_MARKER`] `SET (...)` option.
+fn normalize_affinity_options_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<Option<String>>) {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut create_affinities: Vec<Option<String>> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "CREATE")
+                && let Some(open) = create_table_affinity_open(&tokens, i)
+                && let Some(close) = matching_token_paren(&tokens, open)
+            {
+                let stmt_end = tokens[i..]
+                    .iter()
+                    .position(|t| matches!(t.token, Token::SemiColon))
+                    .map_or(tokens.len(), |rel| i + rel);
+                let mut removals: Vec<(usize, usize)> = Vec::new();
+                let mut affinity = None;
+                let mut j = close + 1;
+                let mut depth = 0i32;
+                while j < stmt_end {
+                    match tokens[j].token {
+                        Token::LParen => {
+                            depth += 1;
+                            j += 1;
+                            continue;
+                        }
+                        Token::RParen => {
+                            depth -= 1;
+                            j += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if depth == 0
+                        && let Some((value, after)) = affinity_option_at(&tokens, j)
+                    {
+                        affinity = Some(value);
+                        removals.push((j, after));
+                        j = after;
+                        continue;
+                    }
+                    j += 1;
+                }
+                for (k, token) in tokens.iter().enumerate().take(stmt_end).skip(i) {
+                    if !removals.iter().any(|(start, end)| k >= *start && k < *end) {
+                        out.push(token.clone());
+                    }
+                }
+                create_affinities.push(affinity);
+                i = stmt_end;
+                continue;
+            }
+            if token_is_unquoted_word(&token.token, "ALTER")
+                && let Some(table_kw) = {
+                    let pos = next_non_trivia_token(&tokens, i + 1);
+                    tokens
+                        .get(pos)
+                        .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+                        .then_some(pos)
+                }
+                && let Some(after_stmt) = alter_table_statement_end(&tokens, i)
+            {
+                let name = next_non_trivia_token(&tokens, table_kw + 1);
+                if let Some(after_name) = qualified_ident_tokens_end(&tokens, name) {
+                    let stmt_end = after_stmt
+                        .checked_sub(1)
+                        .filter(|&last| matches!(tokens[last].token, Token::SemiColon))
+                        .unwrap_or(after_stmt);
+                    let mut replacements: Vec<(usize, usize, Vec<TokenWithSpan>)> = Vec::new();
+                    let mut j = after_name;
+                    let mut depth = 0i32;
+                    let mut spec_start = true;
+                    while j < stmt_end {
+                        match &tokens[j].token {
+                            Token::Whitespace(_) => {
+                                j += 1;
+                                continue;
+                            }
+                            Token::LParen => {
+                                depth += 1;
+                                spec_start = false;
+                                j += 1;
+                                continue;
+                            }
+                            Token::RParen => {
+                                depth -= 1;
+                                j += 1;
+                                continue;
+                            }
+                            Token::Comma if depth == 0 => {
+                                spec_start = true;
+                                j += 1;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        if spec_start && depth == 0 {
+                            spec_start = false;
+                            if let Some((value, after)) = affinity_option_at(&tokens, j) {
+                                replacements.push((
+                                    j,
+                                    after,
+                                    alter_affinity_set_tokens(&value, tokens[j].span),
+                                ));
+                                j = after;
+                                continue;
+                            }
+                        }
+                        j += 1;
+                    }
+                    let mut k = i;
+                    while k < stmt_end {
+                        if let Some((_, end, replacement)) =
+                            replacements.iter().find(|(start, _, _)| *start == k)
+                        {
+                            out.extend(replacement.iter().cloned());
+                            k = *end;
+                            continue;
+                        }
+                        out.push(tokens[k].clone());
+                        k += 1;
+                    }
+                    i = stmt_end;
+                    continue;
+                }
+            }
+        }
+        out.push(token.clone());
+        i += 1;
+    }
+    (out, create_affinities)
 }
 
 fn is_numeric_ident_byte(byte: u8) -> bool {
@@ -5177,6 +5446,7 @@ pub(crate) struct ParsedStatements {
     pub drop_global_temporary: Vec<bool>,
     pub as_of_count: usize,
     pub view_check_options: Vec<Option<String>>,
+    pub create_affinities: Vec<Option<String>>,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -5186,6 +5456,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         .tokenize_with_location()?;
     let tokens = expand_tidb_comment_hints_tokens(&dialect, tokens)?;
     let tokens = normalize_numeric_prefixed_identifiers_tokens(&dialect, tokens);
+    let (tokens, create_affinities) = normalize_affinity_options_tokens(tokens);
     let tokens = normalize_type_alias_tokens(tokens);
     let tokens = strip_delete_star_targets_tokens(tokens);
     let tokens = normalize_lock_in_share_mode_tokens(tokens);
@@ -5234,6 +5505,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         drop_global_temporary,
         as_of_count,
         view_check_options,
+        create_affinities,
     })
 }
 

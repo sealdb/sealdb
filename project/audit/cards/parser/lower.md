@@ -614,3 +614,15 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `numeric_prefixed_identifiers_normalize_at_token_level` 覆盖 `1e`/`99e`/`123abc`、`99e+r10`、`.78$123`、`t.1e`、非法 `.78$421+1` 1064 及 `1e+1`/`0x1f`/`0b101`/`.5e10` 不受影响。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（166 passed）；`./tests/integrationtest/run-tests.sh -s memory -t expression/issues` → PASS；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_tidb_affinity_comment`、`extract_*` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 62. 修复记录（2027-01-02，AU-025 部分：TiDB `AFFINITY` 表选项 token 级规范化）
+
+- **问题**：`rewrite_tidb_affinity_comment` 前置文本状态机在解析前全局展开 `/*T![affinity] AFFINITY='…' */` 注释；`CREATE TABLE` 的 `AFFINITY [=] '…'` 由 `extract_create_table_ttl` 文本扫描器剥离并回传槽位，`ALTER TABLE t AFFINITY [=] '…'` 由 `extract_alter_partitions` 的文本分支剥离并生成 `AlterPartOp::Affinity`；三处均需自行复制字符串/注释并在每次解析重写全文。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：
+    - `expand_tidb_comment_hints_tokens` 新增 `affinity` 标志，与 `auto_rand` 共用抽出的 `expand_hint_body_tokens`，用同一 dialect 重新 tokenize 注释体并按行列映射 Span（`AFFINITY='…'` 直接成为真实 token）；
+    - 新增 `normalize_affinity_options_tokens`（位于数字前缀标识符规范化之后）：按 `;` 语句起始匹配 `CREATE [GLOBAL] [TEMPORARY] TABLE [IF NOT EXISTS] <name> (`，剥离列定义后的顶层 `AFFINITY [=] '<value>'` 选项（重复选项保留最后值）并把每个 CREATE TABLE 的 affinity 写入 `ParsedStatements.create_affinities`；对 `ALTER TABLE` 顶层 spec 起始的 `AFFINITY [=] '<value>'` 改写为 `SET (sealdb_alter_affinity = '<value>')`（`ALTER_AFFINITY_MARKER`）；字符串/注释由 tokenizer 区分，不再需要文本跳过逻辑；
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_tidb_affinity_comment` 与流水线调用；`extract_create_table_ttl` 仅保留 TTL 提取（`CreateTableOptions = (String, Vec<Option<TtlInfo>>)`），移除 affinity 分支与槽位；`extract_alter_partitions` 删除 affinity 文本分支、`AlterPartOp::Affinity` 变体及 lowering 分支；`parse_sql_with_context` 改从 `parsed.create_affinities` 取 CREATE TABLE affinity；`lower_alter_spec` 的 `SetOptionsParens` 新增 `ALTER_AFFINITY_MARKER` 分支返回 `AlterTableSpec::SetAffinity`。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `affinity_options_normalize_at_token_level`，覆盖裸/注释形式 CREATE（含临时表）、ALTER 裸/注释形式产生 `SetAffinity`，以及字符串字面量内同形文本不被改写。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（167 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory -t ddl/affinity` → `PASS: memory=1 tikv=0 skipped=254`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`extract_*` 等）、会话态线程局部广播与 34k 行单体仍 open。
