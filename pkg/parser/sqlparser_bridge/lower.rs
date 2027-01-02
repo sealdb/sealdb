@@ -1,8 +1,8 @@
 use super::dialect::{
     ALTER_TABLE_OPTION_KEYWORDS, AdminDdlExtra, AlterPartOp, AlterSpecOverride, BindingDdlExtra,
-    CLUSTERED_MARKER, DML_IGNORE_HINT, GLOBAL_INDEX_MARKER, NONCLUSTERED_MARKER,
-    SYNTAX_ERROR_PREFIX, SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr,
-    parse_sql_statements, rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
+    DML_IGNORE_HINT, IndexOptionsOverride, InlinePrimaryKeyOverride, SYNTAX_ERROR_PREFIX,
+    SequenceDdlExtra, cast_charset_type, dialect, normalize_ttl_expr, parse_sql_statements,
+    rewrite_admin_show_ddl, rewrite_alter_partitions, rewrite_binding_ddl,
     rewrite_create_table_partitions, rewrite_create_table_ttl, rewrite_grant_auth_suffix,
     rewrite_misc_allowlist, rewrite_prepare_from_statements, rewrite_role_grants,
     rewrite_update_comma_join, rewrite_user_ddl, starts_statement, tidb_syntax_error_at,
@@ -77,10 +77,12 @@ pub struct ParseContext {
     /// Per-statement `FOR ... OF` target overrides in clause order.
     lock_of_overrides: RefCell<Vec<Option<Vec<String>>>>,
     lock_of_cursor: Cell<usize>,
-    /// Per-statement ordinals of index definitions carrying `INVISIBLE`,
-    /// consumed as each index definition lowers.
-    invisible_indices: RefCell<Vec<usize>>,
-    invisible_index_cursor: Cell<usize>,
+    /// Per-statement structured index options consumed as each index definition
+    /// lowers.
+    index_options: RefCell<Vec<IndexOptionsOverride>>,
+    index_options_cursor: Cell<usize>,
+    /// Flags for an inline column-level `PRIMARY KEY` definition.
+    inline_primary_key: Cell<InlinePrimaryKeyOverride>,
 }
 
 impl ParseContext {
@@ -164,25 +166,41 @@ impl ParseContext {
             .flatten()
     }
 
-    /// Install the `INVISIBLE` index definition ordinals for one statement.
-    fn set_invisible_indices(&self, ordinals: Vec<usize>) {
-        *self.invisible_indices.borrow_mut() = ordinals;
-        self.invisible_index_cursor.set(0);
+    /// Install the structured index options for one statement.
+    fn set_index_options(&self, options: Vec<IndexOptionsOverride>) {
+        *self.index_options.borrow_mut() = options;
+        self.index_options_cursor.set(0);
     }
 
-    /// Consume the visibility of the next index definition lowered, defaulting
-    /// to `VISIBLE`.
-    fn take_index_invisible(&self) -> bool {
-        let index = self.invisible_index_cursor.get();
-        self.invisible_index_cursor.set(index + 1);
-        self.invisible_indices.borrow().contains(&index)
+    /// Consume the options of the next index definition lowered, defaulting to
+    /// a plain local visible index.
+    fn take_index_options(&self) -> IndexOptionsOverride {
+        let index = self.index_options_cursor.get();
+        self.index_options_cursor.set(index + 1);
+        self.index_options
+            .borrow()
+            .get(index)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Install the inline column-level `PRIMARY KEY` flags for one statement.
+    fn set_inline_primary_key(&self, flags: InlinePrimaryKeyOverride) {
+        self.inline_primary_key.set(flags);
+    }
+
+    /// Inline column-level `PRIMARY KEY` flags for the current statement.
+    fn inline_primary_key(&self) -> InlinePrimaryKeyOverride {
+        self.inline_primary_key.get()
     }
 
     /// Clear per-statement slots at the start of a parse. The caller-supplied
     /// projection text source is preserved.
     fn reset_pending(&self) {
-        self.invisible_indices.borrow_mut().clear();
-        self.invisible_index_cursor.set(0);
+        self.index_options.borrow_mut().clear();
+        self.index_options_cursor.set(0);
+        self.inline_primary_key
+            .set(InlinePrimaryKeyOverride::default());
         self.pending_shard_row_id_bits.set(None);
         self.pending_pre_split_regions.set(None);
         *self.pending_auto_id_cache.borrow_mut() = None;
@@ -732,13 +750,16 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
             .or_default()
             .push(spec_idx);
     }
-    let mut invisible_index_ops: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (stmt_idx, index_idx) in parsed.invisible_index_overrides {
-        invisible_index_ops
-            .entry(stmt_idx)
-            .or_default()
-            .push(index_idx);
+    let mut index_option_ops: HashMap<usize, Vec<IndexOptionsOverride>> = HashMap::new();
+    for (stmt_idx, index_idx, ov) in parsed.index_options_overrides {
+        let entry = index_option_ops.entry(stmt_idx).or_default();
+        if entry.len() <= index_idx {
+            entry.resize(index_idx + 1, IndexOptionsOverride::default());
+        }
+        entry[index_idx] = ov;
     }
+    let inline_primary_key_ops: HashMap<usize, InlinePrimaryKeyOverride> =
+        parsed.inline_primary_key_overrides.into_iter().collect();
     let mut lock_of_ops: HashMap<usize, Vec<Option<Vec<String>>>> = HashMap::new();
     for (stmt_idx, clause_idx, override_targets) in parsed.lock_of_overrides {
         let entry = lock_of_ops.entry(stmt_idx).or_default();
@@ -757,7 +778,13 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let mut show_overrides = show_overrides.into_iter().peekable();
     for (stmt_index, stmt) in stmts.iter().enumerate() {
         ctx.set_lock_of_overrides(lock_of_ops.remove(&stmt_index).unwrap_or_default());
-        ctx.set_invisible_indices(invisible_index_ops.remove(&stmt_index).unwrap_or_default());
+        ctx.set_index_options(index_option_ops.remove(&stmt_index).unwrap_or_default());
+        ctx.set_inline_primary_key(
+            inline_primary_key_ops
+                .get(&stmt_index)
+                .copied()
+                .unwrap_or_default(),
+        );
         let mut lowered = lower_statement(stmt, ctx)?;
         if let Statement::CreateIndex(create) = &mut lowered
             && create_index_hypo.peek().copied() == Some(stmt_index)
@@ -3362,23 +3389,10 @@ fn apply_with_materialize(
     }
 }
 
-/// True when the index options carry [`GLOBAL_INDEX_MARKER`].
-fn index_def_global(options: &[sqlparser::ast::IndexOption]) -> bool {
-    options.iter().any(|option| {
-        matches!(
-            option,
-            sqlparser::ast::IndexOption::Comment(comment) if comment == GLOBAL_INDEX_MARKER
-        )
-    })
-}
-
-/// A real `COMMENT '<text>'` index option (marker comments are not
-/// user-visible comments).
+/// A real `COMMENT '<text>'` index option.
 fn index_def_comment(options: &[sqlparser::ast::IndexOption]) -> Option<String> {
     options.iter().find_map(|option| match option {
-        sqlparser::ast::IndexOption::Comment(comment) if comment != GLOBAL_INDEX_MARKER => {
-            Some(comment.clone())
-        }
+        sqlparser::ast::IndexOption::Comment(comment) => Some(comment.clone()),
         _ => None,
     })
 }
@@ -8835,19 +8849,10 @@ fn lower_column_option_default(
     }
 }
 
-/// Whether a column option comment is one of the parser bridge's marker
-/// comments (options rewritten from syntax sqlparser cannot represent).
-fn is_column_marker_comment(text: &str) -> bool {
-    text == CLUSTERED_MARKER || text == NONCLUSTERED_MARKER || text == GLOBAL_INDEX_MARKER
-}
-
-/// `COMMENT '<text>'` of a column definition (marker comments are options
-/// rewritten from other syntax, e.g. `AUTO_RANDOM`, and are never the comment).
+/// `COMMENT '<text>'` of a column definition.
 fn lower_column_comment(options: &[sqlparser::ast::ColumnOptionDef]) -> Option<String> {
     options.iter().find_map(|opt| match &opt.option {
-        sqlparser::ast::ColumnOption::Comment(text) if !is_column_marker_comment(text) => {
-            Some(text.clone())
-        }
+        sqlparser::ast::ColumnOption::Comment(text) => Some(text.clone()),
         _ => None,
     })
 }
@@ -8855,9 +8860,7 @@ fn lower_column_comment(options: &[sqlparser::ast::ColumnOptionDef]) -> Option<S
 /// `COMMENT '<text>'` of an `ALTER TABLE … CHANGE/MODIFY COLUMN` option list.
 fn lower_column_option_comment(options: &[sqlparser::ast::ColumnOption]) -> Option<String> {
     options.iter().find_map(|opt| match opt {
-        sqlparser::ast::ColumnOption::Comment(text) if !is_column_marker_comment(text) => {
-            Some(text.clone())
-        }
+        sqlparser::ast::ColumnOption::Comment(text) => Some(text.clone()),
         _ => None,
     })
 }
@@ -9081,9 +9084,7 @@ fn lower_create_table(create: &CreateTable, ctx: &ParseContext) -> Result<Statem
     }
     let mut cols = Vec::with_capacity(create.columns.len());
     let mut col_primary: Option<String> = None;
-    let mut col_pk_clustered = false;
-    let mut col_pk_nonclustered = false;
-    let mut col_pk_global = false;
+    let inline_pk = ctx.inline_primary_key();
     for col in &create.columns {
         cols.push(ColumnDef {
             name: col.name.value.clone(),
@@ -9110,36 +9111,11 @@ fn lower_create_table(create: &CreateTable, ctx: &ParseContext) -> Result<Statem
             binary_attr: lower_column_binary_attr(&col.options),
         });
         for opt in &col.options {
-            match &opt.option {
-                sqlparser::ast::ColumnOption::Comment(comment) if comment == CLUSTERED_MARKER => {
-                    col_pk_clustered = true;
+            if matches!(opt.option, sqlparser::ast::ColumnOption::PrimaryKey(_)) {
+                if col_primary.is_some() {
+                    return Err(Error::unsupported("multiple column PRIMARY KEY"));
                 }
-                sqlparser::ast::ColumnOption::Comment(comment)
-                    if comment == NONCLUSTERED_MARKER =>
-                {
-                    col_pk_nonclustered = true;
-                }
-                sqlparser::ast::ColumnOption::Comment(comment)
-                    if comment == GLOBAL_INDEX_MARKER =>
-                {
-                    col_pk_global = true;
-                }
-                sqlparser::ast::ColumnOption::PrimaryKey(pk)
-                    if index_def_global(&pk.index_options) =>
-                {
-                    if col_primary.is_some() {
-                        return Err(Error::unsupported("multiple column PRIMARY KEY"));
-                    }
-                    col_primary = Some(col.name.value.clone());
-                    col_pk_global = true;
-                }
-                sqlparser::ast::ColumnOption::PrimaryKey(_) => {
-                    if col_primary.is_some() {
-                        return Err(Error::unsupported("multiple column PRIMARY KEY"));
-                    }
-                    col_primary = Some(col.name.value.clone());
-                }
-                _ => {}
+                col_primary = Some(col.name.value.clone());
             }
         }
     }
@@ -9197,16 +9173,16 @@ fn lower_create_table(create: &CreateTable, ctx: &ParseContext) -> Result<Statem
             columns: vec![IndexPart::column(name)],
             unique: true,
             primary: true,
-            global: col_pk_global,
-            nonclustered: col_pk_nonclustered,
-            clustered: col_pk_clustered && !col_pk_nonclustered,
+            global: inline_pk.global,
+            nonclustered: inline_pk.nonclustered,
+            clustered: inline_pk.clustered && !inline_pk.nonclustered,
             invisible: false,
             where_clause: None,
             fulltext: false,
             anonymous: false,
             hypo: false,
         };
-        if col_pk_nonclustered {
+        if inline_pk.nonclustered {
             indices.push(index);
         } else {
             indices.insert(0, index);
@@ -11278,6 +11254,7 @@ fn lower_create_index(
         // `expression_index` when the first key part is an expression.
         None => default_index_name(&columns),
     };
+    let options = ctx.take_index_options();
     Ok(Statement::CreateIndex(CreateIndexStmt {
         if_not_exists: create.if_not_exists,
         table: object_table_name(&create.table_name)?,
@@ -11285,8 +11262,8 @@ fn lower_create_index(
         columns,
         unique: create.unique,
         comment: index_def_comment(&create.index_options),
-        global: index_def_global(&create.index_options),
-        invisible: ctx.take_index_invisible(),
+        global: options.global,
+        invisible: options.invisible,
         where_clause: create
             .predicate
             .as_ref()
@@ -11611,16 +11588,17 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
                     .map(|ident| ident.value.clone())
                     .unwrap_or_else(|| default_index_name(&columns));
                 let where_clause = take_partial_index_predicate(&name, ctx);
+                let options = ctx.take_index_options();
                 Ok(AlterTableSpec::AddIndex(IndexDef {
                     comment: index_def_comment(&idx.index_options),
                     name,
                     columns,
                     unique: false,
                     primary: false,
-                    global: index_def_global(&idx.index_options),
-                    nonclustered: false,
-                    clustered: false,
-                    invisible: ctx.take_index_invisible(),
+                    global: options.global,
+                    nonclustered: options.nonclustered,
+                    clustered: options.clustered,
+                    invisible: options.invisible,
                     where_clause,
                     fulltext: false,
                     anonymous: idx.name.is_none(),
@@ -11652,6 +11630,7 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
                     .as_ref()
                     .map(|ident| ident.value.clone())
                     .unwrap_or_else(|| default_index_name(&columns));
+                let options = ctx.take_index_options();
                 Ok(AlterTableSpec::AddIndex(IndexDef {
                     comment: None,
                     name,
@@ -11661,7 +11640,7 @@ fn lower_alter_spec(op: &AlterTableOperation, ctx: &ParseContext) -> Result<Alte
                     global: false,
                     nonclustered: false,
                     clustered: false,
-                    invisible: ctx.take_index_invisible(),
+                    invisible: options.invisible,
                     where_clause: None,
                     fulltext: true,
                     anonymous: idx.opt_index_name.is_none(),
@@ -11706,16 +11685,17 @@ fn lower_table_indices(
                     .unwrap_or_else(|| default_index_name(&columns));
                 auto_names.push(idx.name.is_none());
                 let where_clause = take_partial_index_predicate(&name, ctx);
+                let options = ctx.take_index_options();
                 indices.push(IndexDef {
                     comment: index_def_comment(&idx.index_options),
                     name,
                     columns,
                     unique: false,
                     primary: false,
-                    global: index_def_global(&idx.index_options),
-                    nonclustered: false,
-                    clustered: false,
-                    invisible: ctx.take_index_invisible(),
+                    global: options.global,
+                    nonclustered: options.nonclustered,
+                    clustered: options.clustered,
+                    invisible: options.invisible,
                     where_clause,
                     fulltext: false,
                     anonymous: idx.name.is_none(),
@@ -11750,6 +11730,7 @@ fn lower_table_indices(
                     .map(|ident| ident.value.clone())
                     .unwrap_or_else(|| default_index_name(&columns));
                 auto_names.push(idx.opt_index_name.is_none());
+                let options = ctx.take_index_options();
                 indices.push(IndexDef {
                     comment: None,
                     name,
@@ -11759,7 +11740,7 @@ fn lower_table_indices(
                     global: false,
                     nonclustered: false,
                     clustered: false,
-                    invisible: ctx.take_index_invisible(),
+                    invisible: options.invisible,
                     where_clause: None,
                     fulltext: true,
                     anonymous: idx.opt_index_name.is_none(),
@@ -11836,16 +11817,17 @@ fn lower_unique_index(
         .map(|ident| ident.value.clone())
         .unwrap_or_else(|| default_index_name(&columns));
     let where_clause = take_partial_index_predicate(&name, ctx);
+    let options = ctx.take_index_options();
     Ok(IndexDef {
         comment: index_def_comment(&idx.index_options),
         name,
         columns,
         unique: true,
         primary: false,
-        global: index_def_global(&idx.index_options),
+        global: options.global,
         nonclustered: false,
         clustered: false,
-        invisible: ctx.take_index_invisible(),
+        invisible: options.invisible,
         where_clause,
         fulltext: false,
         anonymous: idx.index_name.is_none() && idx.name.is_none(),
@@ -11860,7 +11842,7 @@ fn lower_primary_key(
     if idx.index_type.is_some() || !idx.include.is_empty() {
         return Err(Error::unsupported("PRIMARY KEY option"));
     }
-    let mut columns = idx
+    let columns = idx
         .columns
         .iter()
         .map(|x| index_part(x, ctx))
@@ -11889,42 +11871,17 @@ fn lower_primary_key(
             ));
         }
     }
-    let strip_marker = |part: &IndexPart, marker: &str| -> Option<IndexPart> {
-        // The cluster marker is spliced in front of the first key part, so a
-        // prefix key (`PRIMARY KEY (c(5)) CLUSTERED`) arrives here as the
-        // prefix part `__sealdb_clustered__c(5)`; keep the prefix length.
-        match part {
-            IndexPart::Column(name) => name.strip_prefix(marker).map(IndexPart::column),
-            IndexPart::Prefix { name, length } => name
-                .strip_prefix(marker)
-                .map(|rest| IndexPart::prefix(rest, *length)),
-            IndexPart::Expression(_) => None,
-        }
-    };
-    let nonclustered = match strip_marker(&columns[0], NONCLUSTERED_MARKER) {
-        Some(rest) => {
-            columns[0] = rest;
-            true
-        }
-        None => false,
-    };
-    let clustered = match strip_marker(&columns[0], CLUSTERED_MARKER) {
-        Some(rest) => {
-            columns[0] = rest;
-            true
-        }
-        None => false,
-    };
+    let options = ctx.take_index_options();
     Ok(IndexDef {
         comment: None,
         name: "PRIMARY".to_string(),
         columns,
         unique: true,
         primary: true,
-        global: index_def_global(&idx.index_options),
-        nonclustered,
-        clustered,
-        invisible: ctx.take_index_invisible(),
+        global: options.global,
+        nonclustered: options.nonclustered,
+        clustered: options.clustered,
+        invisible: options.invisible,
         where_clause: take_partial_index_predicate("PRIMARY", ctx),
         fulltext: false,
         anonymous: false,
@@ -13922,7 +13879,7 @@ mod token_normalization_tests {
         assert!(pk.nonclustered);
         assert_eq!(pk.columns[0].column_name(), Some("a"));
 
-        // Column-level suffix becomes a column comment marker.
+        // Column-level suffix applies to the synthesized primary index.
         let stmts = parse_sql("CREATE TABLE t (a INT PRIMARY KEY CLUSTERED)").unwrap();
         let Statement::CreateTable(create) = &stmts[0] else {
             panic!("expected CREATE TABLE");
@@ -15480,6 +15437,94 @@ mod token_normalization_tests {
             panic!("expected value");
         };
         assert_eq!(value.datum, Datum::Bytes(b"INVISIBLE".to_vec()));
+    }
+
+    #[test]
+    fn index_flags_use_structured_overrides_without_markers() {
+        let stmts = parse_sql(
+            "SELECT 1; \
+             CREATE TABLE t (a INT, b INT, c INT, \
+               PRIMARY KEY (a) CLUSTERED /*T![global_index] GLOBAL */, \
+               UNIQUE KEY ub (b) GLOBAL INVISIBLE, \
+               KEY kc (c) COMMENT 'real')",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &stmts[1] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(create.indices.len(), 3);
+        let pk = &create.indices[0];
+        assert!(pk.primary && pk.clustered && !pk.nonclustered && pk.global);
+        assert_eq!(pk.comment, None);
+        let ub = &create.indices[1];
+        assert!(ub.invisible && ub.global && !ub.clustered);
+        assert_eq!(ub.comment, None);
+        let kc = &create.indices[2];
+        assert!(!kc.invisible && !kc.global);
+        assert_eq!(kc.comment.as_deref(), Some("real"));
+
+        // Inline column-level primary key flags stay separate from table indexes.
+        let stmts = parse_sql(
+            "CREATE TABLE t (a INT PRIMARY KEY NONCLUSTERED GLOBAL, b INT, KEY kb (b) GLOBAL)",
+        )
+        .unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let pk = create
+            .indices
+            .iter()
+            .find(|idx| idx.primary)
+            .expect("primary index");
+        assert!(pk.nonclustered && !pk.clustered && pk.global);
+        let kb = create
+            .indices
+            .iter()
+            .find(|idx| idx.name == "kb")
+            .expect("kb index");
+        assert!(kb.global);
+        assert_eq!(create.cols[0].comment, None);
+
+        // Inline `KEY` is a column primary-key synonym and still takes GLOBAL.
+        let stmts = parse_sql("CREATE TABLE t (a INT KEY GLOBAL, b INT)").unwrap();
+        let Statement::CreateTable(create) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let pk = create
+            .indices
+            .iter()
+            .find(|idx| idx.primary)
+            .expect("primary index");
+        assert!(pk.global && pk.columns[0].column_name() == Some("a"));
+
+        // CREATE INDEX and ALTER TABLE index options share the same ordinals.
+        let stmts = parse_sql(
+            "SELECT 1; \
+             CREATE INDEX i ON t (a) GLOBAL; \
+             ALTER TABLE t ADD INDEX j (b) INVISIBLE, \
+               ADD PRIMARY KEY (c(5)) NONCLUSTERED GLOBAL",
+        )
+        .unwrap();
+        assert!(matches!(
+            &stmts[1],
+            Statement::CreateIndex(create) if create.global && !create.invisible
+        ));
+        let Statement::AlterTable(alter) = &stmts[2] else {
+            panic!("expected ALTER TABLE");
+        };
+        let indices: Vec<&IndexDef> = alter
+            .specs
+            .iter()
+            .filter_map(|spec| match spec {
+                AlterTableSpec::AddIndex(index) => Some(index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(indices.len(), 2);
+        assert!(indices[0].invisible && !indices[0].global);
+        assert!(indices[1].primary && indices[1].nonclustered && indices[1].global);
+        assert_eq!(indices[1].columns[0].column_name(), Some("c"));
+        assert_eq!(indices[1].columns[0].prefix_length(), 5);
     }
 
     #[test]

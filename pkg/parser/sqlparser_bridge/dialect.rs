@@ -3333,10 +3333,93 @@ fn rewrite_hypo_create_index_tokens(tokens: &[TokenWithSpan]) -> Option<Vec<Toke
     )
 }
 
-/// `(statement ordinal, index definition ordinal)` entries for MySQL
-/// `INVISIBLE` indexes, recorded out of band because sqlparser has no index
-/// visibility option.
-pub(crate) type InvisibleIndexOverrides = Vec<(usize, usize)>;
+/// Structured index options recovered from TiDB/MySQL syntax sqlparser cannot
+/// represent, keyed by `(statement ordinal, index definition ordinal)`.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct IndexOptionsOverride {
+    pub global: bool,
+    pub invisible: bool,
+    pub clustered: bool,
+    pub nonclustered: bool,
+}
+
+pub(crate) type IndexOptionsOverrides = Vec<(usize, usize, IndexOptionsOverride)>;
+
+/// Structured flags for an inline column-level `PRIMARY KEY` definition,
+/// keyed by statement ordinal.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct InlinePrimaryKeyOverride {
+    pub global: bool,
+    pub clustered: bool,
+    pub nonclustered: bool,
+}
+
+pub(crate) type InlinePrimaryKeyOverrides = Vec<(usize, InlinePrimaryKeyOverride)>;
+
+fn merge_index_option_override(
+    overrides: &mut IndexOptionsOverrides,
+    stmt_index: usize,
+    index_index: usize,
+    change: impl FnOnce(&mut IndexOptionsOverride),
+) {
+    if let Some((_, _, existing)) = overrides
+        .iter_mut()
+        .find(|(stmt, index, _)| *stmt == stmt_index && *index == index_index)
+    {
+        change(existing);
+    } else {
+        let mut ov = IndexOptionsOverride::default();
+        change(&mut ov);
+        overrides.push((stmt_index, index_index, ov));
+    }
+}
+
+fn merge_inline_primary_key_override(
+    overrides: &mut InlinePrimaryKeyOverrides,
+    stmt_index: usize,
+    change: impl FnOnce(&mut InlinePrimaryKeyOverride),
+) {
+    if let Some((_, existing)) = overrides.iter_mut().find(|(stmt, _)| *stmt == stmt_index) {
+        change(existing);
+    } else {
+        let mut ov = InlinePrimaryKeyOverride::default();
+        change(&mut ov);
+        overrides.push((stmt_index, ov));
+    }
+}
+
+fn merge_index_option_overrides(overrides: IndexOptionsOverrides) -> IndexOptionsOverrides {
+    let mut merged = IndexOptionsOverrides::new();
+    for (stmt_index, index_index, ov) in overrides {
+        merge_index_option_override(&mut merged, stmt_index, index_index, |target| {
+            target.global |= ov.global;
+            target.invisible |= ov.invisible;
+            target.clustered |= ov.clustered;
+            target.nonclustered |= ov.nonclustered;
+        });
+    }
+    merged
+}
+
+fn merge_inline_primary_key_overrides(
+    overrides: InlinePrimaryKeyOverrides,
+) -> InlinePrimaryKeyOverrides {
+    let mut merged = InlinePrimaryKeyOverrides::new();
+    for (stmt_index, ov) in overrides {
+        merge_inline_primary_key_override(&mut merged, stmt_index, |target| {
+            target.global |= ov.global;
+            target.clustered |= ov.clustered;
+            target.nonclustered |= ov.nonclustered;
+        });
+    }
+    merged
+}
+
+fn index_range_ordinal(ranges: &[(usize, usize)], pos: usize) -> Option<usize> {
+    ranges
+        .iter()
+        .position(|&(start, end)| start <= pos && pos < end)
+}
 
 /// MySQL index visibility (`VISIBLE`/`INVISIBLE`) is not modeled by
 /// sqlparser's index options: drop the keyword tokens and record the
@@ -3346,7 +3429,7 @@ pub(crate) type InvisibleIndexOverrides = Vec<(usize, usize)>;
 /// this pass runs.
 fn normalize_index_visibility_tokens(
     tokens: Vec<TokenWithSpan>,
-) -> (Vec<TokenWithSpan>, InvisibleIndexOverrides) {
+) -> (Vec<TokenWithSpan>, IndexOptionsOverrides) {
     let mut out = Vec::with_capacity(tokens.len());
     let mut overrides = Vec::new();
     let mut at_statement_start = true;
@@ -3371,18 +3454,14 @@ fn normalize_index_visibility_tokens(
             stmt_index += 1;
             let end = statement_end_token(&tokens, i);
             let ranges = visibility_index_ranges(&tokens, i, end);
-            let mut range_pos = 0usize;
             let mut j = i;
             while j < end {
-                while range_pos < ranges.len() && ranges[range_pos].1 <= j {
-                    range_pos += 1;
-                }
-                let in_index =
-                    range_pos < ranges.len() && ranges[range_pos].0 <= j && j < ranges[range_pos].1;
                 let token = &tokens[j];
                 if token_is_unquoted_word(&token.token, "INVISIBLE") {
-                    if in_index && !overrides.contains(&(current_index, range_pos)) {
-                        overrides.push((current_index, range_pos));
+                    if let Some(ordinal) = index_range_ordinal(&ranges, j) {
+                        merge_index_option_override(&mut overrides, current_index, ordinal, |ov| {
+                            ov.invisible = true
+                        });
                     }
                     out.push(space_token(token.span));
                     j += 1;
@@ -3576,15 +3655,6 @@ fn qualified_ident_tokens_end(tokens: &[TokenWithSpan], start: usize) -> Option<
     }
 }
 
-/// TiDB `PRIMARY KEY [CLUSTERED|NONCLUSTERED]` marker: column-level markers
-/// ride on a `COMMENT` column option, table-level markers are spliced in front
-/// of the first key part so lowering recovers the flag from the parsed index.
-pub(crate) const NONCLUSTERED_MARKER: &str = "__sealdb_nonclustered__";
-pub(crate) const CLUSTERED_MARKER: &str = "__sealdb_clustered__";
-/// Marker smuggled through sqlparser's index `COMMENT` option to record a TiDB
-/// `GLOBAL` index (sqlparser has no GLOBAL index option).
-pub(crate) const GLOBAL_INDEX_MARKER: &str = "sealdb_global_index";
-
 /// Split a `/*T![flag] body */` TiDB "T" comment into its flag, body and the
 /// body's byte offset inside the comment content.
 fn split_tidb_comment_hint(content: &str) -> Option<(&str, &str, usize)> {
@@ -3646,8 +3716,8 @@ fn expand_hint_body_tokens(
 /// syntax stays dialect-only):
 /// - `clustered_index` → `CLUSTERED` / `NONCLUSTERED`, consumed by
 ///   [`normalize_primary_key_clustered_tokens`];
-/// - `global_index` → the [`GLOBAL_INDEX_MARKER`] index option when it follows
-///   an index definition (bare `GLOBAL` options are stripped from the text);
+/// - `global_index` → `GLOBAL`, consumed by
+///   [`normalize_tidb_table_options_tokens`];
 /// - `auto_rand` → the re-tokenized body (`AUTO_RANDOM[(shard[, range])]`),
 ///   parsed by `TiDBDialect::parse_column_option`;
 /// - `affinity` → the re-tokenized body (`AFFINITY='…'`), consumed by
@@ -3676,22 +3746,7 @@ fn expand_tidb_comment_hints_tokens(
             continue;
         }
         if flag.eq_ignore_ascii_case("global_index") {
-            let follows_index = prev_non_trivia_token(&out, out.len()).is_some_and(|previous| {
-                matches!(out[previous].token, Token::RParen)
-                    || token_is_unquoted_word(&out[previous].token, "KEY")
-                    || token_is_unquoted_word(&out[previous].token, "CLUSTERED")
-                    || token_is_unquoted_word(&out[previous].token, "NONCLUSTERED")
-            });
-            if follows_index {
-                out.push(replacement_word("COMMENT", &token));
-                out.push(space_token(token.span));
-                out.push(TokenWithSpan {
-                    token: Token::SingleQuotedString(GLOBAL_INDEX_MARKER.to_string()),
-                    span: token.span,
-                });
-            } else {
-                out.push(replacement_word("GLOBAL", &token));
-            }
+            out.push(replacement_word("GLOBAL", &token));
             continue;
         }
         if flag.eq_ignore_ascii_case("auto_rand") || flag.eq_ignore_ascii_case("affinity") {
@@ -4247,104 +4302,142 @@ fn normalize_numeric_prefixed_identifiers_tokens(
     out
 }
 
+fn clustered_keyword(token: &Token) -> Option<bool> {
+    if token_is_unquoted_word(token, "CLUSTERED") {
+        Some(true)
+    } else if token_is_unquoted_word(token, "NONCLUSTERED") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn record_clustered_override(
+    index_overrides: &mut IndexOptionsOverrides,
+    inline_overrides: &mut InlinePrimaryKeyOverrides,
+    stmt_index: usize,
+    ranges: &[(usize, usize)],
+    primary_pos: usize,
+    clustered: bool,
+) {
+    if let Some(ordinal) = index_range_ordinal(ranges, primary_pos) {
+        merge_index_option_override(index_overrides, stmt_index, ordinal, |ov| {
+            if clustered {
+                ov.clustered = true;
+            } else {
+                ov.nonclustered = true;
+            }
+        });
+    } else {
+        merge_inline_primary_key_override(inline_overrides, stmt_index, |ov| {
+            if clustered {
+                ov.clustered = true;
+            } else {
+                ov.nonclustered = true;
+            }
+        });
+    }
+}
+
 /// `ALTER INDEX` takes an identifier; `PRIMARY` is reserved, so TiDB reports
 /// a syntax error at that token. Validation stays on the original text; valid
 /// `[CLUSTERED|NONCLUSTERED]` suffixes are normalized on the token stream.
-fn normalize_primary_key_clustered_tokens(tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+fn normalize_primary_key_clustered_tokens(
+    tokens: Vec<TokenWithSpan>,
+) -> (
+    Vec<TokenWithSpan>,
+    IndexOptionsOverrides,
+    InlinePrimaryKeyOverrides,
+) {
     let mut out = Vec::with_capacity(tokens.len());
+    let mut index_overrides = Vec::new();
+    let mut inline_overrides = Vec::new();
+    let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     let mut i = 0usize;
     while i < tokens.len() {
-        if token_is_unquoted_word(&tokens[i].token, "PRIMARY") {
-            let key_idx = next_non_trivia_token(&tokens, i + 1);
-            if tokens
-                .get(key_idx)
-                .is_some_and(|t| token_is_unquoted_word(&t.token, "KEY"))
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            out.push(token.clone());
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if !at_statement_start {
+            out.push(token.clone());
+            i += 1;
+            continue;
+        }
+        at_statement_start = false;
+        let current_index = stmt_index;
+        stmt_index += 1;
+        let end = statement_end_token(&tokens, i);
+        let ranges = visibility_index_ranges(&tokens, i, end);
+        let mut emitted = i;
+        let mut j = i;
+        while j < end {
+            if token_is_unquoted_word(&tokens[j].token, "PRIMARY")
+                && let Some(key_idx) = next_non_trivia_token_before(&tokens, j + 1, end)
+                && token_is_unquoted_word(&tokens[key_idx].token, "KEY")
+                && let Some(after_key) = next_non_trivia_token_before(&tokens, key_idx + 1, end)
             {
-                let after_key = next_non_trivia_token(&tokens, key_idx + 1);
-                let inline_marker = tokens.get(after_key).and_then(|t| {
-                    if token_is_unquoted_word(&t.token, "NONCLUSTERED") {
-                        Some(NONCLUSTERED_MARKER)
-                    } else if token_is_unquoted_word(&t.token, "CLUSTERED") {
-                        Some(CLUSTERED_MARKER)
-                    } else {
-                        None
-                    }
-                });
-                // Column-level `a int PRIMARY KEY CLUSTERED`: no column list,
-                // so the marker rides on a column COMMENT option recovered in
-                // `lower_create_table`.
-                if let Some(marker) = inline_marker {
-                    let source = &tokens[after_key];
-                    out.extend_from_slice(&tokens[i..=key_idx]);
-                    out.push(space_token(source.span));
-                    out.push(replacement_word("COMMENT", source));
-                    out.push(space_token(source.span));
-                    out.push(TokenWithSpan {
-                        token: Token::SingleQuotedString(marker.to_string()),
-                        span: source.span,
-                    });
-                    i = after_key + 1;
-                    while matches!(tokens.get(i).map(|t| &t.token), Some(Token::Whitespace(_))) {
-                        i += 1;
-                    }
+                // Column-level `a int PRIMARY KEY CLUSTERED`: no column
+                // list, so the flag applies to the inline primary key.
+                if let Some(clustered) = clustered_keyword(&tokens[after_key].token) {
+                    record_clustered_override(
+                        &mut index_overrides,
+                        &mut inline_overrides,
+                        current_index,
+                        &ranges,
+                        j,
+                        clustered,
+                    );
+                    out.extend_from_slice(&tokens[emitted..after_key]);
+                    out.push(space_token(tokens[after_key].span));
+                    emitted = after_key + 1;
+                    j = emitted;
                     continue;
                 }
-                // TiDB allows an index name between `KEY` and the column list
-                // (`PRIMARY KEY idx_0 (a, b) NONCLUSTERED`).
+                // TiDB allows an index name between `KEY` and the column
+                // list (`PRIMARY KEY idx_0 (a, b) NONCLUSTERED`).
                 let mut open = after_key;
-                if tokens
-                    .get(open)
-                    .is_some_and(|t| matches!(t.token, Token::Word(_)))
+                if matches!(tokens.get(open).map(|t| &t.token), Some(Token::Word(_)))
+                    && let Some(next) = next_non_trivia_token_before(&tokens, open + 1, end)
                 {
-                    open = next_non_trivia_token(&tokens, open + 1);
+                    open = next;
                 }
                 if matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen))
                     && let Some(close) = matching_token_paren(&tokens, open)
+                    && close < end
+                    && let Some(after_close) = next_non_trivia_token_before(&tokens, close + 1, end)
+                    && let Some(clustered) = clustered_keyword(&tokens[after_close].token)
                 {
-                    let after_close = next_non_trivia_token(&tokens, close + 1);
-                    let marker = tokens.get(after_close).and_then(|t| {
-                        if token_is_unquoted_word(&t.token, "NONCLUSTERED") {
-                            Some(NONCLUSTERED_MARKER)
-                        } else if token_is_unquoted_word(&t.token, "CLUSTERED") {
-                            Some(CLUSTERED_MARKER)
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(marker) = marker {
-                        let first = next_non_trivia_token(&tokens, open + 1);
-                        let mut end = after_close + 1;
-                        while matches!(
-                            tokens.get(end).map(|t| &t.token),
-                            Some(Token::Whitespace(_))
-                        ) {
-                            end += 1;
-                        }
-                        if first < close
-                            && let Token::Word(word) = &tokens[first].token
-                        {
-                            let prefixed = format!("{marker}{}", word.value);
-                            out.extend_from_slice(&tokens[i..first]);
-                            out.push(TokenWithSpan {
-                                token: Token::make_word(&prefixed, word.quote_style),
-                                span: tokens[first].span,
-                            });
-                            out.extend_from_slice(&tokens[first + 1..=close]);
-                        } else {
-                            // Expression key part: still consume the keyword so
-                            // `lower_primary_key` reports the expression error.
-                            out.extend_from_slice(&tokens[i..=close]);
-                        }
-                        i = end;
-                        continue;
-                    }
+                    record_clustered_override(
+                        &mut index_overrides,
+                        &mut inline_overrides,
+                        current_index,
+                        &ranges,
+                        j,
+                        clustered,
+                    );
+                    out.extend_from_slice(&tokens[emitted..after_close]);
+                    out.push(space_token(tokens[after_close].span));
+                    emitted = after_close + 1;
+                    j = emitted;
+                    continue;
                 }
             }
+            j += 1;
         }
-        out.push(tokens[i].clone());
-        i += 1;
+        out.extend_from_slice(&tokens[emitted..end]);
+        i = end;
     }
-    out
+    (out, index_overrides, inline_overrides)
 }
 
 /// Matching `)` token index for a `(` at `open` in the token stream.
@@ -6133,6 +6226,8 @@ pub(crate) struct TidbTableOptionExtras {
     pub auto_id_cache: Option<String>,
     pub auto_random_base: Option<i64>,
     pub partial_index_predicates: Vec<(String, String)>,
+    pub index_option_overrides: IndexOptionsOverrides,
+    pub inline_primary_key_overrides: InlinePrimaryKeyOverrides,
     pub error: Option<Error>,
 }
 
@@ -6245,6 +6340,19 @@ fn item_mentions_primary_key_tokens(tokens: &[TokenWithSpan], start: usize, end:
     false
 }
 
+/// Whether an inline column definition carries a primary key before `end`,
+/// accepting the `KEY` column option synonym (`a INT KEY GLOBAL`).
+fn item_mentions_inline_primary_key_tokens(
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+) -> bool {
+    item_mentions_primary_key_tokens(tokens, start, end)
+        || tokens[start..end]
+            .iter()
+            .any(|token| token_is_unquoted_word(&token.token, "KEY"))
+}
+
 fn last_significant_token(tokens: &[TokenWithSpan]) -> Option<&TokenWithSpan> {
     tokens
         .iter()
@@ -6263,17 +6371,6 @@ fn last_significant_is_global_anchor(tokens: &[TokenWithSpan]) -> bool {
             || token_is_unquoted_word(&token.token, "CLUSTERED")
             || token_is_unquoted_word(&token.token, "NONCLUSTERED")
     })
-}
-
-fn global_index_marker_tokens(source: &TokenWithSpan) -> [TokenWithSpan; 3] {
-    [
-        replacement_word("COMMENT", source),
-        space_token(source.span),
-        TokenWithSpan {
-            token: Token::SingleQuotedString(GLOBAL_INDEX_MARKER.to_string()),
-            span: source.span,
-        },
-    ]
 }
 
 fn push_partial_index_predicate(
@@ -6357,11 +6454,14 @@ fn alter_predicate_end_token(tokens: &[TokenWithSpan], where_idx: usize, end: us
     j
 }
 
+#[allow(clippy::too_many_arguments)]
 fn normalize_create_table_item_tokens(
     sql: &str,
     tokens: &[TokenWithSpan],
     start: usize,
     end: usize,
+    stmt_index: usize,
+    item_index_ranges: &[(usize, usize)],
     out: &mut Vec<TokenWithSpan>,
     extras: &mut TidbTableOptionExtras,
 ) {
@@ -6416,7 +6516,21 @@ fn normalize_create_table_item_tokens(
         }
         if token_is_unquoted_word(&token.token, "GLOBAL") {
             if last_significant_is_global_anchor(out) {
-                out.extend(global_index_marker_tokens(token));
+                if let Some(ordinal) = index_range_ordinal(item_index_ranges, j) {
+                    merge_index_option_override(
+                        &mut extras.index_option_overrides,
+                        stmt_index,
+                        ordinal,
+                        |ov| ov.global = true,
+                    );
+                } else if item_mentions_inline_primary_key_tokens(tokens, start, j) {
+                    merge_inline_primary_key_override(
+                        &mut extras.inline_primary_key_overrides,
+                        stmt_index,
+                        |ov| ov.global = true,
+                    );
+                }
+                out.push(space_token(token.span));
             } else {
                 out.push(token.clone());
             }
@@ -6474,9 +6588,11 @@ fn normalize_create_table_statement_tokens(
     tokens: &[TokenWithSpan],
     start: usize,
     end: usize,
+    stmt_index: usize,
     out: &mut Vec<TokenWithSpan>,
     extras: &mut TidbTableOptionExtras,
 ) {
+    let index_ranges = create_table_index_item_ranges(tokens, start);
     let Some(open) = create_table_affinity_open(tokens, start) else {
         out.extend_from_slice(&tokens[start..end]);
         return;
@@ -6498,7 +6614,16 @@ fn normalize_create_table_statement_tokens(
                 }
             }
             Token::Comma if depth == 0 => {
-                normalize_create_table_item_tokens(sql, tokens, item_start, j, out, extras);
+                normalize_create_table_item_tokens(
+                    sql,
+                    tokens,
+                    item_start,
+                    j,
+                    stmt_index,
+                    &index_ranges,
+                    out,
+                    extras,
+                );
                 out.push(tokens[j].clone());
                 item_start = j + 1;
             }
@@ -6507,7 +6632,16 @@ fn normalize_create_table_statement_tokens(
         j += 1;
     }
     if item_start <= close {
-        normalize_create_table_item_tokens(sql, tokens, item_start, close, out, extras);
+        normalize_create_table_item_tokens(
+            sql,
+            tokens,
+            item_start,
+            close,
+            stmt_index,
+            &index_ranges,
+            out,
+            extras,
+        );
     }
     out.push(tokens[close].clone());
     normalize_create_table_tail_tokens(tokens, close + 1, end, out, extras);
@@ -6517,7 +6651,9 @@ fn normalize_create_index_statement_tokens(
     tokens: &[TokenWithSpan],
     start: usize,
     end: usize,
+    stmt_index: usize,
     out: &mut Vec<TokenWithSpan>,
+    extras: &mut TidbTableOptionExtras,
 ) {
     let mut j = start;
     while j < end {
@@ -6541,7 +6677,13 @@ fn normalize_create_index_statement_tokens(
         }
         if token_is_unquoted_word(&token.token, "GLOBAL") {
             if last_significant_is_global_anchor(out) {
-                out.extend(global_index_marker_tokens(token));
+                merge_index_option_override(
+                    &mut extras.index_option_overrides,
+                    stmt_index,
+                    0,
+                    |ov| ov.global = true,
+                );
+                out.push(space_token(token.span));
             } else {
                 out.push(token.clone());
             }
@@ -6558,6 +6700,7 @@ fn normalize_alter_table_statement_tokens(
     tokens: &[TokenWithSpan],
     start: usize,
     end: usize,
+    stmt_index: usize,
     out: &mut Vec<TokenWithSpan>,
     extras: &mut TidbTableOptionExtras,
 ) {
@@ -6572,6 +6715,7 @@ fn normalize_alter_table_statement_tokens(
             return;
         }
     }
+    let index_ranges = alter_table_index_spec_ranges(tokens, start, end);
     let body_start = alter_table_body_start_token(tokens, start)
         .unwrap_or_else(|| next_non_trivia_token(tokens, start + 1));
     let mut item_start = body_start;
@@ -6637,7 +6781,23 @@ fn normalize_alter_table_statement_tokens(
         }
         if token_is_unquoted_word(&token.token, "GLOBAL") {
             if last_significant_is_global_anchor(out) {
-                out.extend(global_index_marker_tokens(token));
+                if let Some(ordinal) = index_range_ordinal(&index_ranges, j) {
+                    merge_index_option_override(
+                        &mut extras.index_option_overrides,
+                        stmt_index,
+                        ordinal,
+                        |ov| ov.global = true,
+                    );
+                } else if j >= body_start
+                    && item_mentions_inline_primary_key_tokens(tokens, item_start, j)
+                {
+                    merge_inline_primary_key_override(
+                        &mut extras.inline_primary_key_overrides,
+                        stmt_index,
+                        |ov| ov.global = true,
+                    );
+                }
+                out.push(space_token(token.span));
             } else {
                 out.push(token.clone());
             }
@@ -6655,7 +6815,7 @@ fn normalize_alter_table_statement_tokens(
 ///   `AUTO_ID_CACHE`, `AUTO_RANDOM_BASE` (extracted for lowering);
 /// - partial-index `WHERE <predicate>` clauses (recorded per index name);
 /// - non-primary `CLUSTERED` / `NONCLUSTERED`, `LOCAL`, and `GLOBAL` index
-///   options (the latter smuggled through an index `COMMENT` marker).
+///   options (the latter recorded in structured index overrides).
 fn normalize_tidb_table_options_tokens(
     sql: &str,
     tokens: Vec<TokenWithSpan>,
@@ -6664,6 +6824,7 @@ fn normalize_tidb_table_options_tokens(
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0usize;
     let mut at_statement_start = true;
+    let mut stmt_index = 0usize;
     while i < tokens.len() {
         let token = &tokens[i];
         if matches!(token.token, Token::Whitespace(_)) {
@@ -6679,6 +6840,8 @@ fn normalize_tidb_table_options_tokens(
         }
         if at_statement_start {
             at_statement_start = false;
+            let current_index = stmt_index;
+            stmt_index += 1;
             if token_is_unquoted_word(&token.token, "CREATE")
                 && is_create_table_statement_tokens(&tokens, i)
             {
@@ -6688,6 +6851,7 @@ fn normalize_tidb_table_options_tokens(
                     &tokens,
                     i,
                     end,
+                    current_index,
                     &mut out,
                     &mut extras,
                 );
@@ -6698,7 +6862,14 @@ fn normalize_tidb_table_options_tokens(
                 && is_create_index_statement_tokens(&tokens, i)
             {
                 let end = statement_end_token(&tokens, i);
-                normalize_create_index_statement_tokens(&tokens, i, end, &mut out);
+                normalize_create_index_statement_tokens(
+                    &tokens,
+                    i,
+                    end,
+                    current_index,
+                    &mut out,
+                    &mut extras,
+                );
                 i = end;
                 continue;
             }
@@ -6706,7 +6877,15 @@ fn normalize_tidb_table_options_tokens(
                 && is_alter_table_statement_tokens(&tokens, i)
             {
                 let end = statement_end_token(&tokens, i);
-                normalize_alter_table_statement_tokens(sql, &tokens, i, end, &mut out, &mut extras);
+                normalize_alter_table_statement_tokens(
+                    sql,
+                    &tokens,
+                    i,
+                    end,
+                    current_index,
+                    &mut out,
+                    &mut extras,
+                );
                 if extras.error.is_some() {
                     return (out, extras);
                 }
@@ -13448,9 +13627,12 @@ pub(crate) struct ParsedStatements {
     pub lock_of_overrides: LockOfOverrides,
     /// Statement ordinals of `CREATE INDEX … TYPE HYPO` statements.
     pub create_index_hypo: Vec<usize>,
-    /// `(statement ordinal, index definition ordinal)` entries for MySQL
-    /// `INVISIBLE` indexes.
-    pub invisible_index_overrides: InvisibleIndexOverrides,
+    /// Structured index options (global, invisible, primary key clustering)
+    /// keyed by `(statement ordinal, index definition ordinal)`.
+    pub index_options_overrides: IndexOptionsOverrides,
+    /// Structured flags for inline column-level `PRIMARY KEY` definitions,
+    /// keyed by statement ordinal.
+    pub inline_primary_key_overrides: InlinePrimaryKeyOverrides,
 }
 
 pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, ParserError> {
@@ -13479,7 +13661,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let (tokens, create_checks) = normalize_create_table_checks_tokens(sql, tokens);
     let (tokens, create_affinities, mut alter_spec_overrides) =
         normalize_affinity_options_tokens(tokens);
-    let (tokens, tidb_table_options) = normalize_tidb_table_options_tokens(sql, tokens);
+    let (tokens, mut tidb_table_options) = normalize_tidb_table_options_tokens(sql, tokens);
     if let Some(err) = tidb_table_options.error {
         return Ok(ParsedStatements {
             tidb_table_error: Some(err),
@@ -13512,7 +13694,8 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let (tokens, cte_materialize_hints) = normalize_cte_materialized_tokens(tokens);
     let (tokens, explain_formats) = normalize_explain_format_tokens(tokens);
     let (tokens, drop_global_temporary) = normalize_drop_global_temporary_tokens(tokens);
-    let tokens = normalize_primary_key_clustered_tokens(tokens);
+    let (tokens, cluster_index_overrides, cluster_inline_overrides) =
+        normalize_primary_key_clustered_tokens(tokens);
     let (tokens, grants_overrides) = normalize_show_grants_tokens(tokens);
     show_overrides.extend(grants_overrides);
     show_overrides.sort_by_key(|(index, _)| *index);
@@ -13533,6 +13716,17 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let statements = Parser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()?;
+    let mut index_options_overrides = invisible_index_overrides;
+    index_options_overrides.extend(std::mem::take(
+        &mut tidb_table_options.index_option_overrides,
+    ));
+    index_options_overrides.extend(cluster_index_overrides);
+    let index_options_overrides = merge_index_option_overrides(index_options_overrides);
+    let mut inline_primary_key_overrides =
+        std::mem::take(&mut tidb_table_options.inline_primary_key_overrides);
+    inline_primary_key_overrides.extend(cluster_inline_overrides);
+    let inline_primary_key_overrides =
+        merge_inline_primary_key_overrides(inline_primary_key_overrides);
     Ok(ParsedStatements {
         statements,
         show_overrides,
@@ -13563,7 +13757,8 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         add_column_if_not_exists,
         lock_of_overrides,
         create_index_hypo,
-        invisible_index_overrides,
+        index_options_overrides,
+        inline_primary_key_overrides,
     })
 }
 
