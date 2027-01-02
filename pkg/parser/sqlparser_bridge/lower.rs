@@ -8,8 +8,9 @@ use super::dialect::{
     SHOW_GRANT_USING_MARKER, SHOW_INDEX_SCHEMA, SHOW_MARKER_SEP, SHOW_MASTER_STATUS_SCHEMA,
     SHOW_NEXT_ROW_ID_SCHEMA, SHOW_OPEN_TABLES_SCHEMA, SHOW_PRIVILEGES_SCHEMA,
     SHOW_STATS_BUCKETS_SCHEMA, SHOW_STATS_HISTOGRAMS_SCHEMA, SHOW_STATS_TOPN_SCHEMA,
-    SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, SequenceDdlExtra, cast_charset_type, dialect,
-    parse_sql_statements, rewrite_binding_ddl, rewrite_prepare_from_statements, starts_statement,
+    SHOW_TABLE_STATUS_SCHEMA, SHOW_WARNINGS_SCHEMA, SUPPORTED_CIPHERS, SequenceDdlExtra,
+    cast_charset_type, dialect, parse_sql_statements, rewrite_binding_ddl,
+    rewrite_grant_auth_suffix, rewrite_prepare_from_statements, starts_statement, valid_x509_name,
 };
 pub use super::dialect::{BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
@@ -674,7 +675,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let (rewritten, alter_parts) = extract_alter_partitions(&rewritten)?;
     // sqlparser rejects `GRANT … IDENTIFIED BY|REQUIRE …`; strip it before the
     // role/grant text splitter would consume the statement up to the grantees.
-    let (rewritten, grant_suffix_ops) = extract_grant_auth_suffix(&rewritten)?;
+    let (rewritten, grant_suffix_ops) = rewrite_grant_auth_suffix(&rewritten)?;
     // sqlparser rejects MySQL `GRANT/REVOKE role TO/FROM user` (no ON).
     let (rewritten, role_ops) = extract_role_grants(&rewritten)?;
     // sqlparser rejects MySQL `CREATE/DROP USER 'u'@'%'`.
@@ -5285,165 +5286,6 @@ fn extract_user_ddl(sql: &str) -> Result<(String, Vec<Option<Statement>>)> {
     Ok((out, ops))
 }
 
-/// One `GRANT` statement's `(IDENTIFIED BY, REQUIRE, WITH GRANT OPTION)`
-/// suffix; `None` when the statement carries no suffix.
-type GrantAuthSuffix = Option<(Option<String>, Option<RequireClause>, bool)>;
-
-/// `GRANT … IDENTIFIED BY 'pwd' | REQUIRE … | WITH GRANT OPTION` suffix that
-/// sqlparser's GRANT grammar does not take. Rewrites each privilege grant to
-/// its plain form and returns one entry per grant statement, aligned with the
-/// lowered `Statement::Grant`s (`None` when the statement has no suffix).
-fn extract_grant_auth_suffix(sql: &str) -> Result<(String, Vec<GrantAuthSuffix>)> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut ops: Vec<GrantAuthSuffix> = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "GRANT")
-            && !preceded_by_keyword(bytes, i, "SHOW")
-            && let Some(end) = statement_end(bytes, i)
-            && let Some((suffix, has_on)) = scan_grant_suffix(bytes, i, end)
-        {
-            if !has_on {
-                i = push_sql_char(&mut out, sql, i);
-                continue;
-            }
-            match suffix {
-                Some(start) => {
-                    let (auth, require, with_grant) = parse_grant_auth_suffix(bytes, start, end)?;
-                    out.push_str(sql[i..start].trim_end());
-                    if with_grant {
-                        out.push_str(" WITH GRANT OPTION");
-                    }
-                    ops.push(Some((auth, require, with_grant)));
-                }
-                None => {
-                    out.push_str(&sql[i..end]);
-                    ops.push(None);
-                }
-            }
-            i = end;
-            continue;
-        }
-        if let Some(end) = skip_comment_or_literal(bytes, i) {
-            out.push_str(&sql[i..end]);
-            i = end;
-            continue;
-        }
-        i = push_sql_char(&mut out, sql, i);
-    }
-    Ok((out, ops))
-}
-
-/// End of the current statement (the `;` at the top level, or end of input).
-fn statement_end(bytes: &[u8], from: usize) -> Option<usize> {
-    let mut i = from;
-    while i < bytes.len() {
-        if let Some(end) = skip_comment_or_literal(bytes, i) {
-            i = end;
-            continue;
-        }
-        if bytes[i] == b';' {
-            return Some(i);
-        }
-        i += 1;
-    }
-    Some(bytes.len())
-}
-
-/// For a `GRANT …` statement: whether it has an `ON` clause, and where the
-/// trailing `IDENTIFIED` / `REQUIRE` clause starts (if any). `TO` before the
-/// suffix keeps `GRANT role TO user` out.
-fn scan_grant_suffix(bytes: &[u8], from: usize, end: usize) -> Option<(Option<usize>, bool)> {
-    let mut i = from + "GRANT".len();
-    let mut has_on = false;
-    let mut after_to = false;
-    while i < end {
-        if let Some(next) = skip_comment_or_literal(bytes, i) {
-            i = next;
-            continue;
-        }
-        if keyword_at(bytes, i, "ON") {
-            has_on = true;
-        } else if keyword_at(bytes, i, "TO") {
-            after_to = true;
-        } else if after_to
-            && (keyword_at(bytes, i, "IDENTIFIED") || keyword_at(bytes, i, "REQUIRE"))
-        {
-            return Some((Some(i), has_on));
-        }
-        i += 1;
-    }
-    Some((None, has_on))
-}
-
-fn parse_grant_auth_suffix(
-    bytes: &[u8],
-    start: usize,
-    end: usize,
-) -> Result<(Option<String>, Option<RequireClause>, bool)> {
-    let mut i = start;
-    let mut auth = None;
-    let mut require = None;
-    loop {
-        i = skip_ws(bytes, i);
-        if i >= end {
-            break;
-        }
-        if keyword_at(bytes, i, "IDENTIFIED") {
-            i = skip_ws(bytes, i + "IDENTIFIED".len());
-            if !keyword_at(bytes, i, "BY") {
-                return Err(Error::unsupported("IDENTIFIED without BY"));
-            }
-            i = skip_ws(bytes, i + "BY".len());
-            if keyword_at(bytes, i, "PASSWORD") {
-                i = skip_ws(bytes, i + "PASSWORD".len());
-            }
-            let (pwd, after) = read_quoted_or_ident(bytes, i);
-            auth = Some(pwd);
-            i = skip_ws(bytes, after);
-            continue;
-        }
-        if keyword_at(bytes, i, "REQUIRE") {
-            let (clause, after) = parse_require_clause(bytes, skip_ws(bytes, i + "REQUIRE".len()))?;
-            require = Some(clause);
-            i = skip_ws(bytes, after);
-            continue;
-        }
-        break;
-    }
-    let mut with_grant = false;
-    if keyword_at(bytes, i, "WITH") {
-        let after_with = skip_ws(bytes, i + "WITH".len());
-        if keyword_at(bytes, after_with, "GRANT") {
-            let after_grant = skip_ws(bytes, after_with + "GRANT".len());
-            if keyword_at(bytes, after_grant, "OPTION") {
-                with_grant = true;
-                i = skip_ws(bytes, after_grant + "OPTION".len());
-            }
-        }
-    }
-    if i < end && bytes[i] != b';' {
-        return Err(unexpected_user_option(bytes, i));
-    }
-    Ok((auth, require, with_grant))
-}
-
-/// Whether the keyword at `i` is immediately preceded by the word `keyword`
-/// (`SHOW CREATE …` must not be mistaken for `CREATE …`).
-fn preceded_by_keyword(bytes: &[u8], i: usize, keyword: &str) -> bool {
-    let mut j = i;
-    while j > 0 && bytes[j - 1].is_ascii_whitespace() {
-        j -= 1;
-    }
-    let kw = keyword.as_bytes();
-    if j < kw.len() {
-        return false;
-    }
-    let start = j - kw.len();
-    bytes[start..j].eq_ignore_ascii_case(kw) && (start == 0 || !is_ident_byte(bytes[start - 1]))
-}
-
 /// Extract MySQL/TiDB stmts sqlparser lacks or mishandles: `DO`, `SET PASSWORD`,
 /// `SHUTDOWN`, `ALTER DATABASE … CHARSET`, leftover allowlist ops (OPTIMIZE /
 /// REPAIR / RENAME USER / BINLOG / CHANGE / ALTER INSTANCE / LOCK TABLES with
@@ -7103,49 +6945,6 @@ fn unexpected_user_option(bytes: &[u8], i: usize) -> Error {
         .count()
         .max(1);
     syntax_error_at(bytes, i, i + token_len - 1)
-}
-
-/// TLS cipher names TiDB accepts in `REQUIRE CIPHER '…'`
-/// (`pkg/util/collate` / `sql/auth` keep the same list).
-const SUPPORTED_CIPHERS: &[&str] = &[
-    "AES128-GCM-SHA256",
-    "AES256-GCM-SHA384",
-    "AES128-CBC-SHA",
-    "AES256-CBC-SHA",
-    "DES-CBC3-SHA",
-    "ECDHE-ECDSA-AES128-GCM-SHA256",
-    "ECDHE-ECDSA-AES256-GCM-SHA384",
-    "ECDHE-ECDSA-CHACHA20-POLY1305",
-    "ECDHE-RSA-AES128-GCM-SHA256",
-    "ECDHE-RSA-AES256-GCM-SHA384",
-    "ECDHE-RSA-CHACHA20-POLY1305",
-    "RC4-SHA",
-    "TLS_AES_128_GCM_SHA256",
-    "TLS_AES_256_GCM_SHA384",
-    "TLS_CHACHA20_POLY1305_SHA256",
-];
-
-/// TiDB validates an X509 name as a `/attr=value` sequence whose attribute is
-/// a known DN field and whose value holds no `=` (`invalid X509_NAME input`).
-fn valid_x509_name(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix('/') else {
-        return false;
-    };
-    for part in rest.split('/') {
-        let Some((attr, value)) = part.split_once('=') else {
-            return false;
-        };
-        if value.is_empty() || value.contains('=') {
-            return false;
-        }
-        let known = ["C", "ST", "L", "O", "OU", "CN"]
-            .iter()
-            .any(|field| attr.eq_ignore_ascii_case(field));
-        if !known {
-            return false;
-        }
-    }
-    true
 }
 
 /// `REQUIRE {NONE|SSL|X509|ISSUER '…'|SUBJECT '…'|CIPHER '…'}` (clauses may be
@@ -19858,6 +19657,55 @@ mod token_normalization_tests {
             value.datum,
             Datum::Bytes(b"CREATE BINDING FOR x USING y".to_vec())
         );
+    }
+
+    #[test]
+    fn grant_auth_suffix_rewrites_at_token_level() {
+        let stmts = parse_sql(
+            "GRANT SELECT ON db1.t TO 'u'@'%' IDENTIFIED BY 'pw' REQUIRE SSL WITH GRANT OPTION; \
+             GRANT INSERT, SHOW VIEW ON db1.t TO 'v'@'%' REQUIRE issuer '/CN=a' AND subject '/CN=b'; \
+             GRANT SELECT ON db1.t TO 'w'@'%'; \
+             GRANT r1 TO 'u'@'%'; \
+             SELECT 'GRANT'",
+        )
+        .unwrap();
+        assert_eq!(stmts.len(), 5);
+
+        let Statement::Grant(grant) = &stmts[0] else {
+            panic!("expected GRANT");
+        };
+        assert_eq!(grant.auth.as_deref(), Some("pw"));
+        assert!(grant.require.as_ref().is_some_and(|require| require.ssl));
+        assert!(grant.with_grant);
+
+        let Statement::Grant(grant) = &stmts[1] else {
+            panic!("expected GRANT");
+        };
+        assert!(grant.auth.is_none());
+        let require = grant.require.as_ref().expect("require clause");
+        assert_eq!(require.issuer.as_deref(), Some("/CN=a"));
+        assert_eq!(require.subject.as_deref(), Some("/CN=b"));
+        assert!(!grant.with_grant);
+
+        let Statement::Grant(grant) = &stmts[2] else {
+            panic!("expected GRANT");
+        };
+        assert!(grant.auth.is_none());
+        assert!(grant.require.is_none());
+        assert!(!grant.with_grant);
+
+        let Statement::GrantRole(grant_role) = &stmts[3] else {
+            panic!("expected GRANT ROLE");
+        };
+        assert_eq!(grant_role.roles[0].username, "r1");
+
+        let Statement::Select(select) = &stmts[4] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"GRANT".to_vec()));
     }
 
     #[test]

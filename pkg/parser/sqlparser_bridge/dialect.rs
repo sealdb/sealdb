@@ -16,6 +16,7 @@ use sqlparser::tokenizer::{
 
 use crate::ast::CheckDef;
 use crate::ast::ExplainFormat;
+use crate::ast::RequireClause;
 use crate::ast::ddl::SequenceOptionSet;
 use crate::ast::dml::CteMaterialize;
 use crate::ast::internal;
@@ -6353,6 +6354,376 @@ pub(crate) fn rewrite_binding_ddl(
         }
         out.push_str(&sql[last..start]);
         out.push_str("SET NAMES '__sealdb_binding__'");
+        last = end;
+    }
+    out.push_str(&sql[last..]);
+    Ok((out, extras))
+}
+
+/// TLS cipher names TiDB accepts in `REQUIRE CIPHER '…'`
+/// (`pkg/util/collate` / `sql/auth` keep the same list).
+pub(crate) const SUPPORTED_CIPHERS: &[&str] = &[
+    "AES128-GCM-SHA256",
+    "AES256-GCM-SHA384",
+    "AES128-CBC-SHA",
+    "AES256-CBC-SHA",
+    "DES-CBC3-SHA",
+    "ECDHE-ECDSA-AES128-GCM-SHA256",
+    "ECDHE-ECDSA-AES256-GCM-SHA384",
+    "ECDHE-ECDSA-CHACHA20-POLY1305",
+    "ECDHE-RSA-AES128-GCM-SHA256",
+    "ECDHE-RSA-AES256-GCM-SHA384",
+    "ECDHE-RSA-CHACHA20-POLY1305",
+    "RC4-SHA",
+    "TLS_AES_128_GCM_SHA256",
+    "TLS_AES_256_GCM_SHA384",
+    "TLS_CHACHA20_POLY1305_SHA256",
+];
+
+/// TiDB validates an X509 name as a `/attr=value` sequence whose attribute is
+/// a known DN field and whose value holds no `=` (`invalid X509_NAME input`).
+pub(crate) fn valid_x509_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('/') else {
+        return false;
+    };
+    for part in rest.split('/') {
+        let Some((attr, value)) = part.split_once('=') else {
+            return false;
+        };
+        if value.is_empty() || value.contains('=') {
+            return false;
+        }
+        let known = ["C", "ST", "L", "O", "OU", "CN"]
+            .iter()
+            .any(|field| attr.eq_ignore_ascii_case(field));
+        if !known {
+            return false;
+        }
+    }
+    true
+}
+
+/// One `GRANT` statement's `(IDENTIFIED BY, REQUIRE, WITH GRANT OPTION)`
+/// suffix; `None` when the statement carries no suffix.
+pub(crate) type GrantAuthSuffix = Option<(Option<String>, Option<RequireClause>, bool)>;
+
+fn unexpected_grant_suffix_error(sql: &str, token: &TokenWithSpan) -> Error {
+    let bytes = sql.as_bytes();
+    let start = location_byte_offset(sql, token.span.start)
+        .unwrap_or(0)
+        .min(bytes.len());
+    let token_len = bytes[start..]
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+        .count()
+        .max(1);
+    let col_index = (start + token_len - 1).min(bytes.len());
+    let near = String::from_utf8_lossy(&bytes[start..]);
+    let near = near.trim_end();
+    let line = bytes[..col_index].iter().filter(|b| **b == b'\n').count() + 1;
+    let line_start = bytes[..col_index]
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .unwrap_or(0);
+    let col = col_index - line_start + 1;
+    Error::new(
+        ERR_PARSE_ERROR,
+        format!(
+            "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line {line} column {col} near \"{near}\" "
+        ),
+    )
+}
+
+/// Value token after `IDENTIFIED BY` / `REQUIRE ISSUER|SUBJECT|CIPHER`: a
+/// quoted literal (already unescaped by the tokenizer) or an identifier.
+fn grant_quoted_or_ident_token(token: &Token) -> Option<String> {
+    match token {
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => Some(value.clone()),
+        Token::Word(word) => Some(word.value.clone()),
+        Token::Number(value, _) => Some(value.clone()),
+        _ => None,
+    }
+}
+
+fn parse_require_clause_tokens(
+    slice: &[TokenWithSpan],
+    start: usize,
+) -> Result<(RequireClause, usize), Error> {
+    let mut clause = RequireClause::default();
+    let mut i = start;
+    loop {
+        i = next_non_trivia_token(slice, i);
+        if i >= slice.len() {
+            break;
+        }
+        if binding_word_is(slice, i, "NONE") {
+            if clause.none {
+                break;
+            }
+            clause.none = true;
+            i += 1;
+            continue;
+        }
+        if binding_word_is(slice, i, "SSL") {
+            if clause.ssl {
+                break;
+            }
+            clause.ssl = true;
+            i += 1;
+            continue;
+        }
+        if binding_word_is(slice, i, "X509") {
+            if clause.x509 {
+                break;
+            }
+            clause.x509 = true;
+            i += 1;
+            continue;
+        }
+        if binding_word_is(slice, i, "AND") {
+            i += 1;
+            continue;
+        }
+        let name = if binding_word_is(slice, i, "ISSUER") {
+            Some("ISSUER")
+        } else if binding_word_is(slice, i, "SUBJECT") {
+            Some("SUBJECT")
+        } else if binding_word_is(slice, i, "CIPHER") {
+            Some("CIPHER")
+        } else {
+            None
+        };
+        let Some(name) = name else {
+            break;
+        };
+        if match name {
+            "ISSUER" => clause.issuer.is_some(),
+            "SUBJECT" => clause.subject.is_some(),
+            _ => clause.cipher.is_some(),
+        } {
+            return Err(Error::new(
+                sealdb_errno::ERR_UNKNOWN_ERROR,
+                format!("Duplicate require {name} clause"),
+            ));
+        }
+        let value_idx = next_non_trivia_token(slice, i + 1);
+        let (after, value) = match slice
+            .get(value_idx)
+            .and_then(|token| grant_quoted_or_ident_token(&token.token))
+        {
+            Some(value) => (value_idx + 1, value),
+            None => (value_idx, String::new()),
+        };
+        match name {
+            "ISSUER" => clause.issuer = Some(value),
+            "SUBJECT" => clause.subject = Some(value),
+            _ => clause.cipher = Some(value),
+        }
+        i = next_non_trivia_token(slice, after);
+    }
+    if let Some(issuer) = &clause.issuer
+        && !valid_x509_name(issuer)
+    {
+        return Err(Error::new(
+            sealdb_errno::ERR_UNKNOWN_ERROR,
+            format!("invalid X509_NAME input: {issuer}"),
+        ));
+    }
+    if let Some(subject) = &clause.subject
+        && !valid_x509_name(subject)
+    {
+        return Err(Error::new(
+            sealdb_errno::ERR_UNKNOWN_ERROR,
+            format!("invalid X509_NAME input: {subject}"),
+        ));
+    }
+    if let Some(cipher) = &clause.cipher
+        && !SUPPORTED_CIPHERS
+            .iter()
+            .any(|supported| supported.eq_ignore_ascii_case(cipher))
+    {
+        return Err(Error::new(
+            sealdb_errno::ERR_UNKNOWN_ERROR,
+            format!("Unsupported cipher suit: {cipher}"),
+        ));
+    }
+    Ok((clause, i))
+}
+
+fn parse_grant_auth_suffix_tokens(
+    sql: &str,
+    slice: &[TokenWithSpan],
+) -> Result<(Option<String>, Option<RequireClause>, bool), Error> {
+    let mut i = 0usize;
+    let mut auth = None;
+    let mut require = None;
+    loop {
+        i = next_non_trivia_token(slice, i);
+        if i >= slice.len() {
+            break;
+        }
+        if binding_word_is(slice, i, "IDENTIFIED") {
+            let by_idx = next_non_trivia_token(slice, i + 1);
+            if !binding_word_is(slice, by_idx, "BY") {
+                return Err(Error::unsupported("IDENTIFIED without BY"));
+            }
+            let mut value_idx = next_non_trivia_token(slice, by_idx + 1);
+            if binding_word_is(slice, value_idx, "PASSWORD") {
+                value_idx = next_non_trivia_token(slice, value_idx + 1);
+            }
+            match slice
+                .get(value_idx)
+                .and_then(|token| grant_quoted_or_ident_token(&token.token))
+            {
+                Some(value) => {
+                    auth = Some(value);
+                    i = value_idx + 1;
+                }
+                None => {
+                    auth = Some(String::new());
+                    i = value_idx;
+                }
+            }
+            continue;
+        }
+        if binding_word_is(slice, i, "REQUIRE") {
+            let (clause, after) = parse_require_clause_tokens(slice, i + 1)?;
+            require = Some(clause);
+            i = next_non_trivia_token(slice, after);
+            continue;
+        }
+        break;
+    }
+    let mut with_grant = false;
+    if binding_word_is(slice, i, "WITH") {
+        let grant_idx = next_non_trivia_token(slice, i + 1);
+        if binding_word_is(slice, grant_idx, "GRANT") {
+            let option_idx = next_non_trivia_token(slice, grant_idx + 1);
+            if binding_word_is(slice, option_idx, "OPTION") {
+                with_grant = true;
+                i = next_non_trivia_token(slice, option_idx + 1);
+            }
+        }
+    }
+    let leftover = next_non_trivia_token(slice, i);
+    if let Some(token) = slice.get(leftover) {
+        return Err(unexpected_grant_suffix_error(sql, token));
+    }
+    Ok((auth, require, with_grant))
+}
+
+/// `GRANT … ON … [IDENTIFIED BY 'pwd' | REQUIRE …] [WITH GRANT OPTION]`
+/// suffix that sqlparser's GRANT grammar does not take. Rewrites each
+/// privilege grant to its plain form (re-adding `WITH GRANT OPTION`) and
+/// returns one entry per privilege grant statement, aligned with the lowered
+/// `Statement::Grant`s (`None` when the statement has no extension suffix).
+pub(crate) fn rewrite_grant_auth_suffix(
+    sql: &str,
+) -> Result<(String, Vec<GrantAuthSuffix>), Error> {
+    if !sql
+        .as_bytes()
+        .windows("grant".len())
+        .any(|window| window.eq_ignore_ascii_case(b"grant"))
+    {
+        return Ok((sql.to_string(), Vec::new()));
+    }
+    let dialect = TiDBDialect::new();
+    let Ok(tokens) = Tokenizer::new(&dialect, sql)
+        .with_unescape(true)
+        .tokenize_with_location()
+    else {
+        return Ok((sql.to_string(), Vec::new()));
+    };
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut extras: Vec<GrantAuthSuffix> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "GRANT") {
+                let end = tokens[i..]
+                    .iter()
+                    .position(|t| matches!(t.token, Token::SemiColon))
+                    .map_or(tokens.len(), |rel| i + rel);
+                let slice = &tokens[i..end];
+                let mut has_on = false;
+                let mut after_to = false;
+                let mut suffix = None;
+                for (idx, tok) in slice.iter().enumerate().skip(1) {
+                    if matches!(tok.token, Token::Whitespace(_)) {
+                        continue;
+                    }
+                    if token_is_unquoted_word(&tok.token, "ON") {
+                        has_on = true;
+                    } else if token_is_unquoted_word(&tok.token, "TO") {
+                        after_to = true;
+                    } else if after_to
+                        && (token_is_unquoted_word(&tok.token, "IDENTIFIED")
+                            || token_is_unquoted_word(&tok.token, "REQUIRE"))
+                    {
+                        suffix = Some(idx);
+                        break;
+                    }
+                }
+                if has_on {
+                    match suffix {
+                        Some(suffix_idx) => {
+                            let (auth, require, with_grant) =
+                                parse_grant_auth_suffix_tokens(sql, &slice[suffix_idx..])?;
+                            let suffix_start =
+                                location_byte_offset(sql, slice[suffix_idx].span.start)
+                                    .unwrap_or(0);
+                            let bytes = sql.as_bytes();
+                            let mut start_offset = suffix_start.min(bytes.len());
+                            while start_offset > 0 && bytes[start_offset - 1].is_ascii_whitespace()
+                            {
+                                start_offset -= 1;
+                            }
+                            let end_offset = tokens
+                                .get(end)
+                                .and_then(|semi| location_byte_offset(sql, semi.span.start))
+                                .or(Some(sql.len()));
+                            if let Some(end_offset) = end_offset {
+                                let replacement = if with_grant {
+                                    " WITH GRANT OPTION".to_string()
+                                } else {
+                                    String::new()
+                                };
+                                replacements.push((start_offset, end_offset, replacement));
+                            }
+                            extras.push(Some((auth, require, with_grant)));
+                        }
+                        None => extras.push(None),
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if replacements.is_empty() {
+        return Ok((sql.to_string(), extras));
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut last = 0usize;
+    for (start, end, replacement) in replacements {
+        if start < last || end > sql.len() || start > end {
+            continue;
+        }
+        out.push_str(&sql[last..start]);
+        out.push_str(&replacement);
         last = end;
     }
     out.push_str(&sql[last..]);
