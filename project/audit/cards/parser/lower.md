@@ -649,3 +649,13 @@
   - 新增 parser 单测 `create_table_placement_normalizes_at_token_level`：覆盖引号/裸标识符/`=`/`GLOBAL TEMPORARY`、无子句、restore 去除子句、多语句槽位对齐与字符串字面量不误改。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（168 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`extract_*` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 65. 修复记录（2027-01-02，AU-025 部分：TiDB/MySQL `CREATE TABLE … CHECK (expr) [NOT] ENFORCED` token 级规范化）
+
+- **问题**：`extract_create_table_checks` 在解析前逐字节扫全文，遇到 `CREATE [GLOBAL] [TEMPORARY] TABLE` 时截取整条语句，交 `strip_checks_from_create`/`strip_checks_from_def`/`trailing_constraint`/`column_def_name`/`split_create_column_list`/`split_top_level_comma_spans` 这一整套文本扫描器按引号/括号状态机剥离列级与表级 `CHECK` 约束；每次解析复制并重写全文，且 `CHECK` 关键字匹配与逗号切分不依赖 token 边界。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_create_table_checks_tokens` token pass（位于 `CREATE TABLE PLACEMENT POLICY` 规范化之后）：按 `;` 分段识别语句起始未加引号 `CREATE [GLOBAL] [TEMPORARY] TABLE`，经 `create_table_affinity_open` 定位列定义括号并在括号深度 1 按顶层逗号切分定义；逐定义剥离 `[CONSTRAINT [name]] CHECK (expr) [NOT] ENFORCED`（表达式文本经 `token_range_source_text` 从原 SQL 反查，保留原始拼写），记录 `CheckDef { name, expr, enforced, column }`（列级约束记录列名、表级约束 `column = None`）；`CHECK`-only 表级定义整项删除，列级定义保留其余列属性 token 并重建列清单；每个 `CREATE TABLE` 语句在 `ParsedStatements.create_checks: Vec<Vec<CheckDef>>` 占一槽位；字符串、注释与引号标识符由 tokenizer 区分。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `extract_create_table_checks`、`strip_checks_from_create`、`strip_checks_from_def`、`starts_table_constraint`、`split_create_column_list`、`trailing_constraint`、`column_def_name`、`split_top_level_comma_spans` 文本扫描器与流水线调用；`parse_sql_with_context` 改从 `parsed.create_checks` 顺序消费并回填 `TableInfo.checks`。
+  - 新增 parser 单测 `create_table_checks_normalize_at_token_level`：覆盖列级匿名/表级命名 `NOT ENFORCED` 约束、`CHECK`-only 表级定义删除、多语句槽位对齐与字符串字面量内同形文本不误改。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser`（169 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`extract_*` 等）、会话态线程局部广播与 34k 行单体仍 open。

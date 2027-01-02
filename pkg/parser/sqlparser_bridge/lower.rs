@@ -12,12 +12,12 @@ use super::dialect::{
 };
 pub use super::dialect::{BINARY_ELEM_MARKER, QUALIFIED_COLUMN_SEP};
 use crate::ast::ddl::{
-    AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, CheckDef, ColumnDef,
-    ColumnDefault, ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt,
-    CreateTableStmt, CreateViewStmt, DropDatabaseStmt, DropIndexStmt, DropSequenceStmt,
-    DropTableStmt, ForeignKeyDef, GeneratedColumn, IndexDef, IndexPart, IndexUpdate, ListInEntry,
-    ListLiteral, PartitionDef, PartitionOption, PartitionType, SequenceOptionSet, TableName,
-    TruncateTableStmt, TtlInfo,
+    AlterDatabaseStmt, AlterSequenceStmt, AlterTableSpec, AlterTableStmt, ColumnDef, ColumnDefault,
+    ColumnPosition, CreateDatabaseStmt, CreateIndexStmt, CreateSequenceStmt, CreateTableStmt,
+    CreateViewStmt, DropDatabaseStmt, DropIndexStmt, DropSequenceStmt, DropTableStmt,
+    ForeignKeyDef, GeneratedColumn, IndexDef, IndexPart, IndexUpdate, ListInEntry, ListLiteral,
+    PartitionDef, PartitionOption, PartitionType, SequenceOptionSet, TableName, TruncateTableStmt,
+    TtlInfo,
 };
 use crate::ast::dml::{
     Assignment, ByItem, CommonTableExpression, CteMaterialize, DeleteStmt, InsertStmt, Join,
@@ -670,7 +670,6 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let rewritten = rewrite_update_comma_join(&rewritten, ctx)?;
     let rewritten = rewrite_admin_show_ddl(&rewritten, ctx)?;
     let (rewritten, prepares) = extract_prepare_from(&rewritten);
-    let (rewritten, create_checks) = extract_create_table_checks(&rewritten)?;
     let (rewritten, partitions) = extract_create_table_partitions(&rewritten)?;
     let (rewritten, alter_parts) = extract_alter_partitions(&rewritten)?;
     // sqlparser rejects `GRANT … IDENTIFIED BY|REQUIRE …`; strip it before the
@@ -704,6 +703,7 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     let begin_as_of = parsed.begin_as_of;
     let view_checks = parsed.view_check_options;
     let create_affinities = parsed.create_affinities;
+    let create_checks = parsed.create_checks;
     let create_placement = parsed.create_placement;
     ctx.pending_group_by_order.set(group_by_order_seen);
     ctx.pending_as_of_count.set(parsed.as_of_count);
@@ -9762,296 +9762,6 @@ fn parse_add_partition_defs(body: &str, sql: &[u8], body_abs: usize) -> Result<V
         return Err(Error::unsupported("ADD PARTITION without definitions"));
     }
     Ok(defs)
-}
-
-/// Strip `CHECK (expr) [NOT] ENFORCED` from CREATE TABLE column/table defs and
-/// record them for DDL (`TableInfo.checks`). sqlparser has no MySQL CHECK form.
-fn extract_create_table_checks(sql: &str) -> Result<(String, Vec<Vec<CheckDef>>)> {
-    let bytes = sql.as_bytes();
-    let mut out = String::new();
-    let mut all_checks = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "CREATE") {
-            let after_create = skip_ws(bytes, i + "CREATE".len());
-            let mut j = after_create;
-            if keyword_at(bytes, j, "GLOBAL") {
-                j = skip_ws(bytes, j + "GLOBAL".len());
-            }
-            if keyword_at(bytes, j, "TEMPORARY") {
-                j = skip_ws(bytes, j + "TEMPORARY".len());
-            }
-            if keyword_at(bytes, j, "TABLE") {
-                let end = stmt_end(bytes, i);
-                let stmt = &sql[i..end];
-                let (stripped, checks) = strip_checks_from_create(stmt);
-                all_checks.push(checks);
-                out.push_str(&stripped);
-                i = end;
-                continue;
-            }
-        }
-        let ch = sql[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    Ok((out, all_checks))
-}
-
-/// Keywords that start a table-level constraint inside the column list.
-fn starts_table_constraint(word: &str) -> bool {
-    [
-        "CONSTRAINT",
-        "PRIMARY",
-        "UNIQUE",
-        "KEY",
-        "INDEX",
-        "FULLTEXT",
-        "SPATIAL",
-        "FOREIGN",
-        "CHECK",
-    ]
-    .iter()
-    .any(|kw| word.eq_ignore_ascii_case(kw))
-}
-
-/// Split a CREATE TABLE statement into its column list and the text after it.
-fn split_create_column_list(stmt: &str) -> Option<(usize, usize)> {
-    let bytes = stmt.as_bytes();
-    let mut i = 0;
-    // Find the CREATE TABLE head so a leading comment cannot confuse us.
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "CREATE") {
-            let mut j = skip_ws(bytes, i + "CREATE".len());
-            if keyword_at(bytes, j, "GLOBAL") {
-                j = skip_ws(bytes, j + "GLOBAL".len());
-            }
-            if keyword_at(bytes, j, "TEMPORARY") {
-                j = skip_ws(bytes, j + "TEMPORARY".len());
-            }
-            if keyword_at(bytes, j, "TABLE") {
-                j = skip_ws(bytes, j + "TABLE".len());
-                j = skip_create_table_name(bytes, j);
-                j = skip_ws(bytes, j);
-                if j < bytes.len() && bytes[j] == b'(' {
-                    let close = matching_paren(bytes, j)?;
-                    return Some((j, close));
-                }
-                return None;
-            }
-            return None;
-        }
-        if skip_comment_or_literal(bytes, i).is_some() {
-            i += 1;
-            continue;
-        }
-        let ch = stmt[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-    }
-    None
-}
-
-/// Byte span of a trailing `CONSTRAINT [name]` in `prefix`, if any. Returns the
-/// start offset of `CONSTRAINT` and the explicit name (empty when omitted).
-fn trailing_constraint(prefix: &str) -> Option<(usize, Option<String>)> {
-    let bytes = prefix.as_bytes();
-    let mut end = bytes.len();
-    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
-    if end == 0 {
-        return None;
-    }
-    // Read the last token (an identifier, quoted or bare).
-    let (word, token_start) = {
-        let mut start = end;
-        if bytes[start - 1] == b'`' {
-            start -= 1;
-            while start > 0 && bytes[start - 1] != b'`' {
-                start -= 1;
-            }
-            start = start.saturating_sub(1);
-        } else {
-            while start > 0 && is_ident_byte(bytes[start - 1]) {
-                start -= 1;
-            }
-        }
-        let word = prefix[start..end].trim_matches('`').to_string();
-        (word, start)
-    };
-    if word.is_empty() {
-        return None;
-    }
-    if word.eq_ignore_ascii_case("CONSTRAINT") {
-        return Some((token_start, None));
-    }
-    let mut before = token_start;
-    while before > 0 && bytes[before - 1].is_ascii_whitespace() {
-        before -= 1;
-    }
-    let kw_start = before.saturating_sub("CONSTRAINT".len());
-    if before >= "CONSTRAINT".len()
-        && prefix[kw_start..before].eq_ignore_ascii_case("CONSTRAINT")
-        && (kw_start == 0 || !is_ident_byte(bytes[kw_start - 1]))
-    {
-        return Some((kw_start, Some(word)));
-    }
-    None
-}
-
-/// Strip every `[CONSTRAINT [name]] CHECK (expr) [NOT] ENFORCED` from one column
-/// definition, returning the remaining text and the constraints in order.
-fn strip_checks_from_def(def: &str) -> (String, Vec<(Option<String>, String, bool)>) {
-    let bytes = def.as_bytes();
-    let mut out = String::new();
-    let mut checks = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        if keyword_at(bytes, i, "CHECK") {
-            let after = skip_ws(bytes, i + "CHECK".len());
-            if after < bytes.len()
-                && bytes[after] == b'('
-                && let Some(close) = matching_paren(bytes, after)
-            {
-                let expr = def[after + 1..close].trim().to_string();
-                let mut j = skip_ws(bytes, close + 1);
-                let mut enforced = true;
-                if keyword_at(bytes, j, "NOT") {
-                    let after_not = skip_ws(bytes, j + "NOT".len());
-                    if keyword_at(bytes, after_not, "ENFORCED") {
-                        enforced = false;
-                        j = skip_ws(bytes, after_not + "ENFORCED".len());
-                    }
-                } else if keyword_at(bytes, j, "ENFORCED") {
-                    j = skip_ws(bytes, j + "ENFORCED".len());
-                }
-                // A preceding `CONSTRAINT [name]` belongs to this CHECK.
-                let (clause_start, name) = match trailing_constraint(&out) {
-                    Some((start, name)) => (start, name),
-                    None => (out.len(), None),
-                };
-                out.truncate(clause_start);
-                while out.ends_with([' ', '\t', '\n', '\r']) {
-                    out.pop();
-                }
-                checks.push((name, expr, enforced));
-                i = j;
-                continue;
-            }
-        }
-        let ch = def[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    (out, checks)
-}
-
-/// Leading identifier of a column definition (the column name, unqualified).
-fn column_def_name(def: &str) -> Option<String> {
-    let bytes = def.as_bytes();
-    let mut i = skip_ws(bytes, 0);
-    if i >= bytes.len() {
-        return None;
-    }
-    let (mut name, mut next) = read_ident(bytes, i);
-    i = skip_ws(bytes, next);
-    while i < bytes.len() && bytes[i] == b'.' {
-        i = skip_ws(bytes, i + 1);
-        let (part, after) = read_ident(bytes, i);
-        name = part;
-        next = after;
-        i = skip_ws(bytes, next);
-    }
-    let _ = next;
-    if name.is_empty() { None } else { Some(name) }
-}
-
-/// Byte spans of the top-level comma-separated items (commas excluded).
-fn split_top_level_comma_spans(text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
-    let mut spans = Vec::new();
-    let mut start = 0usize;
-    let mut depth = 0usize;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' | b'`' => {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                spans.push((start, i));
-                start = i + 1;
-            }
-            _ => {}
-        }
-        let ch = text[i..].chars().next().unwrap();
-        i += ch.len_utf8();
-    }
-    spans.push((start, text.len()));
-    spans
-}
-
-fn strip_checks_from_create(stmt: &str) -> (String, Vec<CheckDef>) {
-    let Some((open, close)) = split_create_column_list(stmt) else {
-        return (stmt.to_string(), Vec::new());
-    };
-    let inner = &stmt[open + 1..close];
-    let spans = split_top_level_comma_spans(inner);
-    let mut kept: Vec<String> = Vec::new();
-    let mut checks = Vec::new();
-    for (start, end) in spans.iter().copied() {
-        let def = &inner[start..end];
-        if def.trim().is_empty() {
-            continue;
-        }
-        let first = def
-            .trim_start()
-            .split(|c: char| c.is_whitespace() || c == '(')
-            .next()
-            .unwrap_or_default()
-            .trim_matches('`')
-            .to_string();
-        let (remaining, def_checks) = strip_checks_from_def(def);
-        let column = if starts_table_constraint(&first) {
-            None
-        } else {
-            column_def_name(remaining.trim())
-        };
-        for (name, expr, enforced) in def_checks {
-            checks.push(CheckDef {
-                name: name.filter(|n| !n.is_empty()),
-                expr,
-                enforced,
-                column: column.clone(),
-            });
-        }
-        // A table-level `CHECK`-only definition disappears entirely; keep the
-        // surrounding whitespace otherwise so error positions stay intact.
-        if !remaining.trim().is_empty() {
-            kept.push(remaining);
-        }
-    }
-    if checks.is_empty() && kept.len() == spans.len() {
-        return (stmt.to_string(), checks);
-    }
-    let new_inner = kept.join(",");
-    let new_stmt = format!("{}{}{}", &stmt[..open + 1], new_inner, &stmt[close..]);
-    (new_stmt, checks)
 }
 
 /// Rewritten SQL plus the `TTL` option extracted from each CREATE TABLE.
@@ -20869,6 +20579,56 @@ mod token_normalization_tests {
             value.datum,
             Datum::Bytes(b"CREATE TABLE t (a INT) PLACEMENT POLICY p".to_vec())
         );
+    }
+
+    #[test]
+    fn create_table_checks_normalize_at_token_level() {
+        let checks = |sql: &str| {
+            let stmts = parse_sql(sql).unwrap();
+            let Statement::CreateTable(create) = &stmts[0] else {
+                panic!("expected CREATE TABLE");
+            };
+            create.checks.clone()
+        };
+
+        let defs = checks(
+            "CREATE TABLE t (a INT CHECK (a > 0), b INT, CONSTRAINT chk_b CHECK (b < 10) NOT ENFORCED)",
+        );
+        assert_eq!(defs.len(), 2);
+        assert_eq!(defs[0].name, None);
+        assert_eq!(defs[0].expr, "a > 0");
+        assert!(defs[0].enforced);
+        assert_eq!(defs[0].column.as_deref(), Some("a"));
+        assert_eq!(defs[1].name.as_deref(), Some("chk_b"));
+        assert_eq!(defs[1].expr, "b < 10");
+        assert!(!defs[1].enforced);
+        assert_eq!(defs[1].column, None);
+
+        // A table-level CHECK-only definition is dropped from the column list
+        // but still captured; multiple statements pair with their own table.
+        let stmts =
+            parse_sql("CREATE TABLE first (a INT, CHECK (a > 0)); CREATE TABLE second (b INT)")
+                .unwrap();
+        let Statement::CreateTable(first) = &stmts[0] else {
+            panic!("expected CREATE TABLE");
+        };
+        let Statement::CreateTable(second) = &stmts[1] else {
+            panic!("expected CREATE TABLE");
+        };
+        assert_eq!(first.checks.len(), 1);
+        assert_eq!(first.checks[0].expr, "a > 0");
+        assert_eq!(first.checks[0].column, None);
+        assert!(second.checks.is_empty());
+
+        // A string literal holding CHECK syntax is not rewritten.
+        let stmts = parse_sql("SELECT 'CHECK (a > 0)'").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let ExprNode::Value(value) = &select.fields[0].expr else {
+            panic!("expected value");
+        };
+        assert_eq!(value.datum, Datum::Bytes(b"CHECK (a > 0)".to_vec()));
     }
 
     #[test]

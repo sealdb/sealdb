@@ -14,6 +14,7 @@ use sqlparser::tokenizer::{
     Location, Span, Token, TokenWithSpan, Tokenizer, TokenizerError, Whitespace,
 };
 
+use crate::ast::CheckDef;
 use crate::ast::ExplainFormat;
 use crate::ast::dml::CteMaterialize;
 use crate::ast::internal;
@@ -5610,6 +5611,323 @@ fn normalize_create_table_placement_tokens(
     (out, policies)
 }
 
+/// Keywords that start a table-level constraint inside the column list.
+fn starts_table_constraint_word(word: &str) -> bool {
+    [
+        "CONSTRAINT",
+        "PRIMARY",
+        "UNIQUE",
+        "KEY",
+        "INDEX",
+        "FULLTEXT",
+        "SPATIAL",
+        "FOREIGN",
+        "CHECK",
+    ]
+    .iter()
+    .any(|kw| word.eq_ignore_ascii_case(kw))
+}
+
+/// Identifier value for a token that can name a column or CHECK constraint.
+fn check_name_token_value(token: &Token) -> Option<String> {
+    match token {
+        Token::Word(word) => Some(word.value.clone()),
+        Token::SingleQuotedString(value) | Token::DoubleQuotedString(value) => Some(value.clone()),
+        Token::Number(value, _) if !value.is_empty() => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// Remove a trailing `CONSTRAINT [name]` from a column definition's kept
+/// tokens, matching the old text scanner's `trailing_constraint` rules.
+fn strip_trailing_check_constraint(kept: &mut Vec<TokenWithSpan>) -> Option<String> {
+    let mut end = kept.len();
+    while end > 0 && token_is_plain_space(&kept[end - 1].token) {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    if token_is_unquoted_word(&kept[end - 1].token, "CONSTRAINT") {
+        kept.truncate(end - 1);
+        return None;
+    }
+    let name = check_name_token_value(&kept[end - 1].token)?;
+    let mut before = end - 1;
+    while before > 0 && token_is_plain_space(&kept[before - 1].token) {
+        before -= 1;
+    }
+    if before > 0 && token_is_unquoted_word(&kept[before - 1].token, "CONSTRAINT") {
+        kept.truncate(before - 1);
+        return Some(name);
+    }
+    None
+}
+
+/// A CHECK constraint extracted from a definition: constraint name, expression
+/// text and whether it is `ENFORCED`.
+type ExtractedCheck = (Option<String>, String, bool);
+
+/// Strip every `[CONSTRAINT [name]] CHECK (expr) [NOT] ENFORCED` from one
+/// column definition's tokens, returning the remaining tokens and the
+/// constraints in order.
+fn strip_checks_from_def_tokens(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    def_start: usize,
+    def_end: usize,
+) -> (Vec<TokenWithSpan>, Vec<ExtractedCheck>) {
+    let mut kept = Vec::new();
+    let mut checks = Vec::new();
+    let mut i = def_start;
+    while i < def_end {
+        if token_is_unquoted_word(&tokens[i].token, "CHECK") {
+            let open = next_non_trivia_token(tokens, i + 1);
+            if open < def_end
+                && matches!(tokens.get(open).map(|t| &t.token), Some(Token::LParen))
+                && let Some(close) = matching_token_paren(tokens, open)
+                && close < def_end
+            {
+                let expr =
+                    token_range_source_text(sql, tokens, open + 1, close).unwrap_or_default();
+                let mut enforced = true;
+                let mut end_idx = close + 1;
+                while end_idx < def_end && token_is_plain_space(&tokens[end_idx].token) {
+                    end_idx += 1;
+                }
+                let after = next_non_trivia_token(tokens, end_idx);
+                if tokens
+                    .get(after)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "NOT"))
+                {
+                    let after_not = next_non_trivia_token(tokens, after + 1);
+                    if tokens
+                        .get(after_not)
+                        .is_some_and(|t| token_is_unquoted_word(&t.token, "ENFORCED"))
+                    {
+                        enforced = false;
+                        end_idx = after_not + 1;
+                    }
+                } else if tokens
+                    .get(after)
+                    .is_some_and(|t| token_is_unquoted_word(&t.token, "ENFORCED"))
+                {
+                    end_idx = after + 1;
+                }
+                while end_idx < def_end && token_is_plain_space(&tokens[end_idx].token) {
+                    end_idx += 1;
+                }
+                let name = strip_trailing_check_constraint(&mut kept);
+                while kept.last().is_some_and(|t| token_is_plain_space(&t.token)) {
+                    kept.pop();
+                }
+                checks.push((name, expr, enforced));
+                i = end_idx;
+                continue;
+            }
+        }
+        kept.push(tokens[i].clone());
+        i += 1;
+    }
+    (kept, checks)
+}
+
+/// Leading identifier of a column definition (the column name, unqualified),
+/// reading dotted chains like the old byte scanner.
+fn column_def_name_tokens(tokens: &[TokenWithSpan]) -> Option<String> {
+    let first = next_non_trivia_token(tokens, 0);
+    let mut name = check_name_token_value(&tokens.get(first)?.token)?;
+    let mut i = first + 1;
+    loop {
+        let dot = next_non_trivia_token(tokens, i);
+        if !matches!(tokens.get(dot).map(|t| &t.token), Some(Token::Period)) {
+            break;
+        }
+        let next = next_non_trivia_token(tokens, dot + 1);
+        name = check_name_token_value(&tokens.get(next)?.token)?;
+        i = next + 1;
+    }
+    (!name.is_empty()).then_some(name)
+}
+
+/// Strip MySQL/TiDB `CHECK (expr) [NOT] ENFORCED` definitions from a CREATE
+/// TABLE column list on the token stream. Returns the parsed constraints plus
+/// the rebuilt inner column-list tokens when a rebuild is needed.
+fn normalize_create_table_checks_inner(
+    sql: &str,
+    tokens: &[TokenWithSpan],
+    open: usize,
+    close: usize,
+) -> (Vec<CheckDef>, Option<Vec<TokenWithSpan>>) {
+    let inner_start = open + 1;
+    let inner_end = close;
+    let mut defs: Vec<(usize, usize)> = Vec::new();
+    let mut commas: Vec<TokenWithSpan> = Vec::new();
+    let mut depth = 0i32;
+    let mut start = inner_start;
+    for (idx, token) in tokens
+        .iter()
+        .enumerate()
+        .take(inner_end)
+        .skip(inner_start)
+    {
+        match &token.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth -= 1,
+            Token::Comma if depth == 0 => {
+                defs.push((start, idx));
+                commas.push(token.clone());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    defs.push((start, inner_end));
+
+    let mut checks = Vec::new();
+    let mut kept_defs: Vec<Vec<TokenWithSpan>> = Vec::new();
+    let total_defs = defs.len();
+    for (def_start, def_end) in defs {
+        if !tokens[def_start..def_end]
+            .iter()
+            .any(|t| !token_is_plain_space(&t.token))
+        {
+            continue;
+        }
+        let first_word = tokens[def_start..def_end]
+            .iter()
+            .find(|t| !matches!(t.token, Token::Whitespace(_)))
+            .and_then(|t| match &t.token {
+                Token::Word(word) => Some(word.value.clone()),
+                _ => None,
+            });
+        let (kept, def_checks) = strip_checks_from_def_tokens(sql, tokens, def_start, def_end);
+        if !def_checks.is_empty() {
+            let column = if first_word
+                .as_deref()
+                .is_some_and(starts_table_constraint_word)
+            {
+                None
+            } else {
+                column_def_name_tokens(&kept)
+            };
+            for (name, expr, enforced) in def_checks {
+                checks.push(CheckDef {
+                    name: name.filter(|n| !n.is_empty()),
+                    expr,
+                    enforced,
+                    column: column.clone(),
+                });
+            }
+        }
+        if kept.iter().any(|t| !token_is_plain_space(&t.token)) {
+            kept_defs.push(kept);
+        }
+    }
+
+    if checks.is_empty() && kept_defs.len() == total_defs {
+        return (checks, None);
+    }
+    let mut new_inner = Vec::new();
+    for (idx, def) in kept_defs.into_iter().enumerate() {
+        if idx > 0 {
+            let span = commas
+                .get(idx - 1)
+                .map_or(tokens[open].span, |comma| comma.span);
+            new_inner.push(TokenWithSpan {
+                token: Token::Comma,
+                span,
+            });
+        }
+        new_inner.extend(def);
+    }
+    (checks, Some(new_inner))
+}
+
+/// Recognize a statement-initial `CREATE [GLOBAL] [TEMPORARY] TABLE`.
+fn is_create_table_statement_tokens(tokens: &[TokenWithSpan], create: usize) -> bool {
+    let mut i = next_non_trivia_token(tokens, create + 1);
+    if tokens
+        .get(i)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "GLOBAL"))
+    {
+        i = next_non_trivia_token(tokens, i + 1);
+    }
+    if tokens
+        .get(i)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "TEMPORARY"))
+    {
+        i = next_non_trivia_token(tokens, i + 1);
+    }
+    tokens
+        .get(i)
+        .is_some_and(|t| token_is_unquoted_word(&t.token, "TABLE"))
+}
+
+/// Strip MySQL/TiDB `CHECK (expr) [NOT] ENFORCED` constraints from CREATE
+/// TABLE definitions on the token stream, recording them per CREATE TABLE for
+/// lowering (`TableInfo.checks`). sqlparser has no MySQL CHECK form.
+fn normalize_create_table_checks_tokens(
+    sql: &str,
+    tokens: Vec<TokenWithSpan>,
+) -> (Vec<TokenWithSpan>, Vec<Vec<CheckDef>>) {
+    let mut replacements: Vec<(usize, usize, Vec<TokenWithSpan>)> = Vec::new();
+    let mut create_checks: Vec<Vec<CheckDef>> = Vec::new();
+    let mut i = 0usize;
+    let mut at_statement_start = true;
+    while i < tokens.len() {
+        let token = &tokens[i];
+        if matches!(token.token, Token::Whitespace(_)) {
+            i += 1;
+            continue;
+        }
+        if matches!(token.token, Token::SemiColon) {
+            at_statement_start = true;
+            i += 1;
+            continue;
+        }
+        if at_statement_start {
+            at_statement_start = false;
+            if token_is_unquoted_word(&token.token, "CREATE")
+                && is_create_table_statement_tokens(&tokens, i)
+            {
+                let mut checks = Vec::new();
+                if let Some(open) = create_table_affinity_open(&tokens, i)
+                    && let Some(close) = matching_token_paren(&tokens, open)
+                {
+                    let (inner_checks, new_inner) =
+                        normalize_create_table_checks_inner(sql, &tokens, open, close);
+                    checks = inner_checks;
+                    if let Some(new_inner) = new_inner {
+                        replacements.push((open + 1, close, new_inner));
+                    }
+                }
+                create_checks.push(checks);
+            }
+        }
+        i += 1;
+    }
+    if replacements.is_empty() {
+        return (tokens, create_checks);
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut replacements = replacements.into_iter().peekable();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let Some(&(start, _, _)) = replacements.peek()
+            && start == i
+        {
+            let (_, end, inner) = replacements.next().expect("peeked replacement");
+            out.extend(inner);
+            i = end;
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    (out, create_checks)
+}
+
 /// Parse SQL with the TiDB dialect after normalizing type aliases and
 /// token-level syntax extensions on the token stream.
 /// Output of the tokenized parse pass: the sqlparser statements plus the
@@ -5625,6 +5943,7 @@ pub(crate) struct ParsedStatements {
     pub begin_as_of: Vec<Option<String>>,
     pub view_check_options: Vec<Option<String>>,
     pub create_affinities: Vec<Option<String>>,
+    pub create_checks: Vec<Vec<CheckDef>>,
     pub create_placement: Vec<Option<String>>,
 }
 
@@ -5636,6 +5955,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
     let tokens = expand_tidb_comment_hints_tokens(&dialect, tokens)?;
     let tokens = normalize_numeric_prefixed_identifiers_tokens(&dialect, tokens);
     let (tokens, create_placement) = normalize_create_table_placement_tokens(tokens);
+    let (tokens, create_checks) = normalize_create_table_checks_tokens(sql, tokens);
     let (tokens, create_affinities) = normalize_affinity_options_tokens(tokens);
     let tokens = normalize_type_alias_tokens(tokens);
     let tokens = strip_delete_star_targets_tokens(tokens);
@@ -5687,6 +6007,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         begin_as_of,
         view_check_options,
         create_affinities,
+        create_checks,
         create_placement,
     })
 }
