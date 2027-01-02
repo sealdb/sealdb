@@ -652,15 +652,12 @@ pub fn parse_sql_with_context(sql: &str, ctx: &ParseContext) -> Result<Vec<State
     validate_create_table_clustered_suffix(sql)?;
     validate_alter_index_primary(sql)?;
     reject_dot_numeric_alias_trailing(sql)?;
-    // MySQL/TiDB allow identifiers that begin with digits (`1e`, `99e`);
-    // sqlparser mis-tokenizes a trailing `e` as the start of an exponent. Quote
-    // such tokens as identifiers before parsing.
-    let rewritten = rewrite_numeric_prefixed_identifiers(sql);
+    // MySQL/TiDB identifiers that begin with digits (`1e`, `99e`, `123abc`,
+    // `.78$123`) are normalized on the token stream in `dialect.rs`.
     // TiDB `/*T![clustered_index] … */`, `/*T![global_index] … */` and
-    // `/*T![auto_rand] … */` comments are expanded on the token stream in
-    // `dialect.rs` (MySQL `/*!NNNNN … */` version comments are expanded by the
-    // MySQL-dialect tokenizer itself).
-    let rewritten = rewrite_tidb_affinity_comment(&rewritten);
+    // `/*T![auto_rand] … */` comments are expanded there as well (MySQL
+    // `/*!NNNNN … */` version comments are expanded by the tokenizer itself).
+    let rewritten = rewrite_tidb_affinity_comment(sql);
     // Validate temporal function fractional precision arguments on the
     // original text so the TiDB parse-error column matches.
     validate_temporal_precision_calls(&rewritten)?;
@@ -5192,217 +5189,6 @@ fn reject_dot_numeric_alias_trailing(sql: &str) -> Result<()> {
         i += 1;
     }
     Ok(())
-}
-
-fn rewrite_numeric_prefixed_identifiers(sql: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Copy string literals verbatim.
-        if b == b'\'' || b == b'"' {
-            let start = i;
-            let quote = b;
-            i += 1;
-            while i < bytes.len() {
-                let c = bytes[i];
-                i += 1;
-                if c == b'\\' && quote == b'\'' && i < bytes.len() {
-                    i += 1;
-                } else if c == quote {
-                    if i < bytes.len() && bytes[i] == quote {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        // Copy backtick-quoted identifiers verbatim.
-        if b == b'`' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                let c = bytes[i];
-                i += 1;
-                if c == b'`' {
-                    if i < bytes.len() && bytes[i] == b'`' {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        // Copy line comments verbatim.
-        if (b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-') || b == b'#' {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        // Copy block comments verbatim.
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i < bytes.len() {
-                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&sql[start..i]);
-            continue;
-        }
-        // `.78$123`: sqlparser's numeric-prefix tokenizer would fold the `$123`
-        // alias into a single Word token; keep the number and separate the alias.
-        if b == b'.' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
-            let at_boundary = prev.is_none_or(|p| {
-                !(p.is_ascii_alphanumeric() || p == b'_' || p == b'$' || p == b'.')
-            });
-            if at_boundary {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j < bytes.len()
-                    && (bytes[j] == b'$' || bytes[j] == b'_' || bytes[j].is_ascii_alphabetic())
-                {
-                    let is_exp = if bytes[j] == b'e' || bytes[j] == b'E' {
-                        let mut m = j + 1;
-                        if m < bytes.len() && (bytes[m] == b'+' || bytes[m] == b'-') {
-                            m += 1;
-                        }
-                        m < bytes.len() && bytes[m].is_ascii_digit()
-                    } else {
-                        false
-                    };
-                    if !is_exp {
-                        let mut end = j;
-                        while end < bytes.len()
-                            && (bytes[end].is_ascii_alphanumeric()
-                                || bytes[end] == b'_'
-                                || bytes[end] == b'$')
-                        {
-                            end += 1;
-                        }
-                        out.push_str(&sql[i..j]);
-                        out.push(' ');
-                        out.push_str(&sql[j..end]);
-                        i = end;
-                        continue;
-                    }
-                }
-            }
-        }
-        if b.is_ascii_digit() {
-            let prev = if i == 0 { None } else { Some(bytes[i - 1]) };
-            // `t.1e`: a table-qualified column name may start with digits. Only
-            // a dot preceded by an identifier (not by a digit, as in `1.2e3`)
-            // makes the following token an identifier rather than a number.
-            let qualified_after_dot = prev == Some(b'.')
-                && i >= 2
-                && (bytes[i - 2].is_ascii_alphabetic()
-                    || bytes[i - 2] == b'_'
-                    || bytes[i - 2] == b'`');
-            if qualified_after_dot {
-                let mut j = i;
-                while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$')
-                {
-                    j += 1;
-                }
-                let tok = &sql[i..j];
-                out.push('`');
-                out.push_str(tok);
-                out.push('`');
-                i = j;
-                continue;
-            }
-            let at_boundary = prev.is_none_or(|p| {
-                !(p.is_ascii_alphanumeric() || p == b'_' || p == b'$' || p == b'.')
-            });
-            if at_boundary {
-                let start = i;
-                let mut j = i;
-                while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$')
-                {
-                    j += 1;
-                }
-                let tok = &sql[start..j];
-                let has_alpha = tok
-                    .bytes()
-                    .any(|c| c.is_ascii_alphabetic() || c == b'_' || c == b'$');
-                if has_alpha {
-                    let is_hex_bin = (tok.starts_with("0x") || tok.starts_with("0X"))
-                        && tok[2..].bytes().all(|c| c.is_ascii_hexdigit() || c == b'_');
-                    let is_bin = (tok.starts_with("0b") || tok.starts_with("0B"))
-                        && tok[2..]
-                            .bytes()
-                            .all(|c| c == b'0' || c == b'1' || c == b'_');
-                    let is_exp = {
-                        let digits_end = tok.bytes().take_while(|c| c.is_ascii_digit()).count();
-                        let rest = &tok[digits_end..];
-                        if rest.starts_with('e') || rest.starts_with('E') {
-                            let mut k = 1;
-                            let rb = rest.as_bytes();
-                            if k < rb.len() && (rb[k] == b'+' || rb[k] == b'-') {
-                                k += 1;
-                            }
-                            k < rb.len() && rb[k..].iter().all(|c| c.is_ascii_digit() || *c == b'_')
-                        } else {
-                            false
-                        }
-                    };
-                    let is_trailing_exp_sign = {
-                        let digits_end = tok.bytes().take_while(|c| c.is_ascii_digit()).count();
-                        let rest = &tok[digits_end..];
-                        (rest == "e" || rest == "E")
-                            && j + 1 < bytes.len()
-                            && (bytes[j] == b'+' || bytes[j] == b'-')
-                            && bytes[j + 1].is_ascii_digit()
-                    };
-                    // A digit-led word followed by `(` is a function call in
-                    // TiDB; leave it unquoted so sqlparser splits it and
-                    // `tidb_parse_error` can report TiDB's error position.
-                    let followed_by_paren = {
-                        let mut k = j;
-                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
-                            k += 1;
-                        }
-                        k < bytes.len() && bytes[k] == b'('
-                    };
-                    if !(is_hex_bin || is_bin || is_exp || is_trailing_exp_sign)
-                        && !followed_by_paren
-                    {
-                        out.push('`');
-                        out.push_str(tok);
-                        out.push('`');
-                        i = j;
-                        continue;
-                    }
-                }
-                out.push_str(tok);
-                i = j;
-                continue;
-            }
-        }
-        // Copy one UTF-8 character.
-        let ch_len = sql[i..].chars().next().map_or(1, |c| c.len_utf8());
-        out.push_str(&sql[i..i + ch_len]);
-        i += ch_len;
-    }
-    out
 }
 
 /// MySQL `UPDATE t1, (SELECT ...) t2 SET ...` — sqlparser only accepts a single
@@ -21640,6 +21426,49 @@ mod token_normalization_tests {
             assert!(!e.to_string().contains("joined table"), "{e}");
         }
         parse_sql("select 'from (t)'").unwrap();
+    }
+
+    #[test]
+    fn numeric_prefixed_identifiers_normalize_at_token_level() {
+        // Digit-led identifiers that the numeric-prefix tokenizer splits.
+        let stmts = parse_sql("SELECT 1e, 99e, 123abc FROM t").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        let names: Vec<String> = select
+            .fields
+            .iter()
+            .map(|field| match &field.expr {
+                ExprNode::Column(column) => column.name.clone(),
+                other => panic!("expected column ref, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(names, ["1e", "99e", "123abc"]);
+
+        // `1e` / `99e` next to `+` still parse as identifiers and expressions.
+        let stmts = parse_sql("SELECT 99e+r10 FROM t").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert!(matches!(select.fields[0].expr, ExprNode::Binary(_)));
+
+        // `.78$123` splits back into a decimal literal and its alias.
+        let stmts = parse_sql("SELECT .78$123").unwrap();
+        let Statement::Select(select) = &stmts[0] else {
+            panic!("expected SELECT");
+        };
+        assert_eq!(select.fields.len(), 1);
+        assert!(matches!(select.fields[0].expr, ExprNode::Value(_)));
+        assert_eq!(select.fields[0].as_name.as_deref(), Some("$123"));
+
+        // Qualified digit-led column names (`t.1e`) are quoted; the invalid
+        // `.78$421+1` form is still rejected with 1064.
+        assert!(parse_sql("SELECT t.1e FROM t").is_ok());
+        let err = parse_sql("SELECT .78$421+1").unwrap_err();
+        assert_eq!(err.code, ERR_PARSE_ERROR);
+
+        // Real numbers, hex/binary literals and exponents are untouched.
+        assert!(parse_sql("SELECT 1e+1, 0x1f, 0b101, .5e10").is_ok());
     }
 
     #[test]

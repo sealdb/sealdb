@@ -10,7 +10,9 @@ use sqlparser::ast::{
 use sqlparser::dialect::{Dialect, MySqlDialect, Precedence};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, TokenizerError, Whitespace};
+use sqlparser::tokenizer::{
+    Location, Span, Token, TokenWithSpan, Tokenizer, TokenizerError, Whitespace,
+};
 
 use crate::ast::ExplainFormat;
 use crate::ast::dml::CteMaterialize;
@@ -3394,6 +3396,323 @@ fn expand_tidb_comment_hints_tokens(
     Ok(out)
 }
 
+fn is_numeric_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$'
+}
+
+/// Whether a `Token::HexStringLiteral` was written as `0x...` (rather than
+/// the `X'...'` spelling), recovered from the token width.
+fn hex_literal_0x_value(token: &TokenWithSpan) -> Option<&str> {
+    let Token::HexStringLiteral(value) = &token.token else {
+        return None;
+    };
+    if token.span.start.line != token.span.end.line {
+        return None;
+    }
+    let width = token.span.end.column.checked_sub(token.span.start.column)?;
+    (width == value.len() as u64 + 2).then_some(value.as_str())
+}
+
+/// Whether the immediately preceding source token ends with a character that
+/// keeps a following `1` / `.` from starting a new identifier.
+fn token_ends_numeric_ident_or_dot(token: &TokenWithSpan) -> bool {
+    match &token.token {
+        Token::Word(word) => {
+            word.quote_style.is_none()
+                && word
+                    .value
+                    .as_bytes()
+                    .last()
+                    .is_some_and(|b| is_numeric_ident_byte(*b) || *b == b'.')
+        }
+        Token::Number(value, _) => value
+            .as_bytes()
+            .last()
+            .is_some_and(|b| is_numeric_ident_byte(*b) || *b == b'.'),
+        Token::Period => true,
+        Token::HexStringLiteral(_) => hex_literal_0x_value(token).is_some(),
+        _ => false,
+    }
+}
+
+/// Mirrors the old text scanner's `i >= 2 && bytes[i - 2] is [A-Za-z_`]` check
+/// for a digit-led identifier directly after `t.`.
+fn qualified_after_dot(tokens: &[TokenWithSpan], index: usize) -> bool {
+    if index < 2 || !matches!(tokens[index - 1].token, Token::Period) {
+        return false;
+    }
+    match &tokens[index - 2].token {
+        Token::Word(word) => {
+            word.quote_style.is_some()
+                || word
+                    .value
+                    .as_bytes()
+                    .last()
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+        }
+        _ => false,
+    }
+}
+
+fn followed_by_sign_and_digit(tokens: &[TokenWithSpan], index: usize) -> bool {
+    matches!(
+        tokens.get(index).map(|token| &token.token),
+        Some(Token::Plus | Token::Minus)
+    ) && matches!(
+        tokens.get(index + 1).map(|token| &token.token),
+        Some(Token::Number(value, _))
+            if value
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_digit())
+    )
+}
+
+fn followed_by_paren_after_spaces(tokens: &[TokenWithSpan], mut index: usize) -> bool {
+    while tokens
+        .get(index)
+        .is_some_and(|token| token_is_plain_space(&token.token))
+    {
+        index += 1;
+    }
+    matches!(
+        tokens.get(index).map(|token| &token.token),
+        Some(Token::LParen)
+    )
+}
+
+/// MySQL/TiDB identifiers may start with digits (`1e`, `99e`, `123abc`,
+/// `1_000`) and decimals may carry a `$name` alias (`.78$123`). sqlparser's
+/// numeric-prefix tokenizer splits some of them (`1e` → `Number("1")`,
+/// `Word("e")`; `1e5x` → `Number("1e5")`, `Word("x")`; `0x1g` →
+/// `HexStringLiteral("1")`, `Word("g")`) and folds others into a single
+/// `Word` (`.78$123`). Normalize those sequences on the token stream: quote
+/// digit-led identifiers, split `.78$123` back into the number and alias, and
+/// keep real numbers, hex/binary literals, exponents, and digit-led function
+/// calls untouched.
+fn normalize_numeric_prefixed_identifiers_tokens(
+    dialect: &TiDBDialect,
+    tokens: Vec<TokenWithSpan>,
+) -> Vec<TokenWithSpan> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        // `.78$123` was folded into one Word; split the numeric literal from
+        // its implicit alias.
+        if let Token::Word(word) = &tokens[i].token
+            && word.quote_style.is_none()
+            && word.value.as_bytes().first() == Some(&b'.')
+            && word
+                .value
+                .as_bytes()
+                .get(1)
+                .is_some_and(|b| b.is_ascii_digit())
+            && (i == 0 || !token_ends_numeric_ident_or_dot(&tokens[i - 1]))
+        {
+            let value = word.value.clone();
+            let bytes = value.as_bytes();
+            let mut digits_end = 1;
+            while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
+                digits_end += 1;
+            }
+            if digits_end < bytes.len() && is_numeric_ident_byte(bytes[digits_end]) {
+                let is_exp = if bytes[digits_end] == b'e' || bytes[digits_end] == b'E' {
+                    let mut m = digits_end + 1;
+                    if m < bytes.len() && (bytes[m] == b'+' || bytes[m] == b'-') {
+                        m += 1;
+                    }
+                    m < bytes.len() && bytes[m].is_ascii_digit()
+                } else {
+                    false
+                };
+                if !is_exp {
+                    let span = tokens[i].span;
+                    let number_text = &value[..digits_end];
+                    let rest_text = &value[digits_end..];
+                    let split_loc =
+                        Location::new(span.start.line, span.start.column + digits_end as u64);
+                    out.push(TokenWithSpan {
+                        token: Token::Number(number_text.to_string(), false),
+                        span: Span {
+                            start: span.start,
+                            end: split_loc,
+                        },
+                    });
+                    out.push(TokenWithSpan {
+                        token: Token::make_word(rest_text, None),
+                        span: Span {
+                            start: split_loc,
+                            end: span.end,
+                        },
+                    });
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        // A `Word` produced from `t.1e+1` folds the exponent sign into the
+        // identifier; quote only the identifier prefix and re-tokenize the
+        // remainder.
+        if let Token::Word(word) = &tokens[i].token
+            && word.quote_style.is_none()
+            && word
+                .value
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_digit())
+            && !word.value.bytes().all(is_numeric_ident_byte)
+            && qualified_after_dot(&tokens, i)
+        {
+            let value = word.value.clone();
+            let span = tokens[i].span;
+            let prefix_len = value
+                .bytes()
+                .take_while(|b| is_numeric_ident_byte(*b))
+                .count();
+            let prefix = &value[..prefix_len];
+            let tail = &value[prefix_len..];
+            let split_loc = Location::new(span.start.line, span.start.column + prefix_len as u64);
+            out.push(TokenWithSpan {
+                token: Token::make_word(prefix, Some('`')),
+                span: Span {
+                    start: span.start,
+                    end: split_loc,
+                },
+            });
+            match Tokenizer::new(dialect, tail)
+                .with_unescape(true)
+                .tokenize_with_location()
+            {
+                Ok(mut tail_tokens) => {
+                    for inner in &mut tail_tokens {
+                        inner.span.start = map_hint_location(split_loc, inner.span.start);
+                        inner.span.end = map_hint_location(split_loc, inner.span.end);
+                    }
+                    out.append(&mut tail_tokens);
+                }
+                Err(_) => {
+                    out.push(TokenWithSpan {
+                        token: Token::make_word(tail, None),
+                        span: Span {
+                            start: split_loc,
+                            end: span.end,
+                        },
+                    });
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        let mut run: Option<(String, usize)> = None;
+        match &tokens[i].token {
+            Token::Word(word)
+                if word.quote_style.is_none()
+                    && word
+                        .value
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| b.is_ascii_digit())
+                    && word.value.bytes().all(is_numeric_ident_byte) =>
+            {
+                run = Some((word.value.clone(), i + 1));
+            }
+            Token::Number(value, long)
+                if !value.is_empty() && value.bytes().all(is_numeric_ident_byte) =>
+            {
+                let mut text = value.clone();
+                if *long {
+                    text.push('L');
+                }
+                run = Some((text, i + 1));
+            }
+            Token::HexStringLiteral(_) => {
+                let follows_word = matches!(
+                    tokens.get(i + 1).map(|token| &token.token),
+                    Some(Token::Word(word))
+                        if word.quote_style.is_none()
+                            && !word.value.is_empty()
+                            && word.value.bytes().all(is_numeric_ident_byte)
+                );
+                if (follows_word || qualified_after_dot(&tokens, i))
+                    && let Some(value) = hex_literal_0x_value(&tokens[i])
+                {
+                    run = Some((format!("0x{value}"), i + 1));
+                }
+            }
+            _ => {}
+        }
+
+        if let Some((mut text, mut run_end)) = run {
+            while let Some(next) = tokens.get(run_end) {
+                match &next.token {
+                    Token::Word(word)
+                        if word.quote_style.is_none()
+                            && !word.value.is_empty()
+                            && word.value.bytes().all(is_numeric_ident_byte) =>
+                    {
+                        text.push_str(&word.value);
+                        run_end += 1;
+                    }
+                    _ => break,
+                }
+            }
+            if !text.bytes().all(|b| b.is_ascii_digit()) {
+                let qualified = qualified_after_dot(&tokens, i);
+                let at_boundary = i == 0 || !token_ends_numeric_ident_or_dot(&tokens[i - 1]);
+                let should_quote = if qualified {
+                    true
+                } else if at_boundary {
+                    if followed_by_paren_after_spaces(&tokens, run_end) {
+                        false
+                    } else {
+                        let digits_end = text.bytes().take_while(|b| b.is_ascii_digit()).count();
+                        let rest = &text[digits_end..];
+                        let is_hex_bin = (text.starts_with("0x") || text.starts_with("0X"))
+                            && text[2..]
+                                .bytes()
+                                .all(|c| c.is_ascii_hexdigit() || c == b'_');
+                        let is_bin = (text.starts_with("0b") || text.starts_with("0B"))
+                            && text[2..].bytes().all(|c| matches!(c, b'0' | b'1' | b'_'));
+                        let is_exp = (rest.starts_with('e') || rest.starts_with('E')) && {
+                            let rb = rest.as_bytes();
+                            let mut k = 1;
+                            if k < rb.len() && (rb[k] == b'+' || rb[k] == b'-') {
+                                k += 1;
+                            }
+                            k < rb.len() && rb[k..].iter().all(|c| c.is_ascii_digit() || *c == b'_')
+                        };
+                        let is_trailing_exp_sign = (rest == "e" || rest == "E")
+                            && followed_by_sign_and_digit(&tokens, run_end);
+                        !(is_hex_bin || is_bin || is_exp || is_trailing_exp_sign)
+                    }
+                } else {
+                    false
+                };
+                if should_quote {
+                    out.push(TokenWithSpan {
+                        token: Token::make_word(&text, Some('`')),
+                        span: Span {
+                            start: tokens[i].span.start,
+                            end: tokens[run_end - 1].span.end,
+                        },
+                    });
+                    i = run_end;
+                    continue;
+                }
+            }
+            out.extend(tokens[i..run_end].iter().cloned());
+            i = run_end;
+            continue;
+        }
+
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    out
+}
+
 /// `ALTER INDEX` takes an identifier; `PRIMARY` is reserved, so TiDB reports
 /// a syntax error at that token. Validation stays on the original text; valid
 /// `[CLUSTERED|NONCLUSTERED]` suffixes are normalized on the token stream.
@@ -4866,6 +5185,7 @@ pub(crate) fn parse_sql_statements(sql: &str) -> Result<ParsedStatements, Parser
         .with_unescape(true)
         .tokenize_with_location()?;
     let tokens = expand_tidb_comment_hints_tokens(&dialect, tokens)?;
+    let tokens = normalize_numeric_prefixed_identifiers_tokens(&dialect, tokens);
     let tokens = normalize_type_alias_tokens(tokens);
     let tokens = strip_delete_star_targets_tokens(tokens);
     let tokens = normalize_lock_in_share_mode_tokens(tokens);

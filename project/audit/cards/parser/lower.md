@@ -600,3 +600,17 @@
   - 扩展 parser 单测 `token_normalization_tests`：新增 `tidb_t_comment_hints_expand_at_token_level` 覆盖 clustered/nonclustered 注释（含大小写）、列级内联主键、`global_index` 注释（含 clustered 后缀后接 global 组合）、裸 `GLOBAL` 兼容（含 clustered 注释后的裸 `GLOBAL` 与聚簇+全局组合标记）、`auto_rand` 裸/单参数/双参数、以及字符串字面量内同形文本不受影响。
 - **验证**：`cargo fmt --all -- --check`；`cargo clippy --workspace --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（165 passed）；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`（首轮发现裸 `GLOBAL` 回归后修复并单测 `globalindex/misc` 转绿）；`python3 project/scripts/audit_gate.py` PASS。
 - **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_numeric_prefixed_identifiers`、`rewrite_tidb_affinity_comment`、`extract_*` 等）、会话态线程局部广播与 34k 行单体仍 open。
+
+## 61. 修复记录（2027-01-02，AU-025 部分：数字前缀标识符 token 级规范化）
+
+- **问题**：`rewrite_numeric_prefixed_identifiers` 前置文本状态机在字节层面处理 MySQL/TiDB 数字开头标识符（`1e`/`99e`、`t.1e`、`123abc`、`1_000`），并特判 `.78$123`（sqlparser 会折成单个 `Word`）、`0x1g`/`0b102` 等非法数字字面量、指数（`1e5x`）、尾随指数符号（`1e+1`/`1e+x`）与函数调用（`1e(...)`），自行复制字符串/反引号/注释；每次解析全文重写并生成新 `String`。
+- **修复**：
+  - `pkg/parser/sqlparser_bridge/dialect.rs`：新增 `normalize_numeric_prefixed_identifiers_tokens`（作为 `parse_sql_statements` token 流第二个 pass，紧随 TiDB T-comment 展开）：
+    - `.78$123` 折叠 `Word` 按边界拆回 `Number(".78")` + `Word("$123")`（保留 Span 列偏移）；
+    - `t.1e`（`Period` 前为字母/`_`/引号标识符）把数字开头的连续 token 合并为反引号标识符；`t.1e+1` 这类被 tokenizer 折进指数的 `Word` 只引用标识前缀并用同一 dialect 重新 tokenize 后缀（Span 映射）；
+    - 语句边界处数字开头的 `Word`/`Number`+`Word`/`0x…`+`Word`（如 `1e`、`99e`、`1e5x`、`0x1g`）合并后按原判定规则处理：`0x`/`0b` 合法字面量、纯指数与尾随指数符号保持原 token，数字开头后接 `(` 的函数调用保持原 token，其余改写为反引号 `Word`（保留合并 Span）；
+    - 原有顶层数字/小数（`1.5`、`1e+1`、`0x1f`、`X'1f'`）与字符串/注释因 tokenizer 已区分而不再需要文本扫描跳过逻辑。
+  - `pkg/parser/sqlparser_bridge/lower.rs`：删除 `rewrite_numeric_prefixed_identifiers` 与流水线调用；`rewrite_tidb_affinity_comment` 入参直接使用原始 `sql`；保留 `reject_dot_numeric_alias_trailing` 原始文本校验。
+  - 扩展 parser 单测 `token_normalization_tests`：新增 `numeric_prefixed_identifiers_normalize_at_token_level` 覆盖 `1e`/`99e`/`123abc`、`99e+r10`、`.78$123`、`t.1e`、非法 `.78$421+1` 1064 及 `1e+1`/`0x1f`/`0b101`/`.5e10` 不受影响。
+- **验证**：`cargo fmt --all -- --check`；`cargo clippy -p sealdb-parser --all-targets -- -D warnings`；`cargo test -p sealdb-parser --lib`（166 passed）；`./tests/integrationtest/run-tests.sh -s memory -t expression/issues` → PASS；`./tests/integrationtest/run-tests.sh -s memory` → `PASS: memory=255 tikv=0 skipped=0`；`RUST_MIN_STACK=16777216 cargo test --workspace --exclude sealdb-integrationtest`（49 test binaries ok）；`python3 project/scripts/audit_gate.py` PASS。
+- **残余**：其余解析占位/伪 schema 与 `rewrite_*`（`rewrite_update_comma_join`、`rewrite_tidb_affinity_comment`、`extract_*` 等）、会话态线程局部广播与 34k 行单体仍 open。
